@@ -1,4 +1,4 @@
-# GFXGo
+# GFXGo [![PkgGoDev](https://pkg.go.dev/badge/github.com/xiaoqidun/gfxgo)](https://pkg.go.dev/github.com/xiaoqidun/gfxgo)
 原生、全平台、零依赖的纯 Go 语言通用图形引擎
 
 # 授权协议
