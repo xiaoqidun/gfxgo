@@ -122,13 +122,17 @@ func (e *encoder) defineRadialGradient(g *gfxgo.GradientSpec) string {
 // 入参: pat 底纹配置
 // 返回: string 定义ID, error 导出错误
 func (e *encoder) definePattern(pat *gfxgo.PatternSpec) (string, error) {
+	bounds := pat.Bounds
+	if bounds.Empty() && pat.Surface != nil {
+		bounds = gfxgo.RectXYWH(0, 0, float64(pat.Surface.Width), float64(pat.Surface.Height))
+	}
 	w := pat.XStep
 	if w <= 0 {
-		w = pat.Bounds.Width()
+		w = bounds.Width()
 	}
 	h := pat.YStep
 	if h <= 0 {
-		h = pat.Bounds.Height()
+		h = bounds.Height()
 	}
 	if w <= 0 || h <= 0 {
 		return "", nil
@@ -139,7 +143,7 @@ func (e *encoder) definePattern(pat *gfxgo.PatternSpec) (string, error) {
 		if err := pat.Scene.Play(e.ctx, subEnc); err != nil {
 			return "", err
 		}
-		subEnc.flushPendingFill()
+		subEnc.finishFragment()
 		inner.Write(subEnc.body.Bytes())
 	} else if pat.Surface != nil {
 		href, err := e.surfaceHref(pat.Surface)
@@ -147,18 +151,18 @@ func (e *encoder) definePattern(pat *gfxgo.PatternSpec) (string, error) {
 			return "", err
 		}
 		inner.WriteString(`<image width="`)
-		inner.WriteString(e.fmtNum(pat.Bounds.Width()))
+		inner.WriteString(e.fmtNum(bounds.Width()))
 		inner.WriteString(`" height="`)
-		inner.WriteString(e.fmtNum(pat.Bounds.Height()))
+		inner.WriteString(e.fmtNum(bounds.Height()))
 		inner.WriteString(`" preserveAspectRatio="none" href="`)
 		inner.WriteString(html.EscapeString(href))
 		inner.WriteString(`"/>`)
 	}
 	var body bytes.Buffer
 	body.WriteString(`" patternUnits="userSpaceOnUse" x="`)
-	body.WriteString(e.fmtNum(pat.Bounds.Min.X))
+	body.WriteString(e.fmtNum(bounds.Min.X))
 	body.WriteString(`" y="`)
-	body.WriteString(e.fmtNum(pat.Bounds.Min.Y))
+	body.WriteString(e.fmtNum(bounds.Min.Y))
 	body.WriteString(`" width="`)
 	body.WriteString(e.fmtNum(w))
 	body.WriteString(`" height="`)
@@ -236,21 +240,25 @@ func (e *encoder) defineSoftMask(mask *gfxgo.SoftMask, matrix gfxgo.Matrix) (str
 		if err := mask.Scene.Play(e.ctx, subEnc); err != nil {
 			return "", err
 		}
-		subEnc.flushPendingFill()
+		subEnc.finishFragment()
 		inner.Write(subEnc.body.Bytes())
 	} else if mask.Surface != nil {
 		href, err := e.surfaceHref(mask.Surface)
 		if err != nil {
 			return "", err
 		}
+		bounds := mask.Bounds
+		if bounds.Empty() {
+			bounds = gfxgo.RectXYWH(0, 0, float64(mask.Surface.Width), float64(mask.Surface.Height))
+		}
 		inner.WriteString(`<image x="`)
-		inner.WriteString(e.fmtNum(mask.Bounds.Min.X))
+		inner.WriteString(e.fmtNum(bounds.Min.X))
 		inner.WriteString(`" y="`)
-		inner.WriteString(e.fmtNum(mask.Bounds.Min.Y))
+		inner.WriteString(e.fmtNum(bounds.Min.Y))
 		inner.WriteString(`" width="`)
-		inner.WriteString(e.fmtNum(mask.Bounds.Width()))
+		inner.WriteString(e.fmtNum(bounds.Width()))
 		inner.WriteString(`" height="`)
-		inner.WriteString(e.fmtNum(mask.Bounds.Height()))
+		inner.WriteString(e.fmtNum(bounds.Height()))
 		inner.WriteString(`" preserveAspectRatio="none" href="`)
 		inner.WriteString(html.EscapeString(href))
 		inner.WriteString(`"/>`)
@@ -262,8 +270,9 @@ func (e *encoder) defineSoftMask(mask *gfxgo.SoftMask, matrix gfxgo.Matrix) (str
 	} else {
 		body.WriteString(` style="mask-type:luminance"`)
 	}
+	totalMat := mulNormMatrix(matrix, mask.Matrix)
 	body.WriteString(`><g`)
-	e.writeTransformAttr(&body, matrix)
+	e.writeTransformAttr(&body, totalMat)
 	body.WriteByte('>')
 	body.Write(inner.Bytes())
 	body.WriteString(`</g></mask>`)
@@ -309,4 +318,47 @@ func (e *encoder) writeStops(buf *bytes.Buffer, stops []gfxgo.ColorStop) {
 		}
 		buf.WriteString(`/>`)
 	}
+}
+
+// transformPaint 将图元矩阵左乘到着色器局部矩阵中，供轮廓展开到设备空间后保持渐变与底纹坐标一致
+// 入参: paint 源着色器, m 图元变换矩阵
+// 返回: gfxgo.Paint 变换后的着色器副本
+func transformPaint(paint gfxgo.Paint, m gfxgo.Matrix) gfxgo.Paint {
+	if m.IsZero() || m.IsIdentity() {
+		return paint
+	}
+	switch paint.Kind {
+	case gfxgo.PaintLinear, gfxgo.PaintRadial, gfxgo.PaintSweep:
+		if paint.Gradient != nil {
+			g := *paint.Gradient
+			g.Matrix = mulNormMatrix(m, g.Matrix)
+			paint.Gradient = &g
+		}
+	case gfxgo.PaintPattern:
+		if paint.Pattern != nil {
+			pat := *paint.Pattern
+			pat.Matrix = mulNormMatrix(m, pat.Matrix)
+			paint.Pattern = &pat
+		}
+	case gfxgo.PaintImage:
+		if paint.Image != nil {
+			img := *paint.Image
+			img.Matrix = mulNormMatrix(m, img.Matrix)
+			paint.Image = &img
+		}
+	}
+	return paint
+}
+
+// mulNormMatrix 归一化零值矩阵并计算左乘结果
+// 入参: a 左矩阵, b 右矩阵
+// 返回: gfxgo.Matrix 乘积矩阵
+func mulNormMatrix(a, b gfxgo.Matrix) gfxgo.Matrix {
+	if a.IsZero() {
+		a = gfxgo.Identity()
+	}
+	if b.IsZero() {
+		b = gfxgo.Identity()
+	}
+	return a.Mul(b)
 }

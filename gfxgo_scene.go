@@ -525,20 +525,16 @@ func clonePaint(p Paint) Paint {
 func cloneStrokeStyle(s StrokeStyle) StrokeStyle {
 	s.Dashes = slices.Clone(s.Dashes)
 	if s.MiterLimit != nil {
-		v := *s.MiterLimit
-		s.MiterLimit = &v
+		s.MiterLimit = new(*s.MiterLimit)
 	}
 	if s.StartCap != nil {
-		v := *s.StartCap
-		s.StartCap = &v
+		s.StartCap = new(*s.StartCap)
 	}
 	if s.EndCap != nil {
-		v := *s.EndCap
-		s.EndCap = &v
+		s.EndCap = new(*s.EndCap)
 	}
 	if s.DashCap != nil {
-		v := *s.DashCap
-		s.DashCap = &v
+		s.DashCap = new(*s.DashCap)
 	}
 	return s
 }
@@ -548,16 +544,13 @@ func cloneStrokeStyle(s StrokeStyle) StrokeStyle {
 // 返回: LayerSpec 独立副本
 func cloneLayerSpec(spec LayerSpec) LayerSpec {
 	if spec.Opacity != nil {
-		v := *spec.Opacity
-		spec.Opacity = &v
+		spec.Opacity = new(*spec.Opacity)
 	}
 	if spec.Bounds != nil {
-		v := *spec.Bounds
-		spec.Bounds = &v
+		spec.Bounds = new(*spec.Bounds)
 	}
 	if spec.Mask != nil {
-		m := *spec.Mask
-		spec.Mask = &m
+		spec.Mask = new(*spec.Mask)
 	}
 	return spec
 }

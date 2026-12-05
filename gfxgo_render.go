@@ -167,8 +167,14 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	if b.limits.MaxPixels > 0 && int64(region.Dx())*int64(region.Dy()) > b.limits.MaxPixels {
 		return ErrLimit
 	}
+	target := dst
+	if opts.ColorSpace != (ColorSpace{}) && opts.ColorSpace != dst.Space {
+		cp := *dst
+		cp.Space = opts.ColorSpace
+		target = &cp
+	}
 	if opts.Background != nil {
-		clearSurfaceRegion(dst, region, *opts.Background)
+		clearSurfaceRegion(target, region, *opts.Background)
 	}
 	if scene == nil || scene.Empty() {
 		return nil
@@ -179,7 +185,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		tol = 0.25
 	}
 	var ops []compiledOp
-	if err := compileSceneOps(b, scene, rootMat, tol, 0, opts, &ops); err != nil {
+	if err := compileSceneOps(b, scene, rootMat, tol, 0, &ops); err != nil {
 		return err
 	}
 	if len(ops) == 0 {
@@ -202,7 +208,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		workers = runtime.GOMAXPROCS(0)
 	}
 	if hasGlobalFilter || (region.Dx() <= tileSize && region.Dy() <= tileSize) || len(ops) < 8 {
-		return renderTile(b, ops, dst, region, opts)
+		return renderTile(b, ops, target, region, opts)
 	}
 	cols := (region.Dx() + tileSize - 1) / tileSize
 	rows := (region.Dy() + tileSize - 1) / tileSize
@@ -214,7 +220,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		for ty := range rows {
 			for tx := range cols {
 				tileRect := makeTileRect(region, tx, ty)
-				if err := renderTile(b, ops, dst, tileRect, opts); err != nil {
+				if err := renderTile(b, ops, target, tileRect, opts); err != nil {
 					return err
 				}
 			}
@@ -239,7 +245,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 				if b.checkContext() != nil {
 					return
 				}
-				if err := renderTile(b, ops, dst, tileRect, opts); err != nil {
+				if err := renderTile(b, ops, target, tileRect, opts); err != nil {
 					errOnce.Do(func() { firstErr = err })
 					return
 				}
@@ -265,9 +271,9 @@ func makeTileRect(region image.Rectangle, tx, ty int) image.Rectangle {
 }
 
 // compileSceneOps 递归展平嵌套Scene与Stroke为设备坐标扁平命令列表并预编译网格与底纹资源
-// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 嵌套深度, opts 渲染选项, out 输出切片指针
+// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 嵌套深度, out 输出切片指针
 // 返回: error 预算或取消错误
-func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth int, opts RenderOptions, out *[]compiledOp) error {
+func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth int, out *[]compiledOp) error {
 	if b.limits.MaxLayers > 0 && depth > b.limits.MaxLayers {
 		return ErrLimit
 	}
@@ -284,11 +290,10 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			p := s.paths[c.pathIdx]
 			paint := s.paints[c.paintIdx]
-			patSurf, patTile, err := compilePatternSurface(b, paint, m, opts)
+			patSurf, patTile, err := compilePatternSurface(b, paint, m)
 			if err != nil {
 				return err
 			}
-			inv, hasInv := m.Invert()
 			*out = append(*out, compiledOp{
 				op:          opFill,
 				bounds:      p.Bounds().Transform(m).Expand(1, 1),
@@ -300,8 +305,6 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				patternTile: patTile,
 				matrix:      m,
 				paintMatrix: m,
-				invMatrix:   inv,
-				hasInv:      hasInv,
 			})
 		case opStroke:
 			c := s.strokeOps[idx]
@@ -309,7 +312,7 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			style := s.strokes[c.strokeIdx]
 			srcPath := s.paths[c.pathIdx]
 			paint := s.paints[c.paintIdx]
-			patSurf, patTile, err := compilePatternSurface(b, paint, m, opts)
+			patSurf, patTile, err := compilePatternSurface(b, paint, m)
 			if err != nil {
 				return err
 			}
@@ -323,7 +326,6 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				if err != nil || stroked.Empty() {
 					continue
 				}
-				inv, hasInv := m.Invert()
 				*out = append(*out, compiledOp{
 					op:          opFill,
 					bounds:      stroked.Bounds().Expand(1, 1),
@@ -335,8 +337,6 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 					patternTile: patTile,
 					matrix:      Identity(),
 					paintMatrix: m,
-					invMatrix:   inv,
-					hasInv:      hasInv,
 				})
 				continue
 			}
@@ -348,7 +348,6 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			if err != nil || stroked.Empty() {
 				continue
 			}
-			inv, hasInv := m.Invert()
 			*out = append(*out, compiledOp{
 				op:          opFill,
 				bounds:      stroked.Bounds().Transform(m).Expand(1, 1),
@@ -360,8 +359,6 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				patternTile: patTile,
 				matrix:      m,
 				paintMatrix: m,
-				invMatrix:   inv,
-				hasInv:      hasInv,
 			})
 		case opDrawImage:
 			c := s.images[idx]
@@ -383,7 +380,7 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			c := s.images[idx]
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			paint := s.paints[c.paintIdx]
-			patSurf, patTile, err := compilePatternSurface(b, paint, m, opts)
+			patSurf, patTile, err := compilePatternSurface(b, paint, m)
 			if err != nil {
 				return err
 			}
@@ -409,12 +406,12 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			if c.opacity < 1 {
 				*out = append(*out, compiledOp{op: opPushLayer, matrix: m, layer: LayerSpec{Opacity: new(c.opacity), Isolated: true}})
-				if err := compileSceneOps(b, sub, m, tol, depth+1, opts, out); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, out); err != nil {
 					return err
 				}
 				*out = append(*out, compiledOp{op: opPopLayer})
 			} else {
-				if err := compileSceneOps(b, sub, m, tol, depth+1, opts, out); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, out); err != nil {
 					return err
 				}
 			}
@@ -639,7 +636,6 @@ func renderTile(b *budget, ops []compiledOp, dst *Surface, tileRect image.Rectan
 						isolated: cmd.layer.Isolated,
 						origin:   offRect.Min,
 						width:    offRect.Dx(),
-						height:   offRect.Dy(),
 						shape:    make([]float32, offRect.Dx()*offRect.Dy()),
 					}
 					if !cmd.layer.Isolated {
@@ -693,7 +689,7 @@ func renderTile(b *budget, ops []compiledOp, dst *Surface, tileRect image.Rectan
 				var maskMem int64
 				if st.spec.Mask != nil {
 					var err error
-					softMask, maskMem, err = renderSoftMask(b, st.spec.Mask, st.matrix, tileRect, opts)
+					softMask, maskMem, err = renderSoftMask(b, st.spec.Mask, st.matrix, tileRect)
 					if err != nil {
 						releaseLayerBuffers(b, &st)
 						return err
@@ -750,9 +746,7 @@ func renderTile(b *budget, ops []compiledOp, dst *Surface, tileRect image.Rectan
 			if err := b.addEdges(int64(len(ras.cells))); err != nil {
 				return err
 			}
-			if err := fillRasterSpans(b, ras, cmd, curTarget, curOrigin, tileRect, curMask, curKnockout, curTracker, opts); err != nil {
-				return err
-			}
+			fillRasterSpans(ras, cmd, curTarget, curOrigin, tileRect, curMask, curKnockout, curTracker, opts)
 		case opDrawImage:
 			if curClip.Empty() || !cmd.bounds.Overlaps(tileBounds) || !cmd.hasInv || cmd.surface == nil {
 				continue
@@ -770,18 +764,15 @@ func renderTile(b *budget, ops []compiledOp, dst *Surface, tileRect image.Rectan
 			if drawClip.Empty() {
 				continue
 			}
-			if err := drawTransformedMask(b, cmd, curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curTracker, opts); err != nil {
-				return err
-			}
+			drawTransformedMask(cmd, curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curTracker, opts)
 		}
 	}
 	return nil
 }
 
 // fillRasterSpans 将光栅器产出的覆盖率Span按着色器类型高速合成到目标表面
-// 入参: b 预算跟踪器, ras 解析光栅器, cmd 编译后的填充命令, target 目标表面, origin 目标表面像素原点, tileRect 瓦片矩形, clipMask 瓦片裁剪掩码, ks 可选挖空状态, tr 可选形状跟踪器, opts 渲染选项
-// 返回: error 内存限额或渲染错误
-func fillRasterSpans(b *budget, ras *analyticRasterizer, cmd *compiledOp, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte, ks *knockoutState, tr *shapeTracker, opts RenderOptions) error {
+// 入参: ras 解析光栅器, cmd 编译后的填充命令, target 目标表面, origin 目标表面像素原点, tileRect 瓦片矩形, clipMask 瓦片裁剪掩码, ks 可选挖空状态, tr 可选形状跟踪器, opts 渲染选项
+func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte, ks *knockoutState, tr *shapeTracker, opts RenderOptions) {
 	tw := tileRect.Dx()
 	if ks == nil && tr == nil && cmd.paint.Kind == PaintSolid && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
 		col := cmd.paint.Color
@@ -790,7 +781,7 @@ func fillRasterSpans(b *budget, ras *analyticRasterizer, cmd *compiledOp, target
 		}
 		px := col.ToRGBA8()
 		if px.A == 0 {
-			return nil
+			return
 		}
 		ras.sweep(cmd.rule, func(y, x0, x1 int, cov uint8) {
 			dy := y - origin.Y
@@ -814,14 +805,14 @@ func fillRasterSpans(b *budget, ras *analyticRasterizer, cmd *compiledOp, target
 				blendPixelRGBA8(row[off:], px.R, px.G, px.B, px.A, c, BlendNormal)
 			}
 		})
-		return nil
+		return
 	}
 	if ks == nil && tr == nil && (cmd.paint.Kind == PaintLinear || cmd.paint.Kind == PaintRadial) && cmd.paint.Gradient != nil && cmd.paint.Gradient.Sample == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
 		total := cmd.paintMatrix.Mul(normalizeMatrix(cmd.paint.Gradient.Matrix))
 		if paintInv, hasInv := total.Invert(); hasInv {
 			fillGradientSpansRGBA8(ras, cmd.rule, cmd.paint.Kind, cmd.paint.Gradient, paintInv, target, origin, tileRect, clipMask, opts.HDRPeakNits)
 		}
-		return nil
+		return
 	}
 	paintInv, hasPaintInv := preparePaintMatrix(cmd.paint, cmd.paintMatrix)
 	patternSurf, patternTile := cmd.patternSurf, cmd.patternTile
@@ -843,7 +834,7 @@ func fillRasterSpans(b *budget, ras *analyticRasterizer, cmd *compiledOp, target
 				}
 			}
 			pt := Point{X: float64(x) + 0.5, Y: float64(y) + 0.5}
-			col, ok := evalPaintAt(cmd.paint, cmd.mesh, pt, paintInv, hasPaintInv, patternSurf, patternTile)
+			col, srcSpace, ok := evalPaintAt(cmd.paint, cmd.mesh, pt, paintInv, hasPaintInv, patternSurf, patternTile)
 			if ks != nil {
 				var pm Color
 				if ok && col.A > 0 {
@@ -852,7 +843,7 @@ func fillRasterSpans(b *budget, ras *analyticRasterizer, cmd *compiledOp, target
 					}
 					pm = col.Premul()
 				}
-				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, float32(c)*inv255, BlendNormal)
+				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, srcSpace, float32(c)*inv255, BlendNormal)
 				continue
 			}
 			if tr != nil {
@@ -864,10 +855,9 @@ func fillRasterSpans(b *budget, ras *analyticRasterizer, cmd *compiledOp, target
 			if toneMap {
 				col = ToneMapHDR(col, opts.HDRPeakNits)
 			}
-			writeBlendedPixel(target, x-origin.X, dy, col, c, BlendNormal)
+			writeBlendedPixelInSpace(target, x-origin.X, dy, col, srcSpace, c, BlendNormal)
 		}
 	})
-	return nil
 }
 
 // preparePaintMatrix 预计算着色器局部逆矩阵
@@ -1055,26 +1045,28 @@ func compileMeshBVH(paint Paint, mat Matrix, tol float64) *meshBVH {
 	return buildMeshBVH(paint.Mesh, localTol)
 }
 
-// evalPaintAt 在设备像素中心处计算任意着色器的非预乘浮点颜色
+// evalPaintAt 在设备像素中心处计算任意着色器的非预乘浮点颜色及其源色彩空间
 // 入参: paint 着色器, mesh 预编译网格加速结构, devPt 设备坐标, paintInv 逆变换矩阵, hasInv 是否可逆, patSurf 预渲染底纹表面, patTile 底纹框
-// 返回: Color 非预乘颜色, bool 是否命中有效着色区域
-func evalPaintAt(paint Paint, mesh *meshBVH, devPt Point, paintInv Matrix, hasInv bool, patSurf *Surface, patTile Rect) (Color, bool) {
+// 返回: Color 非预乘颜色, ColorSpace 源色彩空间, bool 是否命中有效着色区域
+func evalPaintAt(paint Paint, mesh *meshBVH, devPt Point, paintInv Matrix, hasInv bool, patSurf *Surface, patTile Rect) (Color, ColorSpace, bool) {
 	switch paint.Kind {
 	case PaintSolid:
-		return paint.Color, paint.Color.A > 0
+		return paint.Color, SRGB(), paint.Color.A > 0
 	case PaintLinear, PaintRadial, PaintSweep:
 		if !hasInv {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
-		return sampleGradientAt(paint.Kind, paint.Gradient, paintInv.TransformPoint(devPt))
+		col, ok := sampleGradientAt(paint.Kind, paint.Gradient, paintInv.TransformPoint(devPt))
+		return col, SRGB(), ok
 	case PaintMesh:
 		if !hasInv || mesh == nil {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
-		return mesh.sample(paintInv.TransformPoint(devPt))
+		col, ok := mesh.sample(paintInv.TransformPoint(devPt))
+		return col, SRGB(), ok
 	case PaintImage:
 		if !hasInv || paint.Image == nil || paint.Image.Surface == nil {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
 		lp := paintInv.TransformPoint(devPt)
 		sx := math.Hypot(paintInv[0], paintInv[3])
@@ -1082,16 +1074,16 @@ func evalPaintAt(paint Paint, mesh *meshBVH, devPt Point, paintInv Matrix, hasIn
 		pm := sampleSurfacePremul(paint.Image.Surface, lp.X, lp.Y, paint.Image.Filter, paint.Image.Spread, sx, sy)
 		if paint.Image.AlphaMask {
 			a := pm.A * paint.Image.Opacity * paint.Image.MaskColor.A
-			return Color{R: paint.Image.MaskColor.R, G: paint.Image.MaskColor.G, B: paint.Image.MaskColor.B, A: a}, a > 0
+			return Color{R: paint.Image.MaskColor.R, G: paint.Image.MaskColor.G, B: paint.Image.MaskColor.B, A: a}, SRGB(), a > 0
 		}
 		if pm.A <= 1e-6 {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
 		invA := 1 / pm.A
-		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A * paint.Image.Opacity}, true
+		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A * paint.Image.Opacity}, paint.Image.Surface.Space, true
 	case PaintPattern:
 		if !hasInv || patSurf == nil || paint.Pattern == nil {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
 		lp := paintInv.TransformPoint(devPt)
 		xStep := paint.Pattern.XStep
@@ -1103,7 +1095,7 @@ func evalPaintAt(paint Paint, mesh *meshBVH, devPt Point, paintInv Matrix, hasIn
 			yStep = patTile.Height()
 		}
 		if xStep <= DefaultEpsilon || yStep <= DefaultEpsilon {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
 		tx := math.Mod(lp.X-patTile.Min.X, xStep)
 		if tx < 0 {
@@ -1121,25 +1113,25 @@ func evalPaintAt(paint Paint, mesh *meshBVH, devPt Point, paintInv Matrix, hasIn
 		}
 		pm := sampleSurfacePremul(patSurf, u, v, paint.Pattern.Filter, spread, 1, 1)
 		if pm.A <= 1e-6 {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
 		invA := 1 / pm.A
-		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A}, true
+		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A}, patSurf.Space, true
 	case PaintShader:
 		if !hasInv || paint.Shader == nil || paint.Shader.Sample == nil {
-			return Transparent, false
+			return Transparent, SRGB(), false
 		}
 		c := paint.Shader.Sample(paintInv.TransformPoint(devPt))
-		return c, c.A > 0
+		return c, SRGB(), c.A > 0
 	default:
-		return Transparent, false
+		return Transparent, SRGB(), false
 	}
 }
 
 // compilePatternSurface 在场景编译阶段按设备缩放预光栅化底纹瓷砖供全帧只读共享
-// 入参: b 预算跟踪器, paint 着色器, mat 图元设备矩阵, opts 渲染选项
+// 入参: b 预算跟踪器, paint 着色器, mat 图元设备矩阵
 // 返回: *Surface 瓷砖像素表面, Rect 逻辑瓷砖区域, error 内存限额或渲染错误
-func compilePatternSurface(b *budget, paint Paint, mat Matrix, opts RenderOptions) (*Surface, Rect, error) {
+func compilePatternSurface(b *budget, paint Paint, mat Matrix) (*Surface, Rect, error) {
 	if paint.Kind != PaintPattern || paint.Pattern == nil {
 		return nil, Rect{}, nil
 	}
@@ -1157,17 +1149,20 @@ func compilePatternSurface(b *budget, paint Paint, mat Matrix, opts RenderOption
 	scale := max(mat.Mul(normalizeMatrix(pat.Matrix)).MaxScale(), 1)
 	w := min(max(int(math.Ceil(pat.Bounds.Width()*scale)), 1), 2048)
 	h := min(max(int(math.Ceil(pat.Bounds.Height()*scale)), 1), 2048)
-	if err := b.addMemory(int64(w) * int64(h) * 4); err != nil {
+	memBytes := int64(w) * int64(h) * 4
+	if err := b.addMemory(memBytes); err != nil {
 		return nil, Rect{}, err
 	}
-	surf, err := NewSurface(w, h, PixelRGBA8Premul, opts.ColorSpace)
+	surf, err := NewSurface(w, h, PixelRGBA8Premul, SRGB())
 	if err != nil {
+		b.releaseMemory(memBytes)
 		return nil, Rect{}, err
 	}
 	sx := float64(w) / pat.Bounds.Width()
 	sy := float64(h) / pat.Bounds.Height()
 	m := Scale(sx, sy).Mul(Translate(-pat.Bounds.Min.X, -pat.Bounds.Min.Y))
-	if err := Render(b.ctx, pat.Scene, surf, RenderOptions{Transform: m, ColorSpace: opts.ColorSpace, Workers: 1, Limits: b.limits}); err != nil {
+	if err := Render(b.ctx, pat.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+		b.releaseMemory(memBytes)
 		return nil, Rect{}, err
 	}
 	return surf, pat.Bounds, nil
@@ -1215,7 +1210,7 @@ func drawTransformedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 				pm.A *= cmd.opacity
 			}
 			if ks != nil {
-				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, float32(cov)*inv255, BlendNormal)
+				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, src.Space, float32(cov)*inv255, BlendNormal)
 				continue
 			}
 			if tr != nil {
@@ -1224,19 +1219,18 @@ func drawTransformedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 			if pm.A <= 1e-6 {
 				continue
 			}
-			writeBlendedPremulPixel(target, x-origin.X, dy, pm, cov, BlendNormal)
+			writeBlendedPremulPixelInSpace(target, x-origin.X, dy, pm, src.Space, cov, BlendNormal)
 		}
 	}
 }
 
 // drawTransformedMask 将Alpha掩码着色并合成至目标表面
-// 入参: b 预算跟踪器, cmd 掩码指令, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 裁剪掩码, ks 可选挖空状态, tr 可选形状跟踪器, opts 渲染选项
-// 返回: error 内存限额或渲染错误
-func drawTransformedMask(b *budget, cmd *compiledOp, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, ks *knockoutState, tr *shapeTracker, opts RenderOptions) error {
+// 入参: cmd 掩码指令, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 裁剪掩码, ks 可选挖空状态, tr 可选形状跟踪器, opts 渲染选项
+func drawTransformedMask(cmd *compiledOp, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, ks *knockoutState, tr *shapeTracker, opts RenderOptions) {
 	mask := cmd.surface
 	dstW, dstH := cmd.dstRect.Width(), cmd.dstRect.Height()
 	if dstW <= 0 || dstH <= 0 {
-		return nil
+		return
 	}
 	paintInv, hasPaintInv := preparePaintMatrix(cmd.paint, cmd.paintMatrix)
 	patternSurf, patternTile := cmd.patternSurf, cmd.patternTile
@@ -1274,9 +1268,10 @@ func drawTransformedMask(b *budget, cmd *compiledOp, target *Surface, origin ima
 				continue
 			}
 			col := solidCol
+			srcSpace := SRGB()
 			ok := true
 			if !solid {
-				col, ok = evalPaintAt(cmd.paint, cmd.mesh, devPt, paintInv, hasPaintInv, patternSurf, patternTile)
+				col, srcSpace, ok = evalPaintAt(cmd.paint, cmd.mesh, devPt, paintInv, hasPaintInv, patternSurf, patternTile)
 				if ok && toneMap {
 					col = ToneMapHDR(col, opts.HDRPeakNits)
 				}
@@ -1286,7 +1281,7 @@ func drawTransformedMask(b *budget, cmd *compiledOp, target *Surface, origin ima
 				if ok && col.A > 0 {
 					cpm = col.Premul()
 				}
-				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, cpm, float32(mAlpha)*inv255, BlendNormal)
+				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, cpm, srcSpace, float32(mAlpha)*inv255, BlendNormal)
 				continue
 			}
 			if tr != nil {
@@ -1295,27 +1290,26 @@ func drawTransformedMask(b *budget, cmd *compiledOp, target *Surface, origin ima
 			if !ok || col.A <= 0 {
 				continue
 			}
-			writeBlendedPixel(target, x-origin.X, dy, col, mAlpha, BlendNormal)
+			writeBlendedPixelInSpace(target, x-origin.X, dy, col, srcSpace, mAlpha, BlendNormal)
 		}
 	}
-	return nil
 }
 
-// writeBlendedPixel 将非预乘浮点颜色与覆盖率合成至任意格式目标表面
-// 入参: dst 目标表面, x X坐标, y Y坐标, c 非预乘颜色, cov 覆盖率, mode 混合模式
-func writeBlendedPixel(dst *Surface, x, y int, c Color, cov uint8, mode BlendMode) {
-	if dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() && mode == BlendNormal {
+// writeBlendedPixelInSpace 将指定源色彩空间的非预乘浮点颜色与覆盖率合成至目标表面
+// 入参: dst 目标表面, x X坐标, y Y坐标, c 非预乘颜色, srcSpace 源色彩空间, cov 覆盖率, mode 混合模式
+func writeBlendedPixelInSpace(dst *Surface, x, y int, c Color, srcSpace ColorSpace, cov uint8, mode BlendMode) {
+	if dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() && (srcSpace.IsSRGB() || srcSpace.IsLinear()) && mode == BlendNormal {
 		px := c.ToRGBA8()
 		o := y*dst.Stride + x*4
 		blendPixelRGBA8(dst.Data[o:], px.R, px.G, px.B, px.A, cov, BlendNormal)
 		return
 	}
-	writeBlendedPremulPixel(dst, x, y, c.Premul(), cov, mode)
+	writeBlendedPremulPixelInSpace(dst, x, y, c.Premul(), srcSpace, cov, mode)
 }
 
-// writeBlendedPremulPixel 将预乘浮点颜色与覆盖率合成至任意格式目标表面（支持色彩空间转换）
-// 入参: dst 目标表面, x X坐标, y Y坐标, pm 预乘颜色, cov 覆盖率, mode 混合模式
-func writeBlendedPremulPixel(dst *Surface, x, y int, pm Color, cov uint8, mode BlendMode) {
+// writeBlendedPremulPixelInSpace 将指定源色彩空间的预乘浮点颜色与覆盖率合成至任意目标表面
+// 入参: dst 目标表面, x X坐标, y Y坐标, pm 预乘颜色, srcSpace 源色彩空间, cov 覆盖率, mode 混合模式
+func writeBlendedPremulPixelInSpace(dst *Surface, x, y int, pm Color, srcSpace ColorSpace, cov uint8, mode BlendMode) {
 	if cov == 0 {
 		return
 	}
@@ -1326,7 +1320,7 @@ func writeBlendedPremulPixel(dst *Surface, x, y int, pm Color, cov uint8, mode B
 		pm.B *= f
 		pm.A *= f
 	}
-	if dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() {
+	if dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() && (srcSpace.IsSRGB() || srcSpace.IsLinear()) {
 		o := y*dst.Stride + x*4
 		blendPixelRGBA8(
 			dst.Data[o:],
@@ -1340,27 +1334,48 @@ func writeBlendedPremulPixel(dst *Surface, x, y int, pm Color, cov uint8, mode B
 		return
 	}
 	cur := dst.PixelPremulAt(x, y)
-	dst.SetPixelPremul(x, y, blendPremulInSpace(pm, cur, dst.Space, mode))
+	dst.SetPixelPremul(x, y, blendPremulInSpace(pm, cur, srcSpace, dst.Space, mode))
 }
 
-// blendPremulInSpace 按目标色彩空间执行sRGB、线性、Gamma、广色域/HDR或自定义ColorTransform预乘混合
-// 入参: src sRGB预乘源色, dst 目标空间预乘底色, space 目标色彩空间, mode 混合模式
+// blendPremulInSpace 在源与目标色彩空间之间执行sRGB、线性、Gamma、广色域/HDR或自定义ColorTransform预乘混合
+// 入参: src 源空间预乘色, dst 目标空间预乘底色, srcSpace 源色彩空间, dstSpace 目标色彩空间, mode 混合模式
 // 返回: Color 目标空间预乘结果
-func blendPremulInSpace(src, dst Color, space ColorSpace, mode BlendMode) Color {
-	if space.IsSRGB() {
-		return BlendPremul(src, dst, mode)
+func blendPremulInSpace(src, dst Color, srcSpace, dstSpace ColorSpace, mode BlendMode) Color {
+	srcDecode := srcSpace
+	if srcDecode.IsLinear() {
+		srcDecode = SRGB()
 	}
-	if space.IsLinear() {
-		out := BlendPremul(premulConvertSpace(src, SRGB(), true), premulConvertSpace(dst, SRGB(), true), mode)
+	if dstSpace.IsSRGB() {
+		if srcDecode.IsSRGB() {
+			return BlendPremul(src, dst, mode)
+		}
+		srcSRGB := premulConvertSpace(premulConvertSpace(src, srcDecode, true), SRGB(), false)
+		return BlendPremul(srcSRGB, dst, mode)
+	}
+	if dstSpace.IsLinear() {
+		out := BlendPremul(premulConvertSpace(src, srcDecode, true), premulConvertSpace(dst, SRGB(), true), mode)
 		return premulConvertSpace(out, SRGB(), false)
 	}
-	if space.Transform == nil && space.Primaries == PrimariesSRGB && space.Transfer == TransferGamma && space.Gamma > 0 {
-		out := BlendPremul(premulConvertSpace(src, space, true), premulConvertSpace(dst, space, true), mode)
-		return premulConvertSpace(out, space, false)
+	if dstSpace.Transform == nil && dstSpace.Primaries == PrimariesSRGB && dstSpace.Transfer == TransferGamma && dstSpace.Gamma > 0 {
+		if srcDecode.IsSRGB() {
+			srcDecode = dstSpace
+		}
+		out := BlendPremul(premulConvertSpace(src, srcDecode, true), premulConvertSpace(dst, dstSpace, true), mode)
+		return premulConvertSpace(out, dstSpace, false)
 	}
-	srcLin := premulConvertSpace(src, SRGB(), true)
-	dstLin := premulConvertSpace(dst, space, true)
-	return premulConvertSpace(BlendPremul(srcLin, dstLin, mode), space, false)
+	srcLin := premulConvertSpace(src, srcDecode, true)
+	dstLin := premulConvertSpace(dst, dstSpace, true)
+	return premulConvertSpace(BlendPremul(srcLin, dstLin, mode), dstSpace, false)
+}
+
+// encodeColorForSpace 将sRGB背景色编码到广色域/HDR或自定义目标色彩空间
+// 入参: c sRGB非预乘颜色, dstSpace 目标色彩空间
+// 返回: Color 目标空间编码颜色
+func encodeColorForSpace(c Color, dstSpace ColorSpace) Color {
+	if dstSpace.IsSRGB() || dstSpace.IsLinear() || (dstSpace.Transform == nil && dstSpace.Primaries == PrimariesSRGB && dstSpace.Transfer == TransferGamma) {
+		return c
+	}
+	return dstSpace.FromLinear(SRGB().ToLinear(c))
 }
 
 // premulConvertSpace 在预乘表示与指定色彩空间的线性或编码域之间执行安全转换
@@ -1378,9 +1393,10 @@ func premulConvertSpace(pm Color, space ColorSpace, toLinear bool) Color {
 	return space.FromLinear(straight).Premul()
 }
 
-// clearSurfaceRegion 仅清空表面指定视口矩形内的像素
-// 入参: dst 目标表面, region 像素区域, c 背景色
+// clearSurfaceRegion 仅清空表面指定视口矩形内的像素并按目标色彩空间编码背景色
+// 入参: dst 目标表面, region 像素区域, c sRGB背景色
 func clearSurfaceRegion(dst *Surface, region image.Rectangle, c Color) {
+	c = encodeColorForSpace(c, dst.Space)
 	if region == image.Rect(0, 0, dst.Width, dst.Height) {
 		dst.Clear(c)
 		return

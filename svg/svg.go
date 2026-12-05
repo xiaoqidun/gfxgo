@@ -161,13 +161,7 @@ func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts EncodeOpt
 		if err := scene.Play(ctx, enc); err != nil {
 			return err
 		}
-		enc.flushPendingFill()
-		for enc.layerDepth > 0 {
-			_ = enc.PopLayer()
-		}
-		for len(enc.tagStack) > 0 {
-			_ = enc.PopTag()
-		}
+		enc.finishFragment()
 	}
 	bw := bufio.NewWriterSize(w, 32<<10)
 	_, _ = bw.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" width="`)
@@ -298,6 +292,17 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 		return nil
 	}
 	if style.Align != gfxgo.AlignCenter || style.StartCap != nil || style.EndCap != nil || style.DashCap != nil {
+		if style.Hairline {
+			devPath := path.Transform(matrix)
+			devStyle := style
+			devStyle.Width = max(style.Width, 1)
+			devStyle.Hairline = false
+			outlined, err := gfxgo.StrokePath(devPath, devStyle)
+			if err != nil {
+				return err
+			}
+			return e.Fill(outlined, gfxgo.FillNonZero, gfxgo.Identity(), transformPaint(paint, matrix))
+		}
 		outlined, err := gfxgo.StrokePath(path, style)
 		if err != nil {
 			return err
@@ -632,6 +637,17 @@ func (e *encoder) registerDef(prefix, suffix string) string {
 	e.defs.buf.WriteString(id)
 	e.defs.buf.WriteString(suffix)
 	return id
+}
+
+// finishFragment 刷出待合并路径并闭合全部未关闭图层与语义标签
+func (e *encoder) finishFragment() {
+	e.flushPendingFill()
+	for e.layerDepth > 0 {
+		_ = e.PopLayer()
+	}
+	for len(e.tagStack) > 0 {
+		_ = e.PopTag()
+	}
 }
 
 // flushPendingFill 将已缓存的待合并纯色填充路径写入正文缓冲

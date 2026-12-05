@@ -59,10 +59,7 @@ func newBudget(ctx context.Context, limits Limits) *budget {
 // checkContext 检查任务是否已取消
 // 返回: error 取消错误
 func (b *budget) checkContext() error {
-	if err := b.ctx.Err(); err != nil {
-		return err
-	}
-	return nil
+	return b.ctx.Err()
 }
 
 // addMemory 记账新增在用临时内存字节数，配置上限且超限时回退并返回ErrLimit

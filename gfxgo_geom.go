@@ -241,6 +241,9 @@ func (r Rect) Transform(m Matrix) Rect {
 	if r.Empty() {
 		return Rect{}
 	}
+	if m.IsIdentity() || m.IsZero() {
+		return r
+	}
 	p0 := m.TransformPoint(r.Min)
 	p1 := m.TransformPoint(Point{X: r.Max.X, Y: r.Min.Y})
 	p2 := m.TransformPoint(r.Max)

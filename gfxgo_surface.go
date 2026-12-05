@@ -241,7 +241,7 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 // Clear 用指定非预乘颜色高速清空整个像素表面
 // 入参: c 背景颜色
 func (s *Surface) Clear(c Color) {
-	if s == nil || s.Width <= 0 || s.Height <= 0 {
+	if !s.valid() {
 		return
 	}
 	if c.A <= 0 {
@@ -330,7 +330,7 @@ func (s *Surface) Clear(c Color) {
 // AsRGBA 在格式为PixelRGBA8Premul时零拷贝返回*image.RGBA视图，否则返回nil
 // 返回: *image.RGBA 共享像素视图
 func (s *Surface) AsRGBA() *image.RGBA {
-	if s == nil || s.Format != PixelRGBA8Premul {
+	if !s.valid() || s.Format != PixelRGBA8Premul {
 		return nil
 	}
 	return &image.RGBA{Pix: s.Data, Stride: s.Stride, Rect: image.Rect(0, 0, s.Width, s.Height)}
@@ -339,7 +339,7 @@ func (s *Surface) AsRGBA() *image.RGBA {
 // ToImage 将表面转换为标准库image.Image，RGBA8表面优先零拷贝返回
 // 返回: image.Image 标准图像对象
 func (s *Surface) ToImage() image.Image {
-	if s == nil {
+	if !s.valid() {
 		return nil
 	}
 	if rgba := s.AsRGBA(); rgba != nil {
@@ -470,6 +470,9 @@ func (s *Surface) SetPixelPremul(x, y int, c Color) {
 // 入参: x 横坐标, y 纵坐标
 // 返回: color.RGBA 预乘八位像素
 func (s *Surface) RGBA8At(x, y int) color.RGBA {
+	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
+		return color.RGBA{}
+	}
 	if s.Format == PixelRGBA8Premul {
 		o := y*s.Stride + x*4
 		return color.RGBA{R: s.Data[o], G: s.Data[o+1], B: s.Data[o+2], A: s.Data[o+3]}

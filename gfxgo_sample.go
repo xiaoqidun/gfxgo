@@ -395,7 +395,7 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 	}
 	tw := tileRect.Dx()
 	clampCubic := !boxArea && filter == FilterBicubic
-	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB()
+	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && (src.Space.IsSRGB() || src.Space.IsLinear())
 	opacity := cmd.opacity
 	for yi, y := range yPlan.dst {
 		dy := y - origin.Y
@@ -437,7 +437,7 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 				pm.A *= opacity
 			}
 			if ks != nil {
-				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, float32(cov)*inv255, BlendNormal)
+				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, src.Space, float32(cov)*inv255, BlendNormal)
 				continue
 			}
 			if pm.A <= 1e-6 {
@@ -451,7 +451,7 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 				blendPixelRGBA8(dRow[(x-origin.X)*4:], r8, g8, b8, a8, cov, BlendNormal)
 				continue
 			}
-			writeBlendedPremulPixel(target, x-origin.X, dy, pm, cov, BlendNormal)
+			writeBlendedPremulPixelInSpace(target, x-origin.X, dy, pm, src.Space, cov, BlendNormal)
 		}
 	}
 	return true

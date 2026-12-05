@@ -236,9 +236,7 @@ func SweepGradient(center Point, startAngle, endAngle float64, stops []ColorStop
 // 入参: triangles 三角面列表, bg 可选背景色
 // 返回: Paint 网格渐变着色器
 func MeshGradient(triangles []MeshTriangle, bg *Color) Paint {
-	cp := make([]MeshTriangle, len(triangles))
-	copy(cp, triangles)
-	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Triangles: cp, Background: cloneColorPtr(bg), Matrix: Identity()}}
+	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Triangles: slices.Clone(triangles), Background: cloneColorPtr(bg), Matrix: Identity()}}
 }
 
 // CoonsPatch 由12个边界三次贝塞尔控制点与四角颜色构造双三次Coons曲面片
@@ -270,9 +268,7 @@ func CoonsPatch(p00, p10, p20, p30, p31, p32, p33, p23, p13, p03, p02, p01 Point
 // 入参: patches 双三次曲面片列表, bg 可选背景色
 // 返回: Paint 网格渐变着色器
 func MeshPatchGradient(patches []MeshPatch, bg *Color) Paint {
-	cp := make([]MeshPatch, len(patches))
-	copy(cp, patches)
-	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Patches: cp, Background: cloneColorPtr(bg), Matrix: Identity()}}
+	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Patches: slices.Clone(patches), Background: cloneColorPtr(bg), Matrix: Identity()}}
 }
 
 // PatternPaint 构造平铺矢量或位图底纹着色器
@@ -320,8 +316,7 @@ func cloneColorPtr(c *Color) *Color {
 	if c == nil {
 		return nil
 	}
-	v := *c
-	return &v
+	return new(*c)
 }
 
 // cloneSortedStops 复制并按Offset升序排列色标切片
@@ -558,25 +553,25 @@ func buildMeshBVH(m *MeshSpec, tol float64) *meshBVH {
 
 // appendTriangle 预计算单个三角形的重心系数与包围盒并追加到加速列表
 // 入参: a 顶点A, b 顶点B, c 顶点C
-func (b *meshBVH) appendTriangle(a, bb, c MeshVertex) {
-	det := (bb.Pos.Y-c.Pos.Y)*(a.Pos.X-c.Pos.X) + (c.Pos.X-bb.Pos.X)*(a.Pos.Y-c.Pos.Y)
+func (m *meshBVH) appendTriangle(a, b, c MeshVertex) {
+	det := (b.Pos.Y-c.Pos.Y)*(a.Pos.X-c.Pos.X) + (c.Pos.X-b.Pos.X)*(a.Pos.Y-c.Pos.Y)
 	if math.IsNaN(det) || math.IsInf(det, 0) || math.Abs(det) <= 1e-18 {
 		return
 	}
 	inv := 1 / det
-	b.tris = append(b.tris, meshTriAccel{
+	m.tris = append(m.tris, meshTriAccel{
 		cx:   c.Pos.X,
 		cy:   c.Pos.Y,
-		uX:   (bb.Pos.Y - c.Pos.Y) * inv,
-		uY:   (c.Pos.X - bb.Pos.X) * inv,
+		uX:   (b.Pos.Y - c.Pos.Y) * inv,
+		uY:   (c.Pos.X - b.Pos.X) * inv,
 		vX:   (c.Pos.Y - a.Pos.Y) * inv,
 		vY:   (a.Pos.X - c.Pos.X) * inv,
-		minX: min(a.Pos.X, min(bb.Pos.X, c.Pos.X)),
-		minY: min(a.Pos.Y, min(bb.Pos.Y, c.Pos.Y)),
-		maxX: max(a.Pos.X, max(bb.Pos.X, c.Pos.X)),
-		maxY: max(a.Pos.Y, max(bb.Pos.Y, c.Pos.Y)),
+		minX: min(a.Pos.X, min(b.Pos.X, c.Pos.X)),
+		minY: min(a.Pos.Y, min(b.Pos.Y, c.Pos.Y)),
+		maxX: max(a.Pos.X, max(b.Pos.X, c.Pos.X)),
+		maxY: max(a.Pos.Y, max(b.Pos.Y, c.Pos.Y)),
 		ca:   a.Color,
-		cb:   bb.Color,
+		cb:   b.Color,
 		cc:   c.Color,
 	})
 }

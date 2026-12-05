@@ -64,7 +64,6 @@ type knockoutState struct {
 	isolated bool
 	origin   image.Point
 	width    int
-	height   int
 	backdrop *Surface
 	shape    []float32
 }
@@ -103,9 +102,9 @@ func (t *shapeTracker) record(x, y int, shape float32) {
 }
 
 // renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至当前瓦片区域
-// 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, tileRect 瓦片矩形, opts 渲染选项
+// 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, tileRect 瓦片矩形
 // 返回: *Surface 与瓦片同尺寸的蒙版表面, int64 记账内存字节数, error 预算或渲染错误
-func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectangle, opts RenderOptions) (*Surface, int64, error) {
+func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectangle) (*Surface, int64, error) {
 	if mask == nil || (mask.Scene == nil && mask.Surface == nil) {
 		return nil, 0, nil
 	}
@@ -114,7 +113,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 	if err := b.addMemory(memBytes); err != nil {
 		return nil, 0, err
 	}
-	surf, err := NewSurface(w, h, PixelRGBA8Premul, opts.ColorSpace)
+	surf, err := NewSurface(w, h, PixelRGBA8Premul, SRGB())
 	if err != nil {
 		b.releaseMemory(memBytes)
 		return nil, 0, err
@@ -124,7 +123,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 	}
 	if mask.Scene != nil {
 		m := Translate(-float64(tileRect.Min.X), -float64(tileRect.Min.Y)).Mul(mat.Mul(normalizeMatrix(mask.Matrix)))
-		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: opts.ColorSpace, Workers: 1, Limits: b.limits}); err != nil {
+		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
 			b.releaseMemory(memBytes)
 			return nil, 0, err
 		}
@@ -160,7 +159,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 			if pm.A <= 1e-6 {
 				continue
 			}
-			writeBlendedPremulPixel(surf, x-tileRect.Min.X, dy, pm, 255, BlendNormal)
+			writeBlendedPremulPixelInSpace(surf, x-tileRect.Min.X, dy, pm, src.Space, 255, BlendNormal)
 		}
 	}
 	return surf, memBytes, nil
@@ -196,7 +195,7 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 		return
 	}
 	tw := tileRect.Dx()
-	if src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() && softMask == nil && mode == BlendNormal {
+	if src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && src.Space.IsSRGB() && dst.Space.IsSRGB() && softMask == nil && mode == BlendNormal {
 		opByte := uint32(clampByte(float64(opacity) * 255.0))
 		if opByte == 0 {
 			return
@@ -284,7 +283,7 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 				pm.B *= factor
 				pm.A *= factor
 			}
-			writeBlendedPremulPixel(dst, x-dstOrigin.X, dy, pm, cov, mode)
+			writeBlendedPremulPixelInSpace(dst, x-dstOrigin.X, dy, pm, src.Space, cov, mode)
 		}
 	}
 }
@@ -332,18 +331,22 @@ func sampleSoftMaskFactor(softMask *Surface, maskSpec *SoftMask, tileRect image.
 }
 
 // writeKnockoutPremulPixel 按挖空语义将单元素满形状预乘色与形状覆盖率合成到挖空组目标表面
-// 入参: ks 挖空状态, target 挖空组离屏表面, dstX 表面内X, dstY 表面内Y, pm 满形状预乘源色, shape 形状覆盖率[0,1], mode 混合模式
-func writeKnockoutPremulPixel(ks *knockoutState, target *Surface, dstX, dstY int, pm Color, shape float32, mode BlendMode) {
+// 入参: ks 挖空状态, target 挖空组离屏表面, dstX 表面内X, dstY 表面内Y, pm 满形状预乘源色, srcSpace 源色彩空间, shape 形状覆盖率[0,1], mode 混合模式
+func writeKnockoutPremulPixel(ks *knockoutState, target *Surface, dstX, dstY int, pm Color, srcSpace ColorSpace, shape float32, mode BlendMode) {
 	if shape <= 0 {
 		return
 	}
 	if shape > 1 {
 		shape = 1
 	}
-	r := pm
+	var r Color
 	if !ks.isolated && ks.backdrop != nil {
 		b0 := ks.backdrop.PixelPremulAt(dstX, dstY)
-		r = blendPremulInSpace(pm, b0, target.Space, mode)
+		r = blendPremulInSpace(pm, b0, srcSpace, target.Space, mode)
+	} else if srcSpace != target.Space {
+		r = blendPremulInSpace(pm, Transparent, srcSpace, target.Space, BlendSrc)
+	} else {
+		r = pm
 	}
 	prev := target.PixelPremulAt(dstX, dstY)
 	inv := 1 - shape
@@ -405,7 +408,7 @@ func compositeIntoKnockout(src *Surface, offRect image.Rectangle, childShape []f
 			pm.G = min(pm.G*scale, 1)
 			pm.B = min(pm.B*scale, 1)
 			pm.A = clampUnit32(pm.A * scale)
-			writeKnockoutPremulPixel(parentKS, dst, x-parentKS.origin.X, dy, pm, effShape, mode)
+			writeKnockoutPremulPixel(parentKS, dst, x-parentKS.origin.X, dy, pm, src.Space, effShape, mode)
 		}
 	}
 }
@@ -469,7 +472,7 @@ func compositeNonIsolatedKnockout(src *Surface, offRect image.Rectangle, ks *kno
 			net.G *= m
 			net.B *= m
 			net.A *= m
-			writeBlendedPremulPixel(dst, dx, dy, net, 255, mode)
+			writeBlendedPremulPixelInSpace(dst, dx, dy, net, src.Space, 255, mode)
 		}
 	}
 }

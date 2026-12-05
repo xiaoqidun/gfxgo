@@ -4,7 +4,7 @@
 # 实施标准
 - 矢量格式：SVG 1.1、SVG 2 静态图形（.svg）
 - 合成模型：Porter-Duff、W3C Compositing and Blending Level 2
-- 色彩空间：sRGB、Linear sRGB、Display P3、Rec.2020、BT.2100（PQ、HLG）、Oklab
+- 色彩空间：sRGB、Linear sRGB、Display P3、Rec.2020、BT.2100（PQ、HLG）、Oklab（渐变插值）
 
 # 安装指南
 ```shell
