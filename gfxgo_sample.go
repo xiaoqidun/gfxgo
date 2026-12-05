@@ -17,6 +17,7 @@ package gfxgo
 import (
 	"image"
 	"math"
+	"sync"
 )
 
 // FilterMode 定义图像纹理重采样插值模式
@@ -44,6 +45,20 @@ type axisPlan struct {
 	taps   []axisTap
 	minSrc int
 	maxSrc int
+}
+
+// imageTileScratch 复用轴对齐可分离重采样的中间水平缓冲与一维采样计划
+type imageTileScratch struct {
+	xPlan axisPlan
+	yPlan axisPlan
+	horiz []Color
+}
+
+// imageTileScratchPool 复用瓦片级图像缩放临时缓冲，消除多核贴图渲染高频堆分配
+var imageTileScratchPool = sync.Pool{
+	New: func() any {
+		return &imageTileScratch{}
+	},
 }
 
 // sampleSurfacePremul 按指定重采样与延展模式在浮点图像坐标(u,v)处采样预乘颜色
@@ -225,31 +240,20 @@ func catmullRom(x float64) float64 {
 	return 0
 }
 
-// buildAxisPlan 预计算一维重采样权重表，支持Nearest/Bilinear/Bicubic/BoxArea与镜像缩放
-// 入参: dstMin 目标起始像素, dstMax 目标结束像素, dstOrigin 逻辑矩形起点, dstSpan 逻辑矩形跨度, srcLen 源轴长度, invScale 逆矩阵缩放分量, invTrans 逆矩阵平移分量, filter 重采样模式, boxArea 是否启用盒式降采, scale 降采倍率
-// 返回: axisPlan 一维采样计划
-func buildAxisPlan(dstMin, dstMax int, dstOrigin, dstSpan float64, srcLen int, invScale, invTrans float64, filter FilterMode, boxArea bool, scale float64) axisPlan {
+// buildAxisPlanInto 预计算一维重采样权重表并复用目标plan切片，支持Nearest/Bilinear/Bicubic/BoxArea与镜像缩放
+// 入参: plan 目标计划指针, dstMin 目标起始像素, dstMax 目标结束像素, dstOrigin 逻辑矩形起点, dstSpan 逻辑矩形跨度, srcLen 源轴长度, invScale 逆矩阵缩放分量, invTrans 逆矩阵平移分量, filter 重采样模式, boxArea 是否启用盒式降采, scale 降采倍率
+func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan float64, srcLen int, invScale, invTrans float64, filter FilterMode, boxArea bool, scale float64) {
+	plan.dst = plan.dst[:0]
+	plan.tapOff = plan.tapOff[:0]
+	plan.tapLen = plan.tapLen[:0]
+	plan.taps = plan.taps[:0]
+	plan.minSrc = srcLen
+	plan.maxSrc = -1
 	count := dstMax - dstMin
 	if count <= 0 || srcLen <= 0 || dstSpan <= 0 {
-		return axisPlan{}
+		return
 	}
 	toPix := float64(srcLen) / dstSpan
-	estTaps := 2
-	if filter == FilterNearest && !boxArea {
-		estTaps = 1
-	} else if filter == FilterBicubic && !boxArea {
-		estTaps = 4
-	} else if boxArea {
-		estTaps = min(int(math.Ceil(scale))+2, 34)
-	}
-	plan := axisPlan{
-		dst:    make([]int, 0, count),
-		tapOff: make([]int, 0, count),
-		tapLen: make([]int, 0, count),
-		taps:   make([]axisTap, 0, count*estTaps),
-		minSrc: srcLen,
-		maxSrc: -1,
-	}
 	clampSrc := func(i int) int {
 		if i < 0 {
 			return 0
@@ -311,7 +315,6 @@ func buildAxisPlan(dstMin, dstMax int, dstOrigin, dstSpan float64, srcLen int, i
 		plan.tapOff = append(plan.tapOff, off)
 		plan.tapLen = append(plan.tapLen, len(plan.taps)-off)
 	}
-	return plan
 }
 
 // drawAxisAlignedImage 对无旋转错切的轴对齐图像执行可分离两遍（水平→垂直）高速缩放与合成
@@ -340,20 +343,33 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 			filter = FilterBilinear
 		}
 	}
-	xPlan := buildAxisPlan(clipRect.Min.X, clipRect.Max.X, cmd.dstRect.Min.X, dstW, src.Width, inv[0], inv[2], filter, boxArea, scaleX)
-	if len(xPlan.dst) == 0 {
+	sc := imageTileScratchPool.Get().(*imageTileScratch)
+	defer func() {
+		if cap(sc.horiz) > 1<<17 {
+			sc.horiz = nil
+		}
+		imageTileScratchPool.Put(sc)
+	}()
+	buildAxisPlanInto(&sc.xPlan, clipRect.Min.X, clipRect.Max.X, cmd.dstRect.Min.X, dstW, src.Width, inv[0], inv[2], filter, boxArea, scaleX)
+	if len(sc.xPlan.dst) == 0 {
 		return true
 	}
-	yPlan := buildAxisPlan(clipRect.Min.Y, clipRect.Max.Y, cmd.dstRect.Min.Y, dstH, src.Height, inv[4], inv[5], filter, boxArea, scaleY)
-	if len(yPlan.dst) == 0 {
+	buildAxisPlanInto(&sc.yPlan, clipRect.Min.Y, clipRect.Max.Y, cmd.dstRect.Min.Y, dstH, src.Height, inv[4], inv[5], filter, boxArea, scaleY)
+	if len(sc.yPlan.dst) == 0 {
 		return true
 	}
+	xPlan := &sc.xPlan
+	yPlan := &sc.yPlan
 	outW := len(xPlan.dst)
 	spanY := yPlan.maxSrc - yPlan.minSrc + 1
-	if int64(spanY)*int64(outW)*16 > 4<<20 {
+	needHoriz := spanY * outW
+	if int64(needHoriz)*16 > 4<<20 {
 		return false
 	}
-	horiz := make([]Color, spanY*outW)
+	if cap(sc.horiz) < needHoriz {
+		sc.horiz = make([]Color, needHoriz)
+	}
+	horiz := sc.horiz[:needHoriz]
 	fastSrcRGBA8 := src.Format == PixelRGBA8Premul && src.Space.IsSRGB()
 	const inv255 = float32(1.0 / 255.0)
 	for sy := yPlan.minSrc; sy <= yPlan.maxSrc; sy++ {

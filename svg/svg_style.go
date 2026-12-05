@@ -51,6 +51,14 @@ func parseLength(raw string, ref, fontSize, dpi float64) (float64, bool) {
 	if s == "" {
 		return 0, false
 	}
+	last := s[len(s)-1]
+	if last >= '0' && last <= '9' {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, false
+		}
+		return v, true
+	}
 	if dpi <= 0 {
 		dpi = 96
 	}

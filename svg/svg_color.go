@@ -15,7 +15,6 @@
 package svg
 
 import (
-	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -179,11 +178,25 @@ var namedColors = map[string][3]uint8{
 // 入参: c 浮点颜色
 // 返回: string 十六进制颜色, float32 透明度
 func formatHexColor(c gfxgo.Color) (string, float32) {
+	const hexDigits = "0123456789abcdef"
 	n := c.ToNRGBA8()
 	if n.R>>4 == n.R&0xf && n.G>>4 == n.G&0xf && n.B>>4 == n.B&0xf {
-		return fmt.Sprintf("#%x%x%x", n.R&0xf, n.G&0xf, n.B&0xf), float32(n.A) / 255.0
+		var buf [4]byte
+		buf[0] = '#'
+		buf[1] = hexDigits[n.R&0xf]
+		buf[2] = hexDigits[n.G&0xf]
+		buf[3] = hexDigits[n.B&0xf]
+		return string(buf[:]), float32(n.A) / 255.0
 	}
-	return fmt.Sprintf("#%02x%02x%02x", n.R, n.G, n.B), float32(n.A) / 255.0
+	var buf [7]byte
+	buf[0] = '#'
+	buf[1] = hexDigits[n.R>>4]
+	buf[2] = hexDigits[n.R&0xf]
+	buf[3] = hexDigits[n.G>>4]
+	buf[4] = hexDigits[n.G&0xf]
+	buf[5] = hexDigits[n.B>>4]
+	buf[6] = hexDigits[n.B&0xf]
+	return string(buf[:]), float32(n.A) / 255.0
 }
 
 // parsePaintValue 解析fill/stroke画刷值，支持none、纯色及带回退色的url(#id)引用

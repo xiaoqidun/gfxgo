@@ -14,7 +14,10 @@
 
 package gfxgo
 
-import "math"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // BlendMode 定义W3C Compositing Level 2颜色混合及Porter-Duff合成模式
 type BlendMode uint8
@@ -152,20 +155,28 @@ func BlendPremul(src, dst Color, mode BlendMode) Color {
 	}
 }
 
-// blendSolidSpanRGBA8 对连续RGBA8像素段执行纯色SrcOver极速定点数合成（满覆盖与不透明特化）
+// blendSolidSpanRGBA8 对连续RGBA8像素段执行纯色SrcOver极速定点数合成（不透明倍增填充与半透明SWAR并行）
 // 入参: dst 目标行字节切片, sr 预乘红, sg 预乘绿, sb 预乘蓝, sa 透明度, cov 覆盖率[0..255], count 像素数
 func blendSolidSpanRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, count int) {
 	if count <= 0 || sa == 0 || cov == 0 {
 		return
 	}
+	n := count * 4
+	_ = dst[n-1]
 	if cov == 255 && sa == 255 {
-		n := count * 4
-		_ = dst[n-1]
-		for i := 0; i < n; i += 4 {
-			dst[i] = sr
-			dst[i+1] = sg
-			dst[i+2] = sb
-			dst[i+3] = 255
+		px := uint32(sr) | uint32(sg)<<8 | uint32(sb)<<16 | 0xFF000000
+		if count <= 8 {
+			for i := 0; i < n; i += 4 {
+				binary.LittleEndian.PutUint32(dst[i:], px)
+			}
+			return
+		}
+		binary.LittleEndian.PutUint32(dst[0:], px)
+		binary.LittleEndian.PutUint32(dst[4:], px)
+		binary.LittleEndian.PutUint32(dst[8:], px)
+		binary.LittleEndian.PutUint32(dst[12:], px)
+		for filled := 16; filled < n; filled <<= 1 {
+			copy(dst[filled:n], dst[:filled])
 		}
 		return
 	}
@@ -174,22 +185,47 @@ func blendSolidSpanRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, count int) {
 		cr, cg, cb, ca = uint32(sr), uint32(sg), uint32(sb), uint32(sa)
 	} else {
 		c := uint32(cov)
-		cr = (uint32(sr)*c + 127) / 255
-		cg = (uint32(sg)*c + 127) / 255
-		cb = (uint32(sb)*c + 127) / 255
-		ca = (uint32(sa)*c + 127) / 255
+		cr = div255(uint32(sr) * c)
+		cg = div255(uint32(sg) * c)
+		cb = div255(uint32(sb) * c)
+		ca = div255(uint32(sa) * c)
 	}
 	if ca == 0 {
 		return
 	}
 	inv := 255 - ca
-	n := count * 4
-	_ = dst[n-1]
+	if cr <= ca && cg <= ca && cb <= ca {
+		srcRB := cr | cb<<16
+		srcGA := cg | ca<<16
+		srcRB64 := uint64(srcRB) | uint64(srcRB)<<32
+		srcGA64 := uint64(srcGA) | uint64(srcGA)<<32
+		inv64 := uint64(inv)
+		const mask64 = uint64(0x00FF00FF00FF00FF)
+		const bias64 = uint64(0x0080008000800080)
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			d := binary.LittleEndian.Uint64(dst[i:])
+			rb := (d&mask64)*inv64 + bias64
+			rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
+			ga := ((d>>8)&mask64)*inv64 + bias64
+			ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
+			binary.LittleEndian.PutUint64(dst[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
+		}
+		if i < n {
+			d := binary.LittleEndian.Uint32(dst[i:])
+			rb := (d&0x00FF00FF)*inv + 0x00800080
+			rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+			ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			binary.LittleEndian.PutUint32(dst[i:], (srcRB+rb)|((srcGA+ga)<<8))
+		}
+		return
+	}
 	for i := 0; i < n; i += 4 {
-		dst[i] = uint8(cr + (uint32(dst[i])*inv+127)/255)
-		dst[i+1] = uint8(cg + (uint32(dst[i+1])*inv+127)/255)
-		dst[i+2] = uint8(cb + (uint32(dst[i+2])*inv+127)/255)
-		dst[i+3] = uint8(ca + (uint32(dst[i+3])*inv+127)/255)
+		dst[i] = uint8(min(255, cr+div255(uint32(dst[i])*inv)))
+		dst[i+1] = uint8(min(255, cg+div255(uint32(dst[i+1])*inv)))
+		dst[i+2] = uint8(min(255, cb+div255(uint32(dst[i+2])*inv)))
+		dst[i+3] = uint8(min(255, ca+div255(uint32(dst[i+3])*inv)))
 	}
 }
 
@@ -212,16 +248,28 @@ func blendPixelRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, mode BlendMode) {
 			cr, cg, cb, ca = uint32(sr), uint32(sg), uint32(sb), uint32(sa)
 		} else {
 			c := uint32(cov)
-			cr = (uint32(sr)*c + 127) / 255
-			cg = (uint32(sg)*c + 127) / 255
-			cb = (uint32(sb)*c + 127) / 255
-			ca = (uint32(sa)*c + 127) / 255
+			cr = div255(uint32(sr) * c)
+			cg = div255(uint32(sg) * c)
+			cb = div255(uint32(sb) * c)
+			ca = div255(uint32(sa) * c)
+		}
+		if ca == 0 {
+			return
 		}
 		inv := 255 - ca
-		dst[0] = uint8(cr + (uint32(dst[0])*inv+127)/255)
-		dst[1] = uint8(cg + (uint32(dst[1])*inv+127)/255)
-		dst[2] = uint8(cb + (uint32(dst[2])*inv+127)/255)
-		dst[3] = uint8(ca + (uint32(dst[3])*inv+127)/255)
+		if cr <= ca && cg <= ca && cb <= ca {
+			d := binary.LittleEndian.Uint32(dst)
+			rb := (d&0x00FF00FF)*inv + 0x00800080
+			rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+			ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			binary.LittleEndian.PutUint32(dst, ((cr|cb<<16)+rb)|(((cg|ca<<16)+ga)<<8))
+			return
+		}
+		dst[0] = uint8(min(255, cr+div255(uint32(dst[0])*inv)))
+		dst[1] = uint8(min(255, cg+div255(uint32(dst[1])*inv)))
+		dst[2] = uint8(min(255, cb+div255(uint32(dst[2])*inv)))
+		dst[3] = uint8(min(255, ca+div255(uint32(dst[3])*inv)))
 		return
 	}
 	c := float32(cov) / 255.0
@@ -350,6 +398,14 @@ func setSat(r, g, b, s float32) (float32, float32, float32) {
 	}
 	c[lo] = 0
 	return c[0], c[1], c[2]
+}
+
+// div255 对区间[0,65025]内的无符号整数执行无除法精确四舍五入除以255
+// 入参: x 被除数
+// 返回: uint32 商值[0,255]
+func div255(x uint32) uint32 {
+	t := x + 128
+	return (t + (t >> 8)) >> 8
 }
 
 // abs32 返回float32绝对值

@@ -16,10 +16,12 @@ package gfxgo
 
 import (
 	"context"
+	"encoding/binary"
 	"image"
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 // tileSize 定义分块并发渲染的默认瓦片边长（128x128 RGBA8仅占64KB，常驻L2缓存）
@@ -51,14 +53,20 @@ type compiledOp struct {
 	op          sceneOp
 	pairIdx     int
 	bounds      Rect
+	pxBounds    image.Rectangle
 	path        Path
 	rule        FillRule
 	paint       Paint
 	mesh        *meshBVH
+	gradLUT     *[1024]uint32
+	gradBgPx    uint32
+	gradHasBg   bool
 	patternSurf *Surface
 	patternTile Rect
 	matrix      Matrix
 	paintMatrix Matrix
+	paintInv    Matrix
+	hasPaintInv bool
 	invMatrix   Matrix
 	hasInv      bool
 	surface     *Surface
@@ -66,6 +74,22 @@ type compiledOp struct {
 	filter      FilterMode
 	opacity     float32
 	layer       LayerSpec
+}
+
+// tileOpSpan 表示单个瓦片桶命中的连续compiledOp索引区间[start,end)
+type tileOpSpan struct {
+	start int
+	end   int
+}
+
+// strokeCompileJob 保存待并发轮廓展开的描边任务参数与目标命令槽位
+type strokeCompileJob struct {
+	opIdx    int
+	path     Path
+	style    StrokeStyle
+	matrix   Matrix
+	tol      float64
+	hairline bool
 }
 
 // tileLayerState 保存瓦片渲染执行时的单层裁剪与离屏合成状态
@@ -173,10 +197,10 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		cp.Space = opts.ColorSpace
 		target = &cp
 	}
-	if opts.Background != nil {
-		clearSurfaceRegion(target, region, *opts.Background)
-	}
 	if scene == nil || scene.Empty() {
+		if opts.Background != nil {
+			clearSurfaceRegion(target, region, *opts.Background)
+		}
 		return nil
 	}
 	rootMat := normalizeMatrix(opts.Transform)
@@ -184,11 +208,24 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	if tol <= 0 {
 		tol = 0.25
 	}
-	var ops []compiledOp
-	if err := compileSceneOps(b, scene, rootMat, tol, 0, &ops); err != nil {
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	ops := make([]compiledOp, 0, len(scene.ops))
+	var strokeJobs []strokeCompileJob
+	if err := compileSceneOps(b, scene, rootMat, tol, 0, target, opts.HDRPeakNits, &ops, &strokeJobs); err != nil {
 		return err
 	}
+	if len(strokeJobs) > 0 {
+		if err := runStrokeJobs(b, ops, strokeJobs, workers); err != nil {
+			return err
+		}
+	}
 	if len(ops) == 0 {
+		if opts.Background != nil {
+			clearSurfaceRegion(target, region, *opts.Background)
+		}
 		return nil
 	}
 	regionBounds := Rect{
@@ -203,37 +240,64 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 			break
 		}
 	}
-	workers := opts.Workers
-	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
-	}
-	if hasGlobalFilter || (region.Dx() <= tileSize && region.Dy() <= tileSize) || len(ops) < 8 {
-		return renderTile(b, ops, target, region, opts)
+	if hasGlobalFilter || (region.Dx() <= tileSize && region.Dy() <= tileSize) {
+		if opts.Background != nil {
+			clearSurfaceRegion(target, region, *opts.Background)
+		}
+		return renderTile(b, ops, []tileOpSpan{{start: 0, end: len(ops)}}, target, region, opts)
 	}
 	cols := (region.Dx() + tileSize - 1) / tileSize
 	rows := (region.Dy() + tileSize - 1) / tileSize
 	totalTiles := cols * rows
-	if workers > totalTiles {
-		workers = totalTiles
+	bins := binTileOps(ops, region, cols, rows)
+	hasBg := opts.Background != nil
+	var bgEncoded Color
+	if hasBg {
+		bgEncoded = encodeColorForSpace(*opts.Background, target.Space)
+	}
+	var tileIndices []int
+	if !hasBg {
+		tileIndices = make([]int, 0, totalTiles)
+		for i := range bins {
+			if len(bins[i]) > 0 {
+				tileIndices = append(tileIndices, i)
+			}
+		}
+		if len(tileIndices) == 0 {
+			return nil
+		}
+	}
+	taskCount := totalTiles
+	if !hasBg {
+		taskCount = len(tileIndices)
+	}
+	if workers > taskCount {
+		workers = taskCount
+	}
+	execTile := func(ti int) error {
+		tx, ty := ti%cols, ti/cols
+		tileRect := makeTileRect(region, tx, ty)
+		if hasBg {
+			clearSurfaceRegionEncoded(target, tileRect, bgEncoded)
+		}
+		if len(bins[ti]) == 0 {
+			return nil
+		}
+		return renderTile(b, ops, bins[ti], target, tileRect, opts)
 	}
 	if workers <= 1 {
-		for ty := range rows {
-			for tx := range cols {
-				tileRect := makeTileRect(region, tx, ty)
-				if err := renderTile(b, ops, target, tileRect, opts); err != nil {
-					return err
-				}
+		for k := range taskCount {
+			ti := k
+			if !hasBg {
+				ti = tileIndices[k]
+			}
+			if err := execTile(ti); err != nil {
+				return err
 			}
 		}
 		return nil
 	}
-	tileCh := make(chan image.Rectangle, totalTiles)
-	for ty := range rows {
-		for tx := range cols {
-			tileCh <- makeTileRect(region, tx, ty)
-		}
-	}
-	close(tileCh)
+	var nextTask atomic.Int32
 	var firstErr error
 	var errOnce sync.Once
 	var wg sync.WaitGroup
@@ -241,11 +305,16 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	for range workers {
 		go func() {
 			defer wg.Done()
-			for tileRect := range tileCh {
-				if b.checkContext() != nil {
+			for {
+				idx := int(nextTask.Add(1) - 1)
+				if idx >= taskCount || b.checkContext() != nil {
 					return
 				}
-				if err := renderTile(b, ops, target, tileRect, opts); err != nil {
+				ti := idx
+				if !hasBg {
+					ti = tileIndices[idx]
+				}
+				if err := execTile(ti); err != nil {
 					errOnce.Do(func() { firstErr = err })
 					return
 				}
@@ -259,6 +328,147 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	return b.checkContext()
 }
 
+// runStrokeJobs 按并发度展开场景中全部描边任务并回填至各自独占的compiledOp槽位
+// 入参: b 预算跟踪器, ops 编译命令列表, jobs 待展开描边任务列表, workers 并发工作数
+// 返回: error 取消错误
+func runStrokeJobs(b *budget, ops []compiledOp, jobs []strokeCompileJob, workers int) error {
+	runOne := func(job strokeCompileJob) {
+		if job.hairline {
+			devPath := job.path.Transform(job.matrix)
+			devStyle := job.style
+			devStyle.Width = max(job.style.Width, 1)
+			devStyle.Hairline = false
+			devStyle.Tolerance = job.tol
+			stroked, err := StrokePath(devPath, devStyle)
+			if err != nil || stroked.Empty() {
+				return
+			}
+			bounds := stroked.Bounds().Expand(1, 1)
+			ops[job.opIdx].path = stroked
+			ops[job.opIdx].bounds = bounds
+			ops[job.opIdx].pxBounds = rectToPixelBounds(bounds)
+			ops[job.opIdx].matrix = Identity()
+			return
+		}
+		style := job.style
+		if style.Tolerance <= 0 {
+			style.Tolerance = job.tol / max(job.matrix.MaxScale(), 1e-6)
+		}
+		stroked, err := StrokePath(job.path, style)
+		if err != nil || stroked.Empty() {
+			return
+		}
+		bounds := stroked.Bounds().Transform(job.matrix).Expand(1, 1)
+		ops[job.opIdx].path = stroked
+		ops[job.opIdx].bounds = bounds
+		ops[job.opIdx].pxBounds = rectToPixelBounds(bounds)
+	}
+	if workers <= 1 || len(jobs) < 4 {
+		for i, job := range jobs {
+			if i&31 == 0 {
+				if err := b.checkContext(); err != nil {
+					return err
+				}
+			}
+			runOne(job)
+		}
+		return nil
+	}
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+	var nextJob atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextJob.Add(1) - 1)
+				if idx >= len(jobs) || b.checkContext() != nil {
+					return
+				}
+				runOne(jobs[idx])
+			}
+		}()
+	}
+	wg.Wait()
+	return b.checkContext()
+}
+
+// binTileOps 使用两遍平铺分配将顶层图元与顶层图层子树按像素包围盒保序分桶到各瓦片
+// 入参: ops 已编译命令列表, region 渲染视口矩形, cols 瓦片列数, rows 瓦片行数
+// 返回: [][]tileOpSpan 各瓦片命中的保序命令区间列表
+func binTileOps(ops []compiledOp, region image.Rectangle, cols, rows int) [][]tileOpSpan {
+	type topItem struct {
+		start, end         int
+		tx0, ty0, tx1, ty1 int
+	}
+	totalTiles := cols * rows
+	counts := make([]int, totalTiles)
+	items := make([]topItem, 0, min(len(ops), 256))
+	totalEntries := 0
+	for i := 0; i < len(ops); i++ {
+		start := i
+		end := i + 1
+		box := ops[i].pxBounds
+		if ops[i].op == opPushLayer {
+			if ops[i].pairIdx > i {
+				end = ops[i].pairIdx + 1
+				i = ops[i].pairIdx
+			} else {
+				end = len(ops)
+				i = len(ops) - 1
+			}
+		} else if ops[i].op == opPopLayer {
+			continue
+		}
+		clipped := box.Intersect(region)
+		if clipped.Empty() {
+			continue
+		}
+		tx0 := (clipped.Min.X - region.Min.X) / tileSize
+		ty0 := (clipped.Min.Y - region.Min.Y) / tileSize
+		tx1 := (clipped.Max.X - 1 - region.Min.X) / tileSize
+		ty1 := (clipped.Max.Y - 1 - region.Min.Y) / tileSize
+		items = append(items, topItem{start: start, end: end, tx0: tx0, ty0: ty0, tx1: tx1, ty1: ty1})
+		for ty := ty0; ty <= ty1; ty++ {
+			rowOff := ty * cols
+			for tx := tx0; tx <= tx1; tx++ {
+				counts[rowOff+tx]++
+				totalEntries++
+			}
+		}
+	}
+	bins := make([][]tileOpSpan, totalTiles)
+	if totalEntries == 0 {
+		return bins
+	}
+	flat := make([]tileOpSpan, 0, totalEntries)
+	pos := 0
+	for i, c := range counts {
+		if c > 0 {
+			bins[i] = flat[pos : pos : pos+c]
+			pos += c
+		}
+	}
+	for _, it := range items {
+		for ty := it.ty0; ty <= it.ty1; ty++ {
+			rowOff := ty * cols
+			for tx := it.tx0; tx <= it.tx1; tx++ {
+				ti := rowOff + tx
+				bin := bins[ti]
+				if n := len(bin); n > 0 && bin[n-1].end == it.start {
+					bin[n-1].end = it.end
+				} else {
+					bins[ti] = append(bin, tileOpSpan{start: it.start, end: it.end})
+				}
+			}
+		}
+	}
+	return bins
+}
+
 // makeTileRect 计算指定瓦片行列对应的裁剪后像素矩形
 // 入参: region 总渲染区域, tx 列号, ty 行号
 // 返回: image.Rectangle 瓦片像素矩形
@@ -270,13 +480,14 @@ func makeTileRect(region image.Rectangle, tx, ty int) image.Rectangle {
 	return image.Rect(x0, y0, x1, y1)
 }
 
-// compileSceneOps 递归展平嵌套Scene与Stroke为设备坐标扁平命令列表并预编译网格与底纹资源
-// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 嵌套深度, out 输出切片指针
+// compileSceneOps 递归展平嵌套Scene并收集待并发轮廓展开的Stroke任务，同时预编译网格、底纹与渐变LUT资源
+// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 嵌套深度, target 目标表面, hdrPeakNits HDR峰值亮度, out 输出切片指针, jobs 待展开描边任务列表指针
 // 返回: error 预算或取消错误
-func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth int, out *[]compiledOp) error {
+func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth int, target *Surface, hdrPeakNits float64, out *[]compiledOp, jobs *[]strokeCompileJob) error {
 	if b.limits.MaxLayers > 0 && depth > b.limits.MaxLayers {
 		return ErrLimit
 	}
+	fastGrad := target.Format == PixelRGBA8Premul && target.Space.IsSRGB()
 	for i, op := range s.ops {
 		if i&63 == 0 {
 			if err := b.checkContext(); err != nil {
@@ -294,17 +505,26 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			if err != nil {
 				return err
 			}
+			bounds := p.Bounds().Transform(m).Expand(1, 1)
+			paintInv, hasPaintInv := preparePaintMatrix(paint, m)
+			gradLUT, gradBgPx, gradHasBg := compileGradientLUT(paint, fastGrad, hdrPeakNits)
 			*out = append(*out, compiledOp{
 				op:          opFill,
-				bounds:      p.Bounds().Transform(m).Expand(1, 1),
+				bounds:      bounds,
+				pxBounds:    rectToPixelBounds(bounds),
 				path:        p,
 				rule:        c.rule,
 				paint:       paint,
 				mesh:        compileMeshBVH(paint, m, tol),
+				gradLUT:     gradLUT,
+				gradBgPx:    gradBgPx,
+				gradHasBg:   gradHasBg,
 				patternSurf: patSurf,
 				patternTile: patTile,
 				matrix:      m,
 				paintMatrix: m,
+				paintInv:    paintInv,
+				hasPaintInv: hasPaintInv,
 			})
 		case opStroke:
 			c := s.strokeOps[idx]
@@ -316,57 +536,41 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			if err != nil {
 				return err
 			}
-			if style.Hairline {
-				devPath := srcPath.Transform(m)
-				devStyle := style
-				devStyle.Width = max(style.Width, 1)
-				devStyle.Hairline = false
-				devStyle.Tolerance = tol
-				stroked, err := StrokePath(devPath, devStyle)
-				if err != nil || stroked.Empty() {
-					continue
-				}
-				*out = append(*out, compiledOp{
-					op:          opFill,
-					bounds:      stroked.Bounds().Expand(1, 1),
-					path:        stroked,
-					rule:        FillNonZero,
-					paint:       paint,
-					mesh:        compileMeshBVH(paint, m, tol),
-					patternSurf: patSurf,
-					patternTile: patTile,
-					matrix:      Identity(),
-					paintMatrix: m,
-				})
-				continue
-			}
-			localTol := tol / max(m.MaxScale(), 1e-6)
-			if style.Tolerance <= 0 {
-				style.Tolerance = localTol
-			}
-			stroked, err := StrokePath(srcPath, style)
-			if err != nil || stroked.Empty() {
-				continue
-			}
+			paintInv, hasPaintInv := preparePaintMatrix(paint, m)
+			gradLUT, gradBgPx, gradHasBg := compileGradientLUT(paint, fastGrad, hdrPeakNits)
+			opIdx := len(*out)
 			*out = append(*out, compiledOp{
 				op:          opFill,
-				bounds:      stroked.Bounds().Transform(m).Expand(1, 1),
-				path:        stroked,
 				rule:        FillNonZero,
 				paint:       paint,
 				mesh:        compileMeshBVH(paint, m, tol),
+				gradLUT:     gradLUT,
+				gradBgPx:    gradBgPx,
+				gradHasBg:   gradHasBg,
 				patternSurf: patSurf,
 				patternTile: patTile,
 				matrix:      m,
 				paintMatrix: m,
+				paintInv:    paintInv,
+				hasPaintInv: hasPaintInv,
+			})
+			*jobs = append(*jobs, strokeCompileJob{
+				opIdx:    opIdx,
+				path:     srcPath,
+				style:    style,
+				matrix:   m,
+				tol:      tol,
+				hairline: style.Hairline,
 			})
 		case opDrawImage:
 			c := s.images[idx]
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			inv, hasInv := m.Invert()
+			bounds := c.dst.Transform(m).Expand(1, 1)
 			*out = append(*out, compiledOp{
 				op:          opDrawImage,
-				bounds:      c.dst.Transform(m).Expand(1, 1),
+				bounds:      bounds,
+				pxBounds:    rectToPixelBounds(bounds),
 				surface:     s.surfaces[c.surfIdx],
 				dstRect:     c.dst,
 				matrix:      m,
@@ -385,9 +589,12 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				return err
 			}
 			inv, hasInv := m.Invert()
+			paintInv, hasPaintInv := preparePaintMatrix(paint, m)
+			bounds := c.dst.Transform(m).Expand(1, 1)
 			*out = append(*out, compiledOp{
 				op:          opDrawMask,
-				bounds:      c.dst.Transform(m).Expand(1, 1),
+				bounds:      bounds,
+				pxBounds:    rectToPixelBounds(bounds),
 				surface:     s.surfaces[c.surfIdx],
 				dstRect:     c.dst,
 				paint:       paint,
@@ -396,6 +603,8 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				patternTile: patTile,
 				matrix:      m,
 				paintMatrix: m,
+				paintInv:    paintInv,
+				hasPaintInv: hasPaintInv,
 				invMatrix:   inv,
 				hasInv:      hasInv,
 				filter:      c.filter,
@@ -406,12 +615,12 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			if c.opacity < 1 {
 				*out = append(*out, compiledOp{op: opPushLayer, matrix: m, layer: LayerSpec{Opacity: new(c.opacity), Isolated: true}})
-				if err := compileSceneOps(b, sub, m, tol, depth+1, out); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, target, hdrPeakNits, out, jobs); err != nil {
 					return err
 				}
 				*out = append(*out, compiledOp{op: opPopLayer})
 			} else {
-				if err := compileSceneOps(b, sub, m, tol, depth+1, out); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, target, hdrPeakNits, out, jobs); err != nil {
 					return err
 				}
 			}
@@ -464,6 +673,7 @@ func computeLayerBounds(ops []compiledOp, regionBounds Rect) {
 				b = b.Intersect(push.layer.Clip.Bounds().Transform(push.matrix).Expand(1, 1))
 			}
 			push.bounds = b
+			push.pxBounds = rectToPixelBounds(b)
 			if len(stack) > 0 && !b.Empty() {
 				parent := &stack[len(stack)-1]
 				if !parent.hasBounds {
@@ -488,19 +698,16 @@ func computeLayerBounds(ops []compiledOp, regionBounds Rect) {
 	for _, rem := range stack {
 		ops[rem.pushIdx].pairIdx = len(ops) - 1
 		ops[rem.pushIdx].bounds = regionBounds
+		ops[rem.pushIdx].pxBounds = rectToPixelBounds(regionBounds)
 	}
 }
 
-// renderTile 在单个瓦片矩形内顺序执行全部命中该瓦片的命令并处理嵌套图层合成
-// 入参: b 预算跟踪器, ops 已展平命令列表, dst 目标表面, tileRect 瓦片像素矩形, opts 渲染选项
+// renderTile 在单个瓦片矩形内顺序执行命中的命令区间并处理嵌套图层合成
+// 入参: b 预算跟踪器, ops 已展平命令列表, spans 该瓦片命中的命令区间列表, dst 目标表面, tileRect 瓦片像素矩形, opts 渲染选项
 // 返回: error 渲染或取消错误
-func renderTile(b *budget, ops []compiledOp, dst *Surface, tileRect image.Rectangle, opts RenderOptions) error {
-	if tileRect.Empty() {
+func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, tileRect image.Rectangle, opts RenderOptions) error {
+	if tileRect.Empty() || len(spans) == 0 {
 		return nil
-	}
-	tileBounds := Rect{
-		Min: Point{X: float64(tileRect.Min.X), Y: float64(tileRect.Min.Y)},
-		Max: Point{X: float64(tileRect.Max.X), Y: float64(tileRect.Max.Y)},
 	}
 	ras := acquireRasterizer(tileRect)
 	defer releaseRasterizer(ras)
@@ -520,251 +727,251 @@ func renderTile(b *budget, ops []compiledOp, dst *Surface, tileRect image.Rectan
 			releaseLayerBuffers(b, &stack[i])
 		}
 	}()
-	for i := 0; i < len(ops); i++ {
-		if i&63 == 0 {
-			if err := b.checkContext(); err != nil {
-				return err
-			}
-		}
-		cmd := &ops[i]
-		switch cmd.op {
-		case opPushLayer:
-			if cmd.layer.BackdropFilter == nil && (curClip.Empty() || !cmd.bounds.Overlaps(tileBounds)) {
-				if cmd.pairIdx > i {
-					i = cmd.pairIdx
-					continue
+	step := 0
+	for _, sp := range spans {
+		for i := sp.start; i < sp.end; i++ {
+			step++
+			if step&63 == 0 {
+				if err := b.checkContext(); err != nil {
+					return err
 				}
 			}
-			st := tileLayerState{
-				spec:         cmd.layer,
-				matrix:       cmd.matrix,
-				clipRect:     curClip,
-				prevMask:     curMask,
-				prevTarget:   curTarget,
-				prevOrigin:   curOrigin,
-				prevKnockout: curKnockout,
-				prevTracker:  curTracker,
-			}
-			if curClip.Empty() {
-				st.skipped = true
+			cmd := &ops[i]
+			switch cmd.op {
+			case opPushLayer:
+				if cmd.layer.BackdropFilter == nil && (curClip.Empty() || !cmd.pxBounds.Overlaps(tileRect)) {
+					if cmd.pairIdx > i {
+						i = cmd.pairIdx
+						continue
+					}
+				}
+				st := tileLayerState{
+					spec:         cmd.layer,
+					matrix:       cmd.matrix,
+					clipRect:     curClip,
+					prevMask:     curMask,
+					prevTarget:   curTarget,
+					prevOrigin:   curOrigin,
+					prevKnockout: curKnockout,
+					prevTracker:  curTracker,
+				}
+				if curClip.Empty() {
+					st.skipped = true
+					stack = append(stack, st)
+					continue
+				}
+				if cmd.layer.Filter == nil && cmd.layer.BackdropFilter == nil && !cmd.pxBounds.Empty() {
+					curClip = curClip.Intersect(cmd.pxBounds)
+				}
+				if cmd.layer.Bounds != nil && !curClip.Empty() {
+					lb := cmd.layer.Bounds.Transform(cmd.matrix)
+					curClip = curClip.Intersect(rectToPixelBounds(lb))
+				}
+				needOffscreen := cmd.layer.needsOffscreen() || curKnockout != nil
+				if !cmd.layer.Clip.Empty() && !curClip.Empty() {
+					cb := cmd.layer.Clip.Bounds().Transform(cmd.matrix)
+					curClip = curClip.Intersect(rectToPixelBounds(cb))
+					if !curClip.Empty() {
+						if rectBounds, isRect := pathAxisAlignedPixelRect(cmd.layer.Clip, cmd.matrix); isRect {
+							curClip = curClip.Intersect(rectBounds)
+						} else {
+							maskBuf, owned, maskBytes, err := allocTileMask(b, tileRect)
+							if err != nil {
+								releaseLayerBuffers(b, &st)
+								return err
+							}
+							st.memBytes += maskBytes
+							ras.reset(curClip)
+							ras.addPath(cmd.layer.Clip, cmd.matrix, tol)
+							if err := b.addEdges(int64(len(ras.cells))); err != nil {
+								releaseLayerBuffers(b, &st)
+								return err
+							}
+							tw := tileRect.Dx()
+							ras.sweep(cmd.layer.ClipRule, func(y, x0, x1 int, cov uint8) {
+								rowOff := (y - tileRect.Min.Y) * tw
+								for x := x0; x < x1; x++ {
+									idx := rowOff + (x - tileRect.Min.X)
+									if curMask != nil {
+										maskBuf[idx] = uint8(div255(uint32(cov) * uint32(curMask[idx])))
+									} else {
+										maskBuf[idx] = cov
+									}
+								}
+							})
+							if needOffscreen {
+								st.layerMask = maskBuf
+								st.ownedMask = maskBuf
+								st.ownMask = owned
+							} else {
+								curMask = maskBuf
+								st.ownedMask = maskBuf
+								st.ownMask = owned
+							}
+						}
+					}
+				}
+				if curClip.Empty() {
+					releaseLayerBuffers(b, &st)
+					curClip = st.clipRect
+					curMask = st.prevMask
+					if cmd.pairIdx > i {
+						i = cmd.pairIdx
+						continue
+					}
+					st.skipped = true
+					stack = append(stack, st)
+					continue
+				}
+				if needOffscreen {
+					if st.layerMask == nil && curMask != nil {
+						st.layerMask = curMask
+					}
+					offRect := curClip
+					if cmd.layer.Filter != nil || cmd.layer.BackdropFilter != nil || cmd.layer.Mask != nil {
+						offRect = tileRect
+					}
+					off, buf, offBytes, err := allocTileOffscreen(b, offRect, dst.Format, dst.Space)
+					if err != nil {
+						releaseLayerBuffers(b, &st)
+						return err
+					}
+					st.memBytes += offBytes
+					st.offscreen = off
+					st.offRect = offRect
+					st.ownOffBuf = buf
+					if cmd.layer.Knockout {
+						ks := &knockoutState{
+							isolated: cmd.layer.Isolated,
+							origin:   offRect.Min,
+							width:    offRect.Dx(),
+							shape:    make([]float32, offRect.Dx()*offRect.Dy()),
+						}
+						if !cmd.layer.Isolated {
+							back, backBuf, backBytes, berr := allocTileOffscreen(b, offRect, dst.Format, dst.Space)
+							if berr != nil {
+								releaseLayerBuffers(b, &st)
+								return berr
+							}
+							st.memBytes += backBytes
+							st.ownBackBuf = backBuf
+							copySurfaceRegion(back, st.prevTarget, offRect, st.prevOrigin)
+							copySurfaceRegion(off, back, image.Rect(0, 0, off.Width, off.Height), image.Point{})
+							ks.backdrop = back
+						}
+						st.knockout = ks
+						curKnockout = ks
+						curTracker = nil
+					} else if curKnockout != nil || curTracker != nil {
+						st.tracker = &shapeTracker{
+							origin: offRect.Min,
+							width:  offRect.Dx(),
+							shape:  make([]float32, offRect.Dx()*offRect.Dy()),
+						}
+						curKnockout = nil
+						curTracker = st.tracker
+					}
+					curTarget = off
+					curOrigin = offRect.Min
+					curMask = nil
+				}
 				stack = append(stack, st)
-				continue
-			}
-			if cmd.layer.Filter == nil && cmd.layer.BackdropFilter == nil && !cmd.bounds.Empty() {
-				curClip = curClip.Intersect(rectToPixelBounds(cmd.bounds))
-			}
-			if cmd.layer.Bounds != nil && !curClip.Empty() {
-				lb := cmd.layer.Bounds.Transform(cmd.matrix)
-				lr := rectToPixelBounds(lb)
-				curClip = curClip.Intersect(lr)
-			}
-			needOffscreen := cmd.layer.needsOffscreen() || curKnockout != nil
-			if !cmd.layer.Clip.Empty() && !curClip.Empty() {
-				cb := cmd.layer.Clip.Bounds().Transform(cmd.matrix)
-				curClip = curClip.Intersect(rectToPixelBounds(cb))
-				if !curClip.Empty() {
-					if rectBounds, isRect := pathAxisAlignedPixelRect(cmd.layer.Clip, cmd.matrix); isRect {
-						curClip = curClip.Intersect(rectBounds)
-					} else {
-						maskBuf, owned, maskBytes, err := allocTileMask(b, tileRect)
+			case opPopLayer:
+				if len(stack) == 0 {
+					continue
+				}
+				st := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if st.offscreen != nil && !st.skipped {
+					src := st.offscreen
+					if st.spec.Filter != nil {
+						filtered, err := st.spec.Filter.Apply(b.ctx, src)
 						if err != nil {
 							releaseLayerBuffers(b, &st)
 							return err
 						}
-						st.memBytes += maskBytes
-						ras.reset(curClip)
-						ras.addPath(cmd.layer.Clip, cmd.matrix, tol)
-						if err := b.addEdges(int64(len(ras.cells))); err != nil {
+						if filtered != nil {
+							src = filtered
+						}
+					}
+					var softMask *Surface
+					var maskMem int64
+					if st.spec.Mask != nil {
+						var err error
+						softMask, maskMem, err = renderSoftMask(b, st.spec.Mask, st.matrix, tileRect)
+						if err != nil {
 							releaseLayerBuffers(b, &st)
 							return err
 						}
-						tw := tileRect.Dx()
-						ras.sweep(cmd.layer.ClipRule, func(y, x0, x1 int, cov uint8) {
-							rowOff := (y - tileRect.Min.Y) * tw
-							for x := x0; x < x1; x++ {
-								idx := rowOff + (x - tileRect.Min.X)
-								if curMask != nil {
-									maskBuf[idx] = uint8((uint32(cov)*uint32(curMask[idx]) + 127) / 255)
-								} else {
-									maskBuf[idx] = cov
-								}
-							}
-						})
-						if needOffscreen {
-							st.layerMask = maskBuf
-							st.ownedMask = maskBuf
-							st.ownMask = owned
-						} else {
-							curMask = maskBuf
-							st.ownedMask = maskBuf
-							st.ownMask = owned
+					}
+					if st.spec.BackdropFilter != nil {
+						if err := applyBackdropFilter(b, st.spec.BackdropFilter, st.prevTarget, st.prevOrigin, st.offRect, tileRect, curClip, softMask, st.spec.Mask, st.layerMask); err != nil {
+							b.releaseMemory(maskMem)
+							releaseLayerBuffers(b, &st)
+							return err
 						}
 					}
+					if st.prevKnockout != nil {
+						var childShape []float32
+						if st.knockout != nil {
+							childShape = st.knockout.shape
+						} else if st.tracker != nil {
+							childShape = st.tracker.shape
+						}
+						compositeIntoKnockout(src, st.offRect, childShape, st.knockout, st.prevKnockout, st.prevTarget, tileRect, curClip, st.spec.effectiveOpacity(), st.spec.Blend, softMask, st.spec.Mask, st.layerMask)
+					} else if st.knockout != nil && !st.spec.Isolated {
+						compositeNonIsolatedKnockout(src, st.offRect, st.knockout, st.prevTarget, st.prevOrigin, tileRect, curClip, st.spec.effectiveOpacity(), st.spec.Blend, softMask, st.spec.Mask, st.layerMask)
+					} else {
+						compositeOffscreen(src, st.offRect.Min, st.prevTarget, st.prevOrigin, tileRect, curClip, st.spec.effectiveOpacity(), st.spec.Blend, softMask, st.spec.Mask, st.layerMask)
+					}
+					if st.prevTracker != nil {
+						var childShape []float32
+						if st.knockout != nil {
+							childShape = st.knockout.shape
+						} else if st.tracker != nil {
+							childShape = st.tracker.shape
+						}
+						mergeChildShape(st.prevTracker, childShape, st.offRect, tileRect, curClip, softMask, st.spec.Mask, st.layerMask)
+					}
+					b.releaseMemory(maskMem)
 				}
-			}
-			if curClip.Empty() {
-				releaseLayerBuffers(b, &st)
+				curTarget = st.prevTarget
+				curOrigin = st.prevOrigin
 				curClip = st.clipRect
 				curMask = st.prevMask
-				if cmd.pairIdx > i {
-					i = cmd.pairIdx
+				curKnockout = st.prevKnockout
+				curTracker = st.prevTracker
+				releaseLayerBuffers(b, &st)
+			case opFill:
+				drawClip := curClip.Intersect(cmd.pxBounds)
+				if drawClip.Empty() {
 					continue
 				}
-				st.skipped = true
-				stack = append(stack, st)
-				continue
-			}
-			if needOffscreen {
-				if st.layerMask == nil && curMask != nil {
-					st.layerMask = curMask
-				}
-				offRect := curClip
-				if cmd.layer.Filter != nil || cmd.layer.BackdropFilter != nil || cmd.layer.Mask != nil {
-					offRect = tileRect
-				}
-				off, buf, offBytes, err := allocTileOffscreen(b, offRect, dst.Format, dst.Space)
-				if err != nil {
-					releaseLayerBuffers(b, &st)
+				ras.reset(drawClip)
+				ras.addPath(cmd.path, cmd.matrix, tol)
+				if err := b.addEdges(int64(len(ras.cells))); err != nil {
 					return err
 				}
-				st.memBytes += offBytes
-				st.offscreen = off
-				st.offRect = offRect
-				st.ownOffBuf = buf
-				if cmd.layer.Knockout {
-					ks := &knockoutState{
-						isolated: cmd.layer.Isolated,
-						origin:   offRect.Min,
-						width:    offRect.Dx(),
-						shape:    make([]float32, offRect.Dx()*offRect.Dy()),
-					}
-					if !cmd.layer.Isolated {
-						back, backBuf, backBytes, berr := allocTileOffscreen(b, offRect, dst.Format, dst.Space)
-						if berr != nil {
-							releaseLayerBuffers(b, &st)
-							return berr
-						}
-						st.memBytes += backBytes
-						st.ownBackBuf = backBuf
-						copySurfaceRegion(back, st.prevTarget, offRect, st.prevOrigin)
-						copySurfaceRegion(off, back, image.Rect(0, 0, off.Width, off.Height), image.Point{})
-						ks.backdrop = back
-					}
-					st.knockout = ks
-					curKnockout = ks
-					curTracker = nil
-				} else if curKnockout != nil || curTracker != nil {
-					st.tracker = &shapeTracker{
-						origin: offRect.Min,
-						width:  offRect.Dx(),
-						shape:  make([]float32, offRect.Dx()*offRect.Dy()),
-					}
-					curKnockout = nil
-					curTracker = st.tracker
+				fillRasterSpans(ras, cmd, curTarget, curOrigin, tileRect, curMask, curKnockout, curTracker, opts)
+			case opDrawImage:
+				if !cmd.hasInv || cmd.surface == nil {
+					continue
 				}
-				curTarget = off
-				curOrigin = offRect.Min
-				curMask = nil
-			}
-			stack = append(stack, st)
-		case opPopLayer:
-			if len(stack) == 0 {
-				continue
-			}
-			st := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if st.offscreen != nil && !st.skipped {
-				src := st.offscreen
-				if st.spec.Filter != nil {
-					filtered, err := st.spec.Filter.Apply(b.ctx, src)
-					if err != nil {
-						releaseLayerBuffers(b, &st)
-						return err
-					}
-					if filtered != nil {
-						src = filtered
-					}
+				drawClip := curClip.Intersect(cmd.pxBounds)
+				if drawClip.Empty() {
+					continue
 				}
-				var softMask *Surface
-				var maskMem int64
-				if st.spec.Mask != nil {
-					var err error
-					softMask, maskMem, err = renderSoftMask(b, st.spec.Mask, st.matrix, tileRect)
-					if err != nil {
-						releaseLayerBuffers(b, &st)
-						return err
-					}
+				drawTransformedImage(cmd, curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curTracker)
+			case opDrawMask:
+				if !cmd.hasInv || cmd.surface == nil {
+					continue
 				}
-				if st.spec.BackdropFilter != nil {
-					if err := applyBackdropFilter(b, st.spec.BackdropFilter, st.prevTarget, st.prevOrigin, st.offRect, tileRect, curClip, softMask, st.spec.Mask, st.layerMask); err != nil {
-						b.releaseMemory(maskMem)
-						releaseLayerBuffers(b, &st)
-						return err
-					}
+				drawClip := curClip.Intersect(cmd.pxBounds)
+				if drawClip.Empty() {
+					continue
 				}
-				if st.prevKnockout != nil {
-					var childShape []float32
-					if st.knockout != nil {
-						childShape = st.knockout.shape
-					} else if st.tracker != nil {
-						childShape = st.tracker.shape
-					}
-					compositeIntoKnockout(src, st.offRect, childShape, st.knockout, st.prevKnockout, st.prevTarget, tileRect, curClip, st.spec.effectiveOpacity(), st.spec.Blend, softMask, st.spec.Mask, st.layerMask)
-				} else if st.knockout != nil && !st.spec.Isolated {
-					compositeNonIsolatedKnockout(src, st.offRect, st.knockout, st.prevTarget, st.prevOrigin, tileRect, curClip, st.spec.effectiveOpacity(), st.spec.Blend, softMask, st.spec.Mask, st.layerMask)
-				} else {
-					compositeOffscreen(src, st.offRect.Min, st.prevTarget, st.prevOrigin, tileRect, curClip, st.spec.effectiveOpacity(), st.spec.Blend, softMask, st.spec.Mask, st.layerMask)
-				}
-				if st.prevTracker != nil {
-					var childShape []float32
-					if st.knockout != nil {
-						childShape = st.knockout.shape
-					} else if st.tracker != nil {
-						childShape = st.tracker.shape
-					}
-					mergeChildShape(st.prevTracker, childShape, st.offRect, tileRect, curClip, softMask, st.spec.Mask, st.layerMask)
-				}
-				b.releaseMemory(maskMem)
+				drawTransformedMask(cmd, curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curTracker, opts)
 			}
-			curTarget = st.prevTarget
-			curOrigin = st.prevOrigin
-			curClip = st.clipRect
-			curMask = st.prevMask
-			curKnockout = st.prevKnockout
-			curTracker = st.prevTracker
-			releaseLayerBuffers(b, &st)
-		case opFill:
-			if curClip.Empty() || !cmd.bounds.Overlaps(tileBounds) {
-				continue
-			}
-			drawClip := curClip.Intersect(rectToPixelBounds(cmd.bounds))
-			if drawClip.Empty() {
-				continue
-			}
-			ras.reset(drawClip)
-			ras.addPath(cmd.path, cmd.matrix, tol)
-			if err := b.addEdges(int64(len(ras.cells))); err != nil {
-				return err
-			}
-			fillRasterSpans(ras, cmd, curTarget, curOrigin, tileRect, curMask, curKnockout, curTracker, opts)
-		case opDrawImage:
-			if curClip.Empty() || !cmd.bounds.Overlaps(tileBounds) || !cmd.hasInv || cmd.surface == nil {
-				continue
-			}
-			drawClip := curClip.Intersect(rectToPixelBounds(cmd.bounds))
-			if drawClip.Empty() {
-				continue
-			}
-			drawTransformedImage(cmd, curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curTracker)
-		case opDrawMask:
-			if curClip.Empty() || !cmd.bounds.Overlaps(tileBounds) || !cmd.hasInv || cmd.surface == nil {
-				continue
-			}
-			drawClip := curClip.Intersect(rectToPixelBounds(cmd.bounds))
-			if drawClip.Empty() {
-				continue
-			}
-			drawTransformedMask(cmd, curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curTracker, opts)
 		}
 	}
 	return nil
@@ -797,7 +1004,7 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 				if mc == 0 {
 					continue
 				}
-				c := uint8((uint32(cov)*uint32(mc) + 127) / 255)
+				c := uint8(div255(uint32(cov) * uint32(mc)))
 				if c == 0 {
 					continue
 				}
@@ -807,14 +1014,13 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 		})
 		return
 	}
-	if ks == nil && tr == nil && (cmd.paint.Kind == PaintLinear || cmd.paint.Kind == PaintRadial) && cmd.paint.Gradient != nil && cmd.paint.Gradient.Sample == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
-		total := cmd.paintMatrix.Mul(normalizeMatrix(cmd.paint.Gradient.Matrix))
-		if paintInv, hasInv := total.Invert(); hasInv {
-			fillGradientSpansRGBA8(ras, cmd.rule, cmd.paint.Kind, cmd.paint.Gradient, paintInv, target, origin, tileRect, clipMask, opts.HDRPeakNits)
+	if ks == nil && tr == nil && cmd.gradLUT != nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
+		if cmd.hasPaintInv {
+			fillGradientSpansRGBA8(ras, cmd.rule, cmd.paint.Kind, cmd.paint.Gradient, cmd.paintInv, cmd.gradLUT, cmd.gradBgPx, cmd.gradHasBg, target, origin, tileRect, clipMask)
 		}
 		return
 	}
-	paintInv, hasPaintInv := preparePaintMatrix(cmd.paint, cmd.paintMatrix)
+	paintInv, hasPaintInv := cmd.paintInv, cmd.hasPaintInv
 	patternSurf, patternTile := cmd.patternSurf, cmd.patternTile
 	toneMap := opts.HDRPeakNits > 0 && target.Format != PixelRGBA32FPremul
 	const inv255 = float32(1.0 / 255.0)
@@ -828,7 +1034,7 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 				if mc == 0 {
 					continue
 				}
-				c = uint8((uint32(cov)*uint32(mc) + 127) / 255)
+				c = uint8(div255(uint32(cov) * uint32(mc)))
 				if c == 0 {
 					continue
 				}
@@ -889,21 +1095,26 @@ func preparePaintMatrix(paint Paint, mat Matrix) (Matrix, bool) {
 	return Matrix{}, false
 }
 
-// fillGradientSpansRGBA8 使用栈上1024级预乘RGBA8查找表高速渲染线性与双圆径向渐变Span
-// 入参: ras 解析光栅器, rule 填充规则, kind 渐变类型, g 渐变规格, paintInv 设备到渐变局部逆矩阵, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码, hdrPeakNits 可选HDR峰值亮度
-func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKind, g *GradientSpec, paintInv Matrix, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte, hdrPeakNits float64) {
+// compileGradientLUT 在帧编译阶段预构建1024级预乘RGBA8打包查找表供全帧瓦片共享
+// 入参: paint 着色器, fastGrad 目标表面是否满足RGBA8 sRGB快路径, hdrPeakNits 可选HDR峰值亮度
+// 返回: *[1024]uint32 打包查找表, uint32 打包背景像素, bool 是否含可见背景
+func compileGradientLUT(paint Paint, fastGrad bool, hdrPeakNits float64) (*[1024]uint32, uint32, bool) {
+	if !fastGrad || (paint.Kind != PaintLinear && paint.Kind != PaintRadial) || paint.Gradient == nil || paint.Gradient.Sample != nil {
+		return nil, 0, false
+	}
+	g := paint.Gradient
 	const lutSize = 1024
 	const lutMax = lutSize - 1
-	var lut [lutSize][4]uint8
+	lut := new([lutSize]uint32)
 	for i := range lutSize {
 		col := evalGradientColor(g, float64(i)/float64(lutMax))
 		if hdrPeakNits > 0 {
 			col = ToneMapHDR(col, hdrPeakNits)
 		}
 		px := col.ToRGBA8()
-		lut[i] = [4]uint8{px.R, px.G, px.B, px.A}
+		lut[i] = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
 	}
-	var bgPx [4]uint8
+	var bgPx uint32
 	hasBg := false
 	if g.Background != nil {
 		col := *g.Background
@@ -912,31 +1123,96 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 		}
 		px := col.ToRGBA8()
 		if px.A > 0 {
-			bgPx = [4]uint8{px.R, px.G, px.B, px.A}
+			bgPx = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
 			hasBg = true
 		}
 	}
+	return lut, bgPx, hasBg
+}
+
+// fillGradientSpansRGBA8 使用预编译1024级预乘RGBA8打包查找表高速渲染线性与双圆径向渐变Span
+// 入参: ras 解析光栅器, rule 填充规则, kind 渐变类型, g 渐变规格, paintInv 设备到渐变局部逆矩阵, lut 预编译查找表, bgPx 打包背景像素, hasBg 是否有背景色, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码
+func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKind, g *GradientSpec, paintInv Matrix, lut *[1024]uint32, bgPx uint32, hasBg bool, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte) {
+	const lutMax = 1023
 	tw := tileRect.Dx()
 	if kind == PaintLinear {
 		d := g.End.Sub(g.Start)
 		lenSq := d.LenSq()
 		var tdx, tdy, t00 float64
+		affine := paintInv.IsAffine()
 		if lenSq > 1e-18 {
 			invLen := 1.0 / lenSq
 			gx, gy := d.X*invLen, d.Y*invLen
-			if paintInv.IsAffine() {
+			if affine {
 				p := paintInv.AffineParams()
 				tdx = p[0]*gx + p[1]*gy
 				tdy = p[2]*gx + p[3]*gy
 				t00 = (p[4]-g.Start.X)*gx + (p[5]-g.Start.Y)*gy
 			}
 		}
-		affine := paintInv.IsAffine()
+		fastPad := affine && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
 		ras.sweep(rule, func(y, x0, x1 int, cov uint8) {
 			dy := y - origin.Y
 			row := target.Data[dy*target.Stride:]
 			mRow := (y - tileRect.Min.Y) * tw
 			py := float64(y) + 0.5
+			if fastPad {
+				t := (t00 + (float64(x0)+0.5)*tdx + py*tdy) * float64(lutMax)
+				dt := tdx * float64(lutMax)
+				if clipMask == nil && cov == 255 {
+					off := (x0 - origin.X) * 4
+					for range x1 - x0 {
+						idx := int(t + 0.5)
+						t += dt
+						if idx < 0 {
+							idx = 0
+						} else if idx > lutMax {
+							idx = lutMax
+						}
+						px := lut[idx]
+						a := uint8(px >> 24)
+						if a == 255 {
+							binary.LittleEndian.PutUint32(row[off:], px)
+						} else if a > 0 {
+							blendPixelRGBA8(row[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, 255, BlendNormal)
+						}
+						off += 4
+					}
+					return
+				}
+				for x := x0; x < x1; x++ {
+					idx := int(t + 0.5)
+					t += dt
+					c := cov
+					if clipMask != nil {
+						mc := clipMask[mRow+(x-tileRect.Min.X)]
+						if mc == 0 {
+							continue
+						}
+						c = uint8(div255(uint32(cov) * uint32(mc)))
+						if c == 0 {
+							continue
+						}
+					}
+					if idx < 0 {
+						idx = 0
+					} else if idx > lutMax {
+						idx = lutMax
+					}
+					px := lut[idx]
+					a := uint8(px >> 24)
+					if a == 0 {
+						continue
+					}
+					off := (x - origin.X) * 4
+					if c == 255 && a == 255 {
+						binary.LittleEndian.PutUint32(row[off:], px)
+					} else {
+						blendPixelRGBA8(row[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, BlendNormal)
+					}
+				}
+				return
+			}
 			t := t00 + (float64(x0)+0.5)*tdx + py*tdy
 			for x := x0; x < x1; x++ {
 				curT := t
@@ -955,13 +1231,13 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 					if mc == 0 {
 						continue
 					}
-					c = uint8((uint32(cov)*uint32(mc) + 127) / 255)
+					c = uint8(div255(uint32(cov) * uint32(mc)))
 					if c == 0 {
 						continue
 					}
 				}
 				mapped, ok := applySpread(curT, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd)
-				var px [4]uint8
+				var px uint32
 				if !ok {
 					if !hasBg {
 						continue
@@ -976,11 +1252,16 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 					}
 					px = lut[idx]
 				}
-				if px[3] == 0 {
+				a := uint8(px >> 24)
+				if a == 0 {
 					continue
 				}
 				off := (x - origin.X) * 4
-				blendPixelRGBA8(row[off:], px[0], px[1], px[2], px[3], c, BlendNormal)
+				if c == 255 && a == 255 {
+					binary.LittleEndian.PutUint32(row[off:], px)
+				} else {
+					blendPixelRGBA8(row[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, BlendNormal)
+				}
 			}
 		})
 		return
@@ -997,14 +1278,14 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 				if mc == 0 {
 					continue
 				}
-				c = uint8((uint32(cov)*uint32(mc) + 127) / 255)
+				c = uint8(div255(uint32(cov) * uint32(mc)))
 				if c == 0 {
 					continue
 				}
 			}
 			lp := paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: py})
 			val, ok := solveTwoCircleRadial(g.Start, g.R0, g.End, g.R1, lp, g.ExtendStart, g.ExtendEnd)
-			var px [4]uint8
+			var px uint32
 			if ok {
 				if mapped, mok := applySpread(val, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd); mok {
 					idx := int(mapped*float64(lutMax) + 0.5)
@@ -1024,11 +1305,16 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 			} else {
 				continue
 			}
-			if px[3] == 0 {
+			a := uint8(px >> 24)
+			if a == 0 {
 				continue
 			}
 			off := (x - origin.X) * 4
-			blendPixelRGBA8(row[off:], px[0], px[1], px[2], px[3], c, BlendNormal)
+			if c == 255 && a == 255 {
+				binary.LittleEndian.PutUint32(row[off:], px)
+			} else {
+				blendPixelRGBA8(row[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, BlendNormal)
+			}
 		}
 	})
 }
@@ -1232,7 +1518,7 @@ func drawTransformedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 	if dstW <= 0 || dstH <= 0 {
 		return
 	}
-	paintInv, hasPaintInv := preparePaintMatrix(cmd.paint, cmd.paintMatrix)
+	paintInv, hasPaintInv := cmd.paintInv, cmd.hasPaintInv
 	patternSurf, patternTile := cmd.patternSurf, cmd.patternTile
 	sxToPix := float64(mask.Width) / dstW
 	syToPix := float64(mask.Height) / dstH
@@ -1396,19 +1682,48 @@ func premulConvertSpace(pm Color, space ColorSpace, toLinear bool) Color {
 // clearSurfaceRegion 仅清空表面指定视口矩形内的像素并按目标色彩空间编码背景色
 // 入参: dst 目标表面, region 像素区域, c sRGB背景色
 func clearSurfaceRegion(dst *Surface, region image.Rectangle, c Color) {
-	c = encodeColorForSpace(c, dst.Space)
+	clearSurfaceRegionEncoded(dst, region, encodeColorForSpace(c, dst.Space))
+}
+
+// clearSurfaceRegionEncoded 使用已编码至目标色彩空间的背景色高速清空指定像素区域
+// 入参: dst 目标表面, region 像素区域, c 目标色彩空间背景色
+func clearSurfaceRegionEncoded(dst *Surface, region image.Rectangle, c Color) {
 	if region == image.Rect(0, 0, dst.Width, dst.Height) {
 		dst.Clear(c)
 		return
 	}
 	if dst.Format == PixelRGBA8Premul {
-		px := c.ToRGBA8()
-		for y := region.Min.Y; y < region.Max.Y; y++ {
-			o := y*dst.Stride + region.Min.X*4
-			for x := region.Min.X; x < region.Max.X; x++ {
-				dst.Data[o], dst.Data[o+1], dst.Data[o+2], dst.Data[o+3] = px.R, px.G, px.B, px.A
-				o += 4
+		rowBytes := region.Dx() * 4
+		if rowBytes <= 0 {
+			return
+		}
+		if c.A <= 0 {
+			for y := region.Min.Y; y < region.Max.Y; y++ {
+				o := y*dst.Stride + region.Min.X*4
+				clear(dst.Data[o : o+rowBytes])
 			}
+			return
+		}
+		px := c.ToRGBA8()
+		v := uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
+		firstOff := region.Min.Y*dst.Stride + region.Min.X*4
+		first := dst.Data[firstOff : firstOff+rowBytes]
+		if region.Dx() <= 8 {
+			for i := 0; i < rowBytes; i += 4 {
+				binary.LittleEndian.PutUint32(first[i:], v)
+			}
+		} else {
+			binary.LittleEndian.PutUint32(first[0:], v)
+			binary.LittleEndian.PutUint32(first[4:], v)
+			binary.LittleEndian.PutUint32(first[8:], v)
+			binary.LittleEndian.PutUint32(first[12:], v)
+			for filled := 16; filled < rowBytes; filled <<= 1 {
+				copy(first[filled:rowBytes], first[:filled])
+			}
+		}
+		for y := region.Min.Y + 1; y < region.Max.Y; y++ {
+			o := y*dst.Stride + region.Min.X*4
+			copy(dst.Data[o:o+rowBytes], first)
 		}
 		return
 	}

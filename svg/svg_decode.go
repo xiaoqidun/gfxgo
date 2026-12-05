@@ -139,9 +139,9 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 		switch t := tok.(type) {
 		case xml.StartElement:
 			tag := strings.ToLower(t.Name.Local)
-			node := &svgNode{
-				tag:   tag,
-				attrs: make(map[string]string, len(t.Attr)),
+			node := &svgNode{tag: tag}
+			if len(t.Attr) > 0 {
+				node.attrs = make(map[string]string, len(t.Attr))
 			}
 			for _, a := range t.Attr {
 				name := strings.ToLower(a.Name.Local)

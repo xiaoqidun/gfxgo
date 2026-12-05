@@ -428,10 +428,13 @@ func ConvexContains(outer, inner []Point) bool {
 // 入参: path 源路径, tol 离散容差
 // 返回: []polySeg 有向边列表
 func extractClosedSegments(path Path, tol float64) []polySeg {
-	subs := flattenSubpaths(path, tol)
+	sc := acquireStrokeScratch()
+	defer releaseStrokeScratch(sc)
+	flattenSubpathsInto(path, tol, &sc.subs, &sc.flatPts)
 	var out []polySeg
-	for _, sp := range subs {
-		pts := compactPolyline(sp.points, true)
+	for _, sp := range sc.subs {
+		pts := compactPolylineInto(sc.flatPts[sp.start:sp.start+sp.count], true, sc.compact[:0])
+		sc.compact = pts
 		if len(pts) < 3 {
 			continue
 		}

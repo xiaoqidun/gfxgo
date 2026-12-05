@@ -16,6 +16,7 @@ package gfxgo
 
 import (
 	"context"
+	"encoding/binary"
 	"image"
 	"math"
 )
@@ -221,37 +222,56 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 				}
 				scale := opByte
 				if cov < 255 {
-					scale = (scale*cov + 127) / 255
+					scale = div255(scale * cov)
 					if scale == 0 {
 						continue
 					}
 				}
-				sr, sg, sb := sRow[so], sRow[so+1], sRow[so+2]
+				sr, sg, sb := uint32(sRow[so]), uint32(sRow[so+1]), uint32(sRow[so+2])
 				do := (x - dstOrigin.X) * 4
 				if scale == 255 {
 					if sa == 255 {
-						dRow[do], dRow[do+1], dRow[do+2], dRow[do+3] = sr, sg, sb, 255
+						dRow[do], dRow[do+1], dRow[do+2], dRow[do+3] = uint8(sr), uint8(sg), uint8(sb), 255
 						continue
 					}
-					inv := uint32(255 - sa)
-					dRow[do] = uint8(min(255, uint32(sr)+(uint32(dRow[do])*inv+127)/255))
-					dRow[do+1] = uint8(min(255, uint32(sg)+(uint32(dRow[do+1])*inv+127)/255))
-					dRow[do+2] = uint8(min(255, uint32(sb)+(uint32(dRow[do+2])*inv+127)/255))
-					dRow[do+3] = uint8(min(255, uint32(sa)+(uint32(dRow[do+3])*inv+127)/255))
+					a := uint32(sa)
+					inv := 255 - a
+					if sr <= a && sg <= a && sb <= a {
+						d := binary.LittleEndian.Uint32(dRow[do:])
+						rb := (d&0x00FF00FF)*inv + 0x00800080
+						rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+						ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+						ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+						binary.LittleEndian.PutUint32(dRow[do:], ((sr|sb<<16)+rb)|(((sg|a<<16)+ga)<<8))
+						continue
+					}
+					dRow[do] = uint8(min(255, sr+div255(uint32(dRow[do])*inv)))
+					dRow[do+1] = uint8(min(255, sg+div255(uint32(dRow[do+1])*inv)))
+					dRow[do+2] = uint8(min(255, sb+div255(uint32(dRow[do+2])*inv)))
+					dRow[do+3] = uint8(min(255, a+div255(uint32(dRow[do+3])*inv)))
 					continue
 				}
-				psa := (uint32(sa)*scale + 127) / 255
+				psa := div255(uint32(sa) * scale)
 				if psa == 0 {
 					continue
 				}
-				psr := (uint32(sr)*scale + 127) / 255
-				psg := (uint32(sg)*scale + 127) / 255
-				psb := (uint32(sb)*scale + 127) / 255
+				psr := div255(sr * scale)
+				psg := div255(sg * scale)
+				psb := div255(sb * scale)
 				inv := 255 - psa
-				dRow[do] = uint8(min(255, psr+(uint32(dRow[do])*inv+127)/255))
-				dRow[do+1] = uint8(min(255, psg+(uint32(dRow[do+1])*inv+127)/255))
-				dRow[do+2] = uint8(min(255, psb+(uint32(dRow[do+2])*inv+127)/255))
-				dRow[do+3] = uint8(min(255, psa+(uint32(dRow[do+3])*inv+127)/255))
+				if psr <= psa && psg <= psa && psb <= psa {
+					d := binary.LittleEndian.Uint32(dRow[do:])
+					rb := (d&0x00FF00FF)*inv + 0x00800080
+					rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+					ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+					ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+					binary.LittleEndian.PutUint32(dRow[do:], ((psr|psb<<16)+rb)|(((psg|psa<<16)+ga)<<8))
+					continue
+				}
+				dRow[do] = uint8(min(255, psr+div255(uint32(dRow[do])*inv)))
+				dRow[do+1] = uint8(min(255, psg+div255(uint32(dRow[do+1])*inv)))
+				dRow[do+2] = uint8(min(255, psb+div255(uint32(dRow[do+2])*inv)))
+				dRow[do+3] = uint8(min(255, psa+div255(uint32(dRow[do+3])*inv)))
 			}
 		}
 		return

@@ -110,89 +110,142 @@ func (r *analyticRasterizer) reset(clip image.Rectangle) {
 // addPath 将变换后的矢量路径按容差离散并输入解析面积光栅器
 // 入参: path 源路径, m 变换矩阵, tol 设备像素容差
 func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
-	if path.Empty() || r.clip.Empty() {
+	if path.Empty() || r.clip.Empty() || !m.Finite() {
 		return
 	}
 	if tol <= 0 {
 		tol = 0.25
 	}
+	d := path.data
+	verbs, pts, weights := d.verbs, d.points, d.weights
 	var cur, start, srcCur, srcStart Point
 	hasOpen := false
 	isAffine := m.IsAffine()
-	invTol := tol
-	if !isAffine {
-		invTol = tol / max(m.MaxScale(), 1e-6)
-	}
-	for seg := range path.Segments() {
-		switch seg.Verb {
-		case VerbMove:
-			if hasOpen && cur != start {
-				r.addLine(cur, start)
-			}
-			pt := m.TransformPoint(seg.P0)
-			cur, start, srcCur, srcStart, hasOpen = pt, pt, seg.P0, seg.P0, true
-		case VerbLine:
-			pt := m.TransformPoint(seg.P0)
-			if !hasOpen {
-				cur, start, srcCur, srcStart, hasOpen = pt, pt, seg.P0, seg.P0, true
-			} else {
-				r.addLine(cur, pt)
-				cur, srcCur = pt, seg.P0
-			}
-		case VerbQuad:
-			if isAffine {
-				p1, p2 := m.TransformPoint(seg.P0), m.TransformPoint(seg.P1)
+	if isAffine {
+		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
+		pi, wi := 0, 0
+		for _, v := range verbs {
+			switch v {
+			case VerbMove:
+				if hasOpen && cur != start {
+					r.addLine(cur, start)
+				}
+				p0 := pts[pi]
+				pi++
+				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
+				cur, start, hasOpen = tp, tp, true
+			case VerbLine:
+				p0 := pts[pi]
+				pi++
+				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
+				if !hasOpen {
+					cur, start, hasOpen = tp, tp, true
+				} else {
+					r.addLine(cur, tp)
+					cur = tp
+				}
+			case VerbQuad:
+				q0, q1 := pts[pi], pts[pi+1]
+				pi += 2
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
 				prev := cur
 				FlattenQuad(cur, p1, p2, tol, func(next Point) {
 					r.addLine(prev, next)
 					prev = next
 				})
-				cur, srcCur = p2, seg.P1
-			} else {
-				prev := cur
-				FlattenQuad(srcCur, seg.P0, seg.P1, invTol, func(next Point) {
-					tp := m.TransformPoint(next)
-					r.addLine(prev, tp)
-					prev = tp
-				})
-				cur, srcCur = prev, seg.P1
-			}
-		case VerbCubic:
-			if isAffine {
-				p1, p2, p3 := m.TransformPoint(seg.P0), m.TransformPoint(seg.P1), m.TransformPoint(seg.P2)
+				cur = p2
+			case VerbCubic:
+				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
+				pi += 3
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
+				p3 := Point{X: m0*q2.X + m1*q2.Y + m2, Y: m3*q2.X + m4*q2.Y + m5}
 				prev := cur
 				FlattenCubic(cur, p1, p2, p3, tol, func(next Point) {
 					r.addLine(prev, next)
 					prev = next
 				})
-				cur, srcCur = p3, seg.P2
-			} else {
+				cur = p3
+			case VerbConic:
+				q0, q1 := pts[pi], pts[pi+1]
+				w := weights[wi]
+				pi += 2
+				wi++
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
 				prev := cur
-				FlattenCubic(srcCur, seg.P0, seg.P1, seg.P2, invTol, func(next Point) {
-					tp := m.TransformPoint(next)
-					r.addLine(prev, tp)
-					prev = tp
-				})
-				cur, srcCur = prev, seg.P2
-			}
-		case VerbConic:
-			if isAffine {
-				p1, p2 := m.TransformPoint(seg.P0), m.TransformPoint(seg.P1)
-				prev := cur
-				FlattenConic(cur, p1, p2, seg.Weight, tol, func(next Point) {
+				FlattenConic(cur, p1, p2, w, tol, func(next Point) {
 					r.addLine(prev, next)
 					prev = next
 				})
-				cur, srcCur = p2, seg.P1
-			} else {
-				prev := cur
-				FlattenConic(srcCur, seg.P0, seg.P1, seg.Weight, invTol, func(next Point) {
-					tp := m.TransformPoint(next)
-					r.addLine(prev, tp)
-					prev = tp
-				})
-				cur, srcCur = prev, seg.P1
+				cur = p2
+			case VerbClose:
+				if hasOpen && cur != start {
+					r.addLine(cur, start)
+				}
+				cur, hasOpen = start, false
 			}
+		}
+		if hasOpen && cur != start {
+			r.addLine(cur, start)
+		}
+		return
+	}
+	invTol := tol / max(m.MaxScale(), 1e-6)
+	pi, wi := 0, 0
+	for _, v := range verbs {
+		switch v {
+		case VerbMove:
+			if hasOpen && cur != start {
+				r.addLine(cur, start)
+			}
+			p0 := pts[pi]
+			pi++
+			tp := m.TransformPoint(p0)
+			cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
+		case VerbLine:
+			p0 := pts[pi]
+			pi++
+			tp := m.TransformPoint(p0)
+			if !hasOpen {
+				cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
+			} else {
+				r.addLine(cur, tp)
+				cur, srcCur = tp, p0
+			}
+		case VerbQuad:
+			q0, q1 := pts[pi], pts[pi+1]
+			pi += 2
+			prev := cur
+			FlattenQuad(srcCur, q0, q1, invTol, func(next Point) {
+				tp := m.TransformPoint(next)
+				r.addLine(prev, tp)
+				prev = tp
+			})
+			cur, srcCur = prev, q1
+		case VerbCubic:
+			q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
+			pi += 3
+			prev := cur
+			FlattenCubic(srcCur, q0, q1, q2, invTol, func(next Point) {
+				tp := m.TransformPoint(next)
+				r.addLine(prev, tp)
+				prev = tp
+			})
+			cur, srcCur = prev, q2
+		case VerbConic:
+			q0, q1 := pts[pi], pts[pi+1]
+			w := weights[wi]
+			pi += 2
+			wi++
+			prev := cur
+			FlattenConic(srcCur, q0, q1, w, invTol, func(next Point) {
+				tp := m.TransformPoint(next)
+				r.addLine(prev, tp)
+				prev = tp
+			})
+			cur, srcCur = prev, q1
 		case VerbClose:
 			if hasOpen && cur != start {
 				r.addLine(cur, start)
@@ -208,7 +261,7 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 // addLine 将单条浮点有向线段转换为256级亚像素精确面积与覆盖单元格
 // 入参: p0 起点, p1 终点
 func (r *analyticRasterizer) addLine(p0, p1 Point) {
-	if p0.Y == p1.Y || !p0.Finite() || !p1.Finite() {
+	if p0.Y == p1.Y || !(math.Abs(p0.X)+math.Abs(p0.Y)+math.Abs(p1.X)+math.Abs(p1.Y) <= 1e15) {
 		return
 	}
 	minYf := float64(r.clip.Min.Y)
@@ -234,10 +287,12 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 	if y1 <= y0 {
 		return
 	}
-	fx0 := int64(math.Round((x0 - float64(r.clip.Min.X)) * aaScale))
-	fy0 := int64(math.Round((y0 - minYf) * aaScale))
-	fx1 := int64(math.Round((x1 - float64(r.clip.Min.X)) * aaScale))
-	fy1 := int64(math.Round((y1 - minYf) * aaScale))
+	maxXf := float64(r.clip.Max.X)
+	if x0 >= maxXf && x1 >= maxXf {
+		return
+	}
+	fy0 := fastRoundInt64((y0 - minYf) * aaScale)
+	fy1 := fastRoundInt64((y1 - minYf) * aaScale)
 	if fy0 == fy1 {
 		return
 	}
@@ -259,12 +314,31 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 	if ey1+1 > r.maxY {
 		r.maxY = ey1 + 1
 	}
-	totalDY := float64(fy1 - fy0)
-	totalDX := float64(fx1 - fx0)
+	minXf := float64(r.clip.Min.X)
+	if x0 <= minXf && x1 <= minXf {
+		if ey0 == ey1 {
+			r.addCell(ey0, 0, int32(fy1-fy0)*dir, 0)
+			return
+		}
+		curY := fy0
+		for row := ey0; row <= ey1; row++ {
+			nextY := int64(row+1) << aaShift
+			if nextY > fy1 {
+				nextY = fy1
+			}
+			r.addCell(row, 0, int32(nextY-curY)*dir, 0)
+			curY = nextY
+		}
+		return
+	}
+	fx0 := fastRoundInt64((x0 - minXf) * aaScale)
+	fx1 := fastRoundInt64((x1 - minXf) * aaScale)
 	if ey0 == ey1 {
 		r.addScanlineSeg(ey0, fx0, fx1, int32(fy1-fy0)*dir)
 		return
 	}
+	totalDY := float64(fy1 - fy0)
+	totalDX := float64(fx1 - fx0)
 	curX := fx0
 	curY := fy0
 	for row := ey0; row <= ey1; row++ {
@@ -276,7 +350,7 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 		if nextY == fy1 {
 			nextX = fx1
 		} else {
-			nextX = fx0 + int64(math.Round(totalDX*float64(nextY-fy0)/totalDY))
+			nextX = fx0 + fastRoundInt64(totalDX*float64(nextY-fy0)/totalDY)
 		}
 		r.addScanlineSeg(row, curX, nextX, int32(nextY-curY)*dir)
 		curX = nextX
@@ -348,7 +422,7 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 		if x == ex1 {
 			segCov = cover - curCov
 		} else {
-			targetCov := int32(math.Round(totalCov * float64(nextX-fx0) / totalDX))
+			targetCov := int32(fastRoundInt64(totalCov * float64(nextX-fx0) / totalDX))
 			segCov = targetCov - curCov
 			curCov = targetCov
 		}
@@ -368,12 +442,16 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 	}
 }
 
-// addCell 向指定扫描行的单元格链表追加单条面积覆盖记录
+// addCell 向指定扫描行的单元格链表追加单条面积覆盖记录，相邻同坐标单元格原地合并
 // 入参: row 相对行号, x 相对像素X, cover 高度覆盖, area 二倍梯形面积
 func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
 	head := r.rowHead[row]
 	if head == -1 {
 		r.activeRows = append(r.activeRows, int32(row))
+	} else if r.cells[head].x == x {
+		r.cells[head].cover += cover
+		r.cells[head].area += area
+		return
 	}
 	idx := int32(len(r.cells))
 	r.cells = append(r.cells, aaCell{x: x, cover: cover, area: area, next: head})
@@ -468,6 +546,16 @@ func sortAACells(cells []aaCell) {
 			cells[j] = v
 		}
 	}
+}
+
+// fastRoundInt64 对有界浮点值执行远离零快速四舍五入为int64
+// 入参: v 有界浮点数
+// 返回: int64 舍入整数
+func fastRoundInt64(v float64) int64 {
+	if v >= 0 {
+		return int64(v + 0.5)
+	}
+	return int64(v - 0.5)
 }
 
 // calcCoverage 将累计定点面积按非零或奇偶规则映射为[0..255]抗锯齿覆盖率

@@ -804,6 +804,38 @@ func ParseSVGPath(d string) (Path, error) {
 	return b.Build(), nil
 }
 
+// grow 预扩容内部指令与顶点缓冲以减少批量构造路径时的切片重分配
+// 入参: verbs 预计指令数, points 预计顶点数
+func (b *PathBuilder) grow(verbs, points int) {
+	if cap(b.verbs) < verbs {
+		nv := make([]Verb, len(b.verbs), verbs)
+		copy(nv, b.verbs)
+		b.verbs = nv
+	}
+	if cap(b.points) < points {
+		np := make([]Point, len(b.points), points)
+		copy(np, b.points)
+		b.points = np
+	}
+}
+
+// takePath 直接移交构造器内部切片所有权并返回不可变Path，避免一次性构造场景的二次拷贝
+// 返回: Path 不可变路径
+func (b *PathBuilder) takePath() Path {
+	if len(b.verbs) == 0 {
+		return Path{}
+	}
+	d := &pathData{
+		id:      allocResourceID(),
+		verbs:   b.verbs,
+		points:  b.points,
+		weights: b.weights,
+	}
+	d.bounds = computePathBounds(d)
+	*b = PathBuilder{}
+	return Path{data: d}
+}
+
 // computePathBounds 计算不可变路径的精确曲线包围盒
 // 入参: d 路径数据
 // 返回: Rect 紧密包围盒
