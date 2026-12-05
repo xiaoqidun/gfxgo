@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package gfxgo 原生、全平台、零依赖的纯 Go 语言通用图形引擎
+// Package gfxgo 极高性能、全平台、零依赖的纯 Go 通用图形引擎
 package gfxgo
 
 import (

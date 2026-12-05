@@ -1,5 +1,5 @@
 # GFXGo [![PkgGoDev](https://pkg.go.dev/badge/github.com/xiaoqidun/gfxgo)](https://pkg.go.dev/github.com/xiaoqidun/gfxgo)
-原生、全平台、零依赖的纯 Go 语言通用图形引擎
+极高性能、全平台、零依赖的纯 Go 通用图形引擎
 
 # 实施标准
 - 矢量格式：SVG 1.1、SVG 2 静态图形（.svg）
