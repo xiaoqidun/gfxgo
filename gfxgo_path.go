@@ -66,6 +66,12 @@ type PathBuilder struct {
 	hasCur  bool
 }
 
+// svgPathParser 实现符合SVG语法的零分配数字与标志词法扫描器
+type svgPathParser struct {
+	s   string
+	pos int
+}
+
 // ID 返回路径稳定资源标识，空路径返回0
 // 返回: uint64 唯一标识
 func (p Path) ID() uint64 {
@@ -234,6 +240,36 @@ func (p Path) ToCurves(tol float64) Path {
 		}
 	}
 	return b.Build()
+}
+
+// Rect 判断路径是否为单个正面积轴对齐闭合矩形并返回其范围
+// 返回: Rect 矩形区域, bool 是否为纯矩形
+func (p Path) Rect() (Rect, bool) {
+	return pathRectTransformed(p, Identity())
+}
+
+// ConvexPolygon 判断路径是否为单个非退化纯直线闭合凸多边形并返回无重复闭合点的顶点序列
+// 返回: []Point 凸多边形顶点, bool 是否为非退化凸多边形
+func (p Path) ConvexPolygon() ([]Point, bool) {
+	if p.Empty() {
+		return nil, false
+	}
+	moves := 0
+	for _, v := range p.data.verbs {
+		if v == VerbMove {
+			moves++
+			if moves > 1 {
+				return nil, false
+			}
+		} else if v != VerbLine && v != VerbClose {
+			return nil, false
+		}
+	}
+	polys, ok := p.linearContours()
+	if !ok || len(polys) != 1 || len(polys[0]) < 3 || !IsConvexPolygon(polys[0]) {
+		return nil, false
+	}
+	return polys[0], true
 }
 
 // Contains 按指定填充规则判断目标点是否位于路径内部
@@ -587,64 +623,6 @@ func (b *PathBuilder) Build() Path {
 	return Path{data: d}
 }
 
-// computePathBounds 计算不可变路径的精确曲线包围盒
-// 入参: d 路径数据
-// 返回: Rect 紧密包围盒
-func computePathBounds(d *pathData) Rect {
-	var r Rect
-	hasBounds := false
-	addRect := func(sub Rect) {
-		if !hasBounds {
-			r, hasBounds = sub, true
-			return
-		}
-		r = r.Union(sub)
-	}
-	addPoint := func(pt Point) {
-		if !hasBounds {
-			r, hasBounds = Rect{Min: pt, Max: pt}, true
-			return
-		}
-		r = r.UnionPoint(pt)
-	}
-	var cur, start Point
-	pi, wi := 0, 0
-	for _, v := range d.verbs {
-		switch v {
-		case VerbMove:
-			cur = d.points[pi]
-			start = cur
-			pi++
-			addPoint(cur)
-		case VerbLine:
-			next := d.points[pi]
-			pi++
-			addPoint(next)
-			cur = next
-		case VerbQuad:
-			p1, p2 := d.points[pi], d.points[pi+1]
-			pi += 2
-			addRect(QuadBounds(cur, p1, p2))
-			cur = p2
-		case VerbCubic:
-			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
-			pi += 3
-			addRect(CubicBounds(cur, p1, p2, p3))
-			cur = p3
-		case VerbConic:
-			p1, p2 := d.points[pi], d.points[pi+1]
-			w := d.weights[wi]
-			pi += 2
-			wi++
-			addRect(ConicBounds(cur, p1, p2, w))
-			cur = p2
-		case VerbClose:
-			cur = start
-		}
-	}
-	return r
-}
-
 // ParseSVGPath 解析标准SVG 1.1/2路径d属性字符串为不可变Path
 // 入参: d SVG路径文本
 // 返回: Path 解析结果, error 语法错误
@@ -826,10 +804,242 @@ func ParseSVGPath(d string) (Path, error) {
 	return b.Build(), nil
 }
 
-// svgPathParser 实现符合SVG语法的零分配数字与标志词法扫描器
-type svgPathParser struct {
-	s   string
-	pos int
+// computePathBounds 计算不可变路径的精确曲线包围盒
+// 入参: d 路径数据
+// 返回: Rect 紧密包围盒
+func computePathBounds(d *pathData) Rect {
+	var r Rect
+	hasBounds := false
+	addRect := func(sub Rect) {
+		if !hasBounds {
+			r, hasBounds = sub, true
+			return
+		}
+		r = r.Union(sub)
+	}
+	addPoint := func(pt Point) {
+		if !hasBounds {
+			r, hasBounds = Rect{Min: pt, Max: pt}, true
+			return
+		}
+		r = r.UnionPoint(pt)
+	}
+	var cur, start Point
+	pi, wi := 0, 0
+	for _, v := range d.verbs {
+		switch v {
+		case VerbMove:
+			cur = d.points[pi]
+			start = cur
+			pi++
+			addPoint(cur)
+		case VerbLine:
+			next := d.points[pi]
+			pi++
+			addPoint(next)
+			cur = next
+		case VerbQuad:
+			p1, p2 := d.points[pi], d.points[pi+1]
+			pi += 2
+			addRect(QuadBounds(cur, p1, p2))
+			cur = p2
+		case VerbCubic:
+			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
+			pi += 3
+			addRect(CubicBounds(cur, p1, p2, p3))
+			cur = p3
+		case VerbConic:
+			p1, p2 := d.points[pi], d.points[pi+1]
+			w := d.weights[wi]
+			pi += 2
+			wi++
+			addRect(ConicBounds(cur, p1, p2, w))
+			cur = p2
+		case VerbClose:
+			cur = start
+		}
+	}
+	return r
+}
+
+// pathRectTransformed 判断经仿射矩阵变换后的路径是否为单个正面积轴对齐闭合矩形
+// 入参: p 源路径, m 仿射变换矩阵
+// 返回: Rect 轴对齐矩形, bool 是否为纯矩形
+func pathRectTransformed(p Path, m Matrix) (Rect, bool) {
+	if p.Empty() || !m.IsAffine() || p.Len() > 6 {
+		return Rect{}, false
+	}
+	ident := m.IsIdentity()
+	var pts [5]Point
+	n := 0
+	closed := false
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case VerbMove:
+			if n != 0 {
+				return Rect{}, false
+			}
+			pt := seg.P0
+			if !ident {
+				pt = m.TransformPoint(pt)
+			}
+			if !pt.Finite() {
+				return Rect{}, false
+			}
+			pts[n] = pt
+			n++
+		case VerbLine:
+			if closed || n == 0 || n >= 5 {
+				return Rect{}, false
+			}
+			pt := seg.P0
+			if !ident {
+				pt = m.TransformPoint(pt)
+			}
+			if !pt.Finite() {
+				return Rect{}, false
+			}
+			pts[n] = pt
+			n++
+		case VerbClose:
+			if n == 0 {
+				return Rect{}, false
+			}
+			closed = true
+		default:
+			return Rect{}, false
+		}
+	}
+	if n == 5 && pts[4].Dist(pts[0]) <= 1e-6 {
+		n = 4
+		closed = true
+	}
+	if !closed || n != 4 {
+		return Rect{}, false
+	}
+	minX, maxX := pts[0].X, pts[0].X
+	minY, maxY := pts[0].Y, pts[0].Y
+	for i := 1; i < 4; i++ {
+		minX = min(minX, pts[i].X)
+		maxX = max(maxX, pts[i].X)
+		minY = min(minY, pts[i].Y)
+		maxY = max(maxY, pts[i].Y)
+	}
+	w, h := maxX-minX, maxY-minY
+	if w <= 1e-9 || h <= 1e-9 {
+		return Rect{}, false
+	}
+	eps := max(w, h) * 1e-6
+	area2 := 0.0
+	for i := range 4 {
+		a, b := pts[i], pts[(i+1)%4]
+		if math.Abs(a.X-b.X) > eps && math.Abs(a.Y-b.Y) > eps {
+			return Rect{}, false
+		}
+		area2 += (a.X-minX)*(b.Y-minY) - (b.X-minX)*(a.Y-minY)
+	}
+	rectArea := w * h
+	if math.Abs(math.Abs(area2)*0.5-rectArea) > rectArea*1e-6 {
+		return Rect{}, false
+	}
+	return Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}}, true
+}
+
+// linearContours 提取纯直线闭合子路径顶点序列，含曲线或开放非闭合子路径时返回false
+// 返回: [][]Point 闭合多边形顶点列表, bool 是否全部为合法直线闭合轮廓
+func (p Path) linearContours() ([][]Point, bool) {
+	if p.Empty() {
+		return nil, true
+	}
+	var polys [][]Point
+	var cur []Point
+	var start Point
+	hasContour := false
+	closed := true
+	flush := func() bool {
+		if !hasContour {
+			return true
+		}
+		if !closed {
+			if len(cur) > 1 && cur[len(cur)-1] == start {
+				closed = true
+			} else if len(cur) <= 1 {
+				return true
+			} else {
+				return false
+			}
+		}
+		if len(cur) > 1 && cur[len(cur)-1] == cur[0] {
+			cur = cur[:len(cur)-1]
+		}
+		if len(cur) >= 3 {
+			polys = append(polys, cur)
+		}
+		return true
+	}
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case VerbMove:
+			if !flush() || !seg.P0.Finite() {
+				return nil, false
+			}
+			start = seg.P0
+			cur = []Point{seg.P0}
+			hasContour = true
+			closed = false
+		case VerbLine:
+			if !hasContour || !seg.P0.Finite() {
+				return nil, false
+			}
+			if closed {
+				if !flush() {
+					return nil, false
+				}
+				cur = []Point{start}
+				hasContour = true
+				closed = false
+			}
+			if seg.P0 != cur[len(cur)-1] {
+				cur = append(cur, seg.P0)
+			}
+		case VerbClose:
+			if !hasContour {
+				return nil, false
+			}
+			closed = true
+		default:
+			return nil, false
+		}
+	}
+	if !flush() {
+		return nil, false
+	}
+	return polys, true
+}
+
+// rectPath 构造单个轴对齐闭合矩形路径
+// 入参: r 矩形范围
+// 返回: Path 矩形路径
+func rectPath(r Rect) Path {
+	var b PathBuilder
+	b.AddRect(r)
+	return b.Build()
+}
+
+// polygonPath 构造单个闭合多边形路径
+// 入参: pts 顶点序列
+// 返回: Path 多边形路径
+func polygonPath(pts []Point) Path {
+	if len(pts) < 3 {
+		return Path{}
+	}
+	var b PathBuilder
+	b.MoveTo(pts[0])
+	for _, pt := range pts[1:] {
+		b.LineTo(pt)
+	}
+	b.Close()
+	return b.Build()
 }
 
 // skipSpace 跳过空白与逗号分隔符

@@ -27,6 +27,14 @@ type Limits struct {
 	MaxMemoryBytes int64
 }
 
+// budget 并发安全地跟踪单次任务累计的内存与边数预算
+type budget struct {
+	ctx    context.Context
+	limits Limits
+	mem    atomic.Int64
+	edges  atomic.Int64
+}
+
 // DefaultLimits 返回兼顾大图渲染与防资源耗尽的默认资源上限
 // 返回: Limits 默认资源限制
 func DefaultLimits() Limits {
@@ -55,14 +63,6 @@ func (l Limits) normalized() Limits {
 		l.MaxMemoryBytes = def.MaxMemoryBytes
 	}
 	return l
-}
-
-// budget 并发安全地跟踪单次任务累计的内存与边数预算
-type budget struct {
-	ctx    context.Context
-	limits Limits
-	mem    atomic.Int64
-	edges  atomic.Int64
 }
 
 // newBudget 构造带Context取消传播与预算限额的执行跟踪器

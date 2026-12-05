@@ -108,6 +108,19 @@ func Combine(left, right Path, op BoolOp, tol float64) (Path, error) {
 		}
 		return Path{}, nil
 	}
+	if op == BoolUnion {
+		if lr, lok := left.Rect(); lok {
+			if rr, rok := right.Rect(); rok {
+				union := lr.Union(rr)
+				inter := lr.Intersect(rr)
+				overlap := inter.Width() * inter.Height()
+				uArea := union.Width() * union.Height()
+				if math.Abs(lr.Width()*lr.Height()+rr.Width()*rr.Height()-overlap-uArea) <= max(1e-9, uArea*1e-9) {
+					return rectPath(union), nil
+				}
+			}
+		}
+	}
 	lb, rb := left.Bounds(), right.Bounds()
 	if !lb.Overlaps(rb) {
 		switch op {
@@ -122,6 +135,56 @@ func Combine(left, right Path, op BoolOp, tol float64) (Path, error) {
 			b.AddPath(ls, Identity())
 			b.AddPath(rs, Identity())
 			return b.Build(), nil
+		}
+	}
+	if op == BoolIntersect {
+		if lr, lok := left.Rect(); lok {
+			if rr, rok := right.Rect(); rok {
+				inter := lr.Intersect(rr)
+				if inter.Empty() {
+					return Path{}, nil
+				}
+				return rectPath(inter), nil
+			}
+			if !rb.Empty() && rb.Min.X >= lr.Min.X && rb.Min.Y >= lr.Min.Y && rb.Max.X <= lr.Max.X && rb.Max.Y <= lr.Max.Y {
+				return right, nil
+			}
+		} else if rr, rok := right.Rect(); rok {
+			if !lb.Empty() && lb.Min.X >= rr.Min.X && lb.Min.Y >= rr.Min.Y && lb.Max.X <= rr.Max.X && lb.Max.Y <= rr.Max.Y {
+				return left, nil
+			}
+		}
+		lp, lok := left.ConvexPolygon()
+		rp, rok := right.ConvexPolygon()
+		if lok && rok {
+			if ConvexContains(lp, rp) {
+				return right, nil
+			}
+			if ConvexContains(rp, lp) {
+				return left, nil
+			}
+			if pts, ok := ClipConvexPolygon(lp, rp); ok {
+				if len(pts) < 3 {
+					return Path{}, nil
+				}
+				return polygonPath(pts), nil
+			}
+		}
+		if rok {
+			if clipped, ok := clipLinearPathByConvex(left, rp, tol); ok {
+				return clipped, nil
+			}
+		}
+		if lok {
+			if clipped, ok := clipLinearPathByConvex(right, lp, tol); ok {
+				return clipped, nil
+			}
+		}
+	} else if op == BoolSubtract {
+		if rr, rok := right.Rect(); rok {
+			if !lb.Empty() && lb.Min.X >= rr.Min.X && lb.Min.Y >= rr.Min.Y && lb.Max.X <= rr.Max.X && lb.Max.Y <= rr.Max.Y {
+				return Path{}, nil
+			}
 		}
 	}
 	leftSegs := extractClosedSegments(left, tol)
@@ -144,6 +207,221 @@ func Combine(left, right Path, op BoolOp, tol float64) (Path, error) {
 			return false
 		}
 	}), nil
+}
+
+// IsConvexPolygon 检查无重复闭合点的顶点序列是否为非退化单圈凸多边形
+// 入参: points 顶点序列
+// 返回: bool 是否为非退化凸多边形
+func IsConvexPolygon(points []Point) bool {
+	n := len(points)
+	if n < 3 {
+		return false
+	}
+	sign := 0.0
+	hasPrev := false
+	var firstOrigin, prevOrigin Point
+	var firstDX, firstDY, prevDX, prevDY float64
+	firstSignX, prevSignX, flipsX := 0, 0, 0
+	firstSignY, prevSignY, flipsY := 0, 0, 0
+	checkTurn := func(o0 Point, dx0, dy0 float64, o1 Point, dx1, dy1 float64) bool {
+		end1 := Point{X: o1.X + dx1, Y: o1.Y + dy1}
+		d := convexDistance(o0, end1, dx0, dy0)
+		if math.IsNaN(d) || math.IsInf(d, 0) {
+			return false
+		}
+		if d == 0 {
+			return dx0*dx1+dy0*dy1 >= 0
+		}
+		if sign == 0 {
+			sign = math.Copysign(1, d)
+			return true
+		}
+		return sign*d >= 0
+	}
+	for i := range n {
+		origin, end := points[i], points[(i+1)%n]
+		rawDX, rawDY := end.X-origin.X, end.Y-origin.Y
+		length := math.Hypot(rawDX, rawDY)
+		if math.IsNaN(length) || math.IsInf(length, 0) {
+			return false
+		}
+		if length == 0 {
+			continue
+		}
+		dx, dy := rawDX/length, rawDY/length
+		if rawDX != 0 {
+			sx := 1
+			if rawDX < 0 {
+				sx = -1
+			}
+			if firstSignX == 0 {
+				firstSignX = sx
+			} else if sx != prevSignX {
+				flipsX++
+				if flipsX > 2 {
+					return false
+				}
+			}
+			prevSignX = sx
+		}
+		if rawDY != 0 {
+			sy := 1
+			if rawDY < 0 {
+				sy = -1
+			}
+			if firstSignY == 0 {
+				firstSignY = sy
+			} else if sy != prevSignY {
+				flipsY++
+				if flipsY > 2 {
+					return false
+				}
+			}
+			prevSignY = sy
+		}
+		if !hasPrev {
+			firstOrigin, firstDX, firstDY = origin, dx, dy
+			hasPrev = true
+		} else if !checkTurn(prevOrigin, prevDX, prevDY, origin, dx, dy) {
+			return false
+		}
+		prevOrigin, prevDX, prevDY = origin, dx, dy
+	}
+	if !hasPrev || sign == 0 || !checkTurn(prevOrigin, prevDX, prevDY, firstOrigin, firstDX, firstDY) {
+		return false
+	}
+	if firstSignX != 0 && prevSignX != firstSignX {
+		flipsX++
+	}
+	if firstSignY != 0 && prevSignY != firstSignY {
+		flipsY++
+	}
+	return flipsX <= 2 && flipsY <= 2
+}
+
+// ClipConvexPolygon 按非退化凸窗口逐边裁剪多边形，保留原绕向且不修改输入
+// 入参: subject 待裁剪多边形顶点, clip 凸裁剪窗口顶点（均不含重复闭合点）
+// 返回: []Point 交集顶点（少于3个不构成区域）, bool 是否满足数值精度
+func ClipConvexPolygon(subject, clip []Point) ([]Point, bool) {
+	if len(subject) == 0 || len(clip) == 0 {
+		return nil, true
+	}
+	windSign := convexWindSign(clip)
+	cur := subject
+	var buf1, buf2 []Point
+	useFirst := true
+	for i, origin := range clip {
+		end := clip[(i+1)%len(clip)]
+		dx, dy := end.X-origin.X, end.Y-origin.Y
+		length := math.Hypot(dx, dy)
+		if length == 0 {
+			continue
+		}
+		dx, dy = dx/length, dy/length
+		sign := windSign
+		if sign == 0 {
+			sign = 1.0
+			for _, p := range clip {
+				if d := convexDistance(origin, p, dx, dy); d != 0 {
+					sign = math.Copysign(1, d)
+					break
+				}
+			}
+		}
+		if len(cur) == 0 {
+			break
+		}
+		var clipped []Point
+		if useFirst {
+			if cap(buf1) < len(cur)+2 {
+				buf1 = make([]Point, 0, len(cur)+4)
+			}
+			clipped = buf1[:0]
+		} else {
+			if cap(buf2) < len(cur)+2 {
+				buf2 = make([]Point, 0, len(cur)+4)
+			}
+			clipped = buf2[:0]
+		}
+		prev := cur[len(cur)-1]
+		prevDist := sign * convexDistance(origin, prev, dx, dy)
+		if math.IsNaN(prevDist) || math.IsInf(prevDist, 0) {
+			return nil, false
+		}
+		for _, p := range cur {
+			d := sign * convexDistance(origin, p, dx, dy)
+			if math.IsNaN(d) || math.IsInf(d, 0) {
+				return nil, false
+			}
+			if (d >= 0) != (prevDist >= 0) {
+				scale := max(math.Abs(d), math.Abs(prevDist))
+				fraction := (prevDist / scale) / (prevDist/scale - d/scale)
+				inter := prev.Lerp(p, fraction)
+				if dx == 0 {
+					inter.X = origin.X
+				}
+				if dy == 0 {
+					inter.Y = origin.Y
+				}
+				if len(clipped) == 0 || inter != clipped[len(clipped)-1] {
+					clipped = append(clipped, inter)
+				}
+			}
+			if d >= 0 {
+				if len(clipped) == 0 || p != clipped[len(clipped)-1] {
+					clipped = append(clipped, p)
+				}
+			}
+			prev, prevDist = p, d
+		}
+		if len(clipped) > 1 && clipped[0] == clipped[len(clipped)-1] {
+			clipped = clipped[:len(clipped)-1]
+		}
+		if useFirst {
+			buf1 = clipped
+		} else {
+			buf2 = clipped
+		}
+		useFirst = !useFirst
+		cur = clipped
+	}
+	return cur, true
+}
+
+// ConvexContains 判断非退化凸多边形outer是否完整包含点集inner的全部顶点
+// 入参: outer 外层凸多边形顶点, inner 待测点集
+// 返回: bool 是否完全包含
+func ConvexContains(outer, inner []Point) bool {
+	if len(outer) < 3 || len(inner) == 0 {
+		return false
+	}
+	windSign := convexWindSign(outer)
+	for i, origin := range outer {
+		end := outer[(i+1)%len(outer)]
+		dx, dy := end.X-origin.X, end.Y-origin.Y
+		length := math.Hypot(dx, dy)
+		if length == 0 {
+			continue
+		}
+		dx, dy = dx/length, dy/length
+		sign := windSign
+		if sign == 0 {
+			sign = 1.0
+			for _, p := range outer {
+				if d := convexDistance(origin, p, dx, dy); d != 0 {
+					sign = math.Copysign(1, d)
+					break
+				}
+			}
+		}
+		for _, pt := range inner {
+			d := sign * convexDistance(origin, pt, dx, dy)
+			if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // extractClosedSegments 将路径离散为闭合多边形的有向边列表
@@ -431,4 +709,74 @@ func simplifyCollinearLoop(pts []Point) []Point {
 		out = append(out, cur)
 	}
 	return out
+}
+
+// clipLinearPathByConvex 对纯直线多子路径逐轮廓执行凸窗口裁剪并归整为非零区域
+// 入参: subject 待裁剪纯直线路径, window 凸窗口顶点, tol 归整容差
+// 返回: Path 裁剪结果, bool 是否成功命中快路径
+func clipLinearPathByConvex(subject Path, window []Point, tol float64) (Path, bool) {
+	polys, ok := subject.linearContours()
+	if !ok {
+		return Path{}, false
+	}
+	var b PathBuilder
+	count := 0
+	for _, poly := range polys {
+		pts, clippedOK := ClipConvexPolygon(poly, window)
+		if !clippedOK {
+			return Path{}, false
+		}
+		if len(pts) >= 3 {
+			b.MoveTo(pts[0])
+			for _, pt := range pts[1:] {
+				b.LineTo(pt)
+			}
+			b.Close()
+			count++
+		}
+	}
+	if count == 0 {
+		return Path{}, true
+	}
+	res, err := Simplify(b.Build(), FillNonZero, tol)
+	if err != nil {
+		return Path{}, false
+	}
+	return res, true
+}
+
+// convexWindSign 按局部平移坐标计算多边形有向面积符号，避免大坐标抵消误差
+// 入参: poly 多边形顶点
+// 返回: float64 绕向符号（1/-1/0）
+func convexWindSign(poly []Point) float64 {
+	if len(poly) < 3 {
+		return 0
+	}
+	o := poly[0]
+	area := 0.0
+	for i := 1; i+1 < len(poly); i++ {
+		ax, ay := poly[i].X-o.X, poly[i].Y-o.Y
+		bx, by := poly[i+1].X-o.X, poly[i+1].Y-o.Y
+		area += ax*by - bx*ay
+	}
+	if area > 0 {
+		return 1
+	}
+	if area < 0 {
+		return -1
+	}
+	return 0
+}
+
+// convexDistance 按浮点乘法相对误差界计算点到有向直线的距离，精确识别共线点
+// 入参: start 边起点, point 待测点, dx 横向单位分量, dy 纵向单位分量
+// 返回: float64 有向距离
+func convexDistance(start, point Point, dx, dy float64) float64 {
+	x, y := point.X-start.X, point.Y-start.Y
+	distance := math.FMA(dx, y, -dy*x)
+	errorBound := (math.Abs(dx*y) + math.Abs(dy*x)) * 0x1p-49
+	if !math.IsNaN(errorBound) && !math.IsInf(errorBound, 0) && math.Abs(distance) <= errorBound {
+		return 0
+	}
+	return distance
 }

@@ -36,6 +36,18 @@ const (
 	PixelDeviceN16
 )
 
+// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深及image.Image零拷贝互操作
+type Surface struct {
+	ID       uint64
+	Width    int
+	Height   int
+	Stride   int
+	Channels int
+	Format   PixelFormat
+	Space    ColorSpace
+	Data     []byte
+}
+
 // BytesPerPixel 返回指定像素格式与通道数对应的单像素字节数
 // 入参: channels 设备通道数（仅PixelDeviceN16使用）
 // 返回: int 单像素字节数
@@ -59,18 +71,6 @@ func (f PixelFormat) BytesPerPixel(channels int) int {
 	default:
 		return 4
 	}
-}
-
-// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深及image.Image零拷贝互操作
-type Surface struct {
-	ID       uint64
-	Width    int
-	Height   int
-	Stride   int
-	Channels int
-	Format   PixelFormat
-	Space    ColorSpace
-	Data     []byte
 }
 
 // NewSurface 分配指定尺寸、格式与色彩空间的新像素表面

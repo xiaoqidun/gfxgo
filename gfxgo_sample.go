@@ -14,7 +14,10 @@
 
 package gfxgo
 
-import "math"
+import (
+	"image"
+	"math"
+)
 
 // FilterMode 定义图像纹理重采样插值模式
 type FilterMode uint8
@@ -26,6 +29,22 @@ const (
 	FilterBilinear
 	FilterBicubic
 )
+
+// axisTap 保存可分离一维重采样的单个源像素索引与核权重
+type axisTap struct {
+	idx int
+	w   float32
+}
+
+// axisPlan 保存目标轴上各像素对应的一维采样权重表与涉及的源坐标范围
+type axisPlan struct {
+	dst    []int
+	tapOff []int
+	tapLen []int
+	taps   []axisTap
+	minSrc int
+	maxSrc int
+}
 
 // sampleSurfacePremul 按指定重采样与延展模式在浮点图像坐标(u,v)处采样预乘颜色
 // 入参: s 图像表面, u 源像素X坐标, v 源像素Y坐标, filter 重采样模式, spread 边缘延展模式, scaleX 水平降采步长, scaleY 垂直降采步长
@@ -204,4 +223,236 @@ func catmullRom(x float64) float64 {
 		return -0.5*x*x*x + 2.5*x*x - 4*x + 2
 	}
 	return 0
+}
+
+// buildAxisPlan 预计算一维重采样权重表，支持Nearest/Bilinear/Bicubic/BoxArea与镜像缩放
+// 入参: dstMin 目标起始像素, dstMax 目标结束像素, dstOrigin 逻辑矩形起点, dstSpan 逻辑矩形跨度, srcLen 源轴长度, invScale 逆矩阵缩放分量, invTrans 逆矩阵平移分量, filter 重采样模式, boxArea 是否启用盒式降采, scale 降采倍率
+// 返回: axisPlan 一维采样计划
+func buildAxisPlan(dstMin, dstMax int, dstOrigin, dstSpan float64, srcLen int, invScale, invTrans float64, filter FilterMode, boxArea bool, scale float64) axisPlan {
+	count := dstMax - dstMin
+	if count <= 0 || srcLen <= 0 || dstSpan <= 0 {
+		return axisPlan{}
+	}
+	toPix := float64(srcLen) / dstSpan
+	estTaps := 2
+	if filter == FilterNearest && !boxArea {
+		estTaps = 1
+	} else if filter == FilterBicubic && !boxArea {
+		estTaps = 4
+	} else if boxArea {
+		estTaps = min(int(math.Ceil(scale))+2, 34)
+	}
+	plan := axisPlan{
+		dst:    make([]int, 0, count),
+		tapOff: make([]int, 0, count),
+		tapLen: make([]int, 0, count),
+		taps:   make([]axisTap, 0, count*estTaps),
+		minSrc: srcLen,
+		maxSrc: -1,
+	}
+	clampSrc := func(i int) int {
+		if i < 0 {
+			return 0
+		}
+		if i >= srcLen {
+			return srcLen - 1
+		}
+		return i
+	}
+	pushTap := func(i int, w float32) {
+		ci := clampSrc(i)
+		if ci < plan.minSrc {
+			plan.minSrc = ci
+		}
+		if ci > plan.maxSrc {
+			plan.maxSrc = ci
+		}
+		plan.taps = append(plan.taps, axisTap{idx: ci, w: w})
+	}
+	dstEnd := dstOrigin + dstSpan
+	for d := dstMin; d < dstMax; d++ {
+		lp := invScale*(float64(d)+0.5) + invTrans
+		if lp < dstOrigin || lp > dstEnd {
+			continue
+		}
+		u := (lp - dstOrigin) * toPix
+		off := len(plan.taps)
+		if boxArea {
+			h := min(max(scale*0.5, 0.5), 16)
+			i0, i1 := int(math.Floor(u-h)), int(math.Floor(u+h))
+			n := i1 - i0 + 1
+			if n <= 0 {
+				continue
+			}
+			w := float32(1.0 / float64(n))
+			for i := i0; i <= i1; i++ {
+				pushTap(i, w)
+			}
+		} else {
+			switch filter {
+			case FilterNearest:
+				pushTap(int(math.Floor(u)), 1)
+			case FilterBicubic:
+				f := u - 0.5
+				i0 := int(math.Floor(f))
+				t := f - float64(i0)
+				for k := range 4 {
+					pushTap(i0+k-1, float32(catmullRom(float64(k-1)-t)))
+				}
+			default:
+				f := u - 0.5
+				i0 := int(math.Floor(f))
+				t := float32(f - float64(i0))
+				pushTap(i0, 1-t)
+				pushTap(i0+1, t)
+			}
+		}
+		plan.dst = append(plan.dst, d)
+		plan.tapOff = append(plan.tapOff, off)
+		plan.tapLen = append(plan.tapLen, len(plan.taps)-off)
+	}
+	return plan
+}
+
+// drawAxisAlignedImage 对无旋转错切的轴对齐图像执行可分离两遍（水平→垂直）高速缩放与合成
+// 入参: cmd 图像指令, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态
+// 返回: bool 是否命中并完成可分离快路径
+func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, ks *knockoutState) bool {
+	inv := cmd.invMatrix
+	if !inv.IsAffine() || math.Abs(inv[1]) > 1e-12 || math.Abs(inv[3]) > 1e-12 {
+		return false
+	}
+	src := cmd.surface
+	dstW, dstH := cmd.dstRect.Width(), cmd.dstRect.Height()
+	if src == nil || src.Width <= 0 || src.Height <= 0 || dstW <= 0 || dstH <= 0 {
+		return true
+	}
+	sxToPix := float64(src.Width) / dstW
+	syToPix := float64(src.Height) / dstH
+	scaleX := math.Abs(inv[0]) * sxToPix
+	scaleY := math.Abs(inv[4]) * syToPix
+	filter := cmd.filter
+	boxArea := false
+	if filter == FilterAuto {
+		if scaleX > 1.5 || scaleY > 1.5 {
+			boxArea = true
+		} else {
+			filter = FilterBilinear
+		}
+	}
+	xPlan := buildAxisPlan(clipRect.Min.X, clipRect.Max.X, cmd.dstRect.Min.X, dstW, src.Width, inv[0], inv[2], filter, boxArea, scaleX)
+	if len(xPlan.dst) == 0 {
+		return true
+	}
+	yPlan := buildAxisPlan(clipRect.Min.Y, clipRect.Max.Y, cmd.dstRect.Min.Y, dstH, src.Height, inv[4], inv[5], filter, boxArea, scaleY)
+	if len(yPlan.dst) == 0 {
+		return true
+	}
+	outW := len(xPlan.dst)
+	spanY := yPlan.maxSrc - yPlan.minSrc + 1
+	if int64(spanY)*int64(outW)*16 > 4<<20 {
+		return false
+	}
+	horiz := make([]Color, spanY*outW)
+	fastSrcRGBA8 := src.Format == PixelRGBA8Premul && src.Space.IsSRGB()
+	const inv255 = float32(1.0 / 255.0)
+	for sy := yPlan.minSrc; sy <= yPlan.maxSrc; sy++ {
+		hRow := horiz[(sy-yPlan.minSrc)*outW:]
+		if fastSrcRGBA8 {
+			sRow := src.Data[sy*src.Stride:]
+			for xi := range outW {
+				off := xPlan.tapOff[xi]
+				end := off + xPlan.tapLen[xi]
+				var r, g, b, a float32
+				for ti := off; ti < end; ti++ {
+					tap := xPlan.taps[ti]
+					so := tap.idx * 4
+					w := tap.w
+					r += float32(sRow[so]) * w
+					g += float32(sRow[so+1]) * w
+					b += float32(sRow[so+2]) * w
+					a += float32(sRow[so+3]) * w
+				}
+				hRow[xi] = Color{R: r * inv255, G: g * inv255, B: b * inv255, A: a * inv255}
+			}
+		} else {
+			for xi := range outW {
+				off := xPlan.tapOff[xi]
+				end := off + xPlan.tapLen[xi]
+				var r, g, b, a float32
+				for ti := off; ti < end; ti++ {
+					tap := xPlan.taps[ti]
+					p := src.PixelPremulAt(tap.idx, sy)
+					w := tap.w
+					r += p.R * w
+					g += p.G * w
+					b += p.B * w
+					a += p.A * w
+				}
+				hRow[xi] = Color{R: r, G: g, B: b, A: a}
+			}
+		}
+	}
+	tw := tileRect.Dx()
+	clampCubic := !boxArea && filter == FilterBicubic
+	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB()
+	opacity := cmd.opacity
+	for yi, y := range yPlan.dst {
+		dy := y - origin.Y
+		mRow := (y - tileRect.Min.Y) * tw
+		yOff := yPlan.tapOff[yi]
+		yEnd := yOff + yPlan.tapLen[yi]
+		var dRow []byte
+		if fastDstRGBA8 {
+			dRow = target.Data[dy*target.Stride:]
+		}
+		for xi, x := range xPlan.dst {
+			cov := uint8(255)
+			if clipMask != nil {
+				cov = clipMask[mRow+(x-tileRect.Min.X)]
+				if cov == 0 {
+					continue
+				}
+			}
+			var pm Color
+			for ti := yOff; ti < yEnd; ti++ {
+				tap := yPlan.taps[ti]
+				p := horiz[(tap.idx-yPlan.minSrc)*outW+xi]
+				w := tap.w
+				pm.R += p.R * w
+				pm.G += p.G * w
+				pm.B += p.B * w
+				pm.A += p.A * w
+			}
+			if clampCubic {
+				pm.A = clampUnit32(pm.A)
+				pm.R = min(max(pm.R, 0), pm.A)
+				pm.G = min(max(pm.G, 0), pm.A)
+				pm.B = min(max(pm.B, 0), pm.A)
+			}
+			if opacity < 1 {
+				pm.R *= opacity
+				pm.G *= opacity
+				pm.B *= opacity
+				pm.A *= opacity
+			}
+			if ks != nil {
+				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, float32(cov)*inv255, BlendNormal)
+				continue
+			}
+			if pm.A <= 1e-6 {
+				continue
+			}
+			if fastDstRGBA8 {
+				r8 := clampByte(float64(pm.R) * 255.0)
+				g8 := clampByte(float64(pm.G) * 255.0)
+				b8 := clampByte(float64(pm.B) * 255.0)
+				a8 := clampByte(float64(pm.A) * 255.0)
+				blendPixelRGBA8(dRow[(x-origin.X)*4:], r8, g8, b8, a8, cov, BlendNormal)
+				continue
+			}
+			writeBlendedPremulPixel(target, x-origin.X, dy, pm, cov, BlendNormal)
+		}
+	}
+	return true
 }

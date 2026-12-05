@@ -87,40 +87,6 @@ func CubicBounds(p0, p1, p2, p3 Point) Rect {
 	return r
 }
 
-// cubicExtrema 求解一维三次贝塞尔导数在开区间(0,1)内的极值点参数
-// 入参: v0 起点值, v1 控制点1值, v2 控制点2值, v3 终点值
-// 返回: []float64 有效极值参数
-func cubicExtrema(v0, v1, v2, v3 float64) []float64 {
-	a := -v0 + 3*v1 - 3*v2 + v3
-	b := 2 * (v0 - 2*v1 + v2)
-	c := v1 - v0
-	var roots [2]float64
-	n := 0
-	if math.Abs(a) <= 1e-15 {
-		if math.Abs(b) > 1e-15 {
-			if t := -c / b; t > 0 && t < 1 {
-				roots[n] = t
-				n++
-			}
-		}
-		return roots[:n]
-	}
-	disc := b*b - 4*a*c
-	if disc < 0 {
-		return nil
-	}
-	sq := math.Sqrt(disc)
-	if t := (-b - sq) / (2 * a); t > 0 && t < 1 {
-		roots[n] = t
-		n++
-	}
-	if t := (-b + sq) / (2 * a); t > 0 && t < 1 {
-		roots[n] = t
-		n++
-	}
-	return roots[:n]
-}
-
 // ConicBounds 计算有理二次曲线的精确紧密包围盒
 // 入参: p0 起点, p1 控制点, p2 终点, w 权重
 // 返回: Rect 紧密包围盒
@@ -226,23 +192,6 @@ func FlattenConic(p0, p1, p2 Point, w, tol float64, emit func(Point)) {
 	flattenConicRec(p0, p1, p2, w, tol, 0, emit)
 }
 
-// flattenConicRec 递归细分有理二次曲线直至中点弦高满足容差
-// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 当前深度, emit 回调
-func flattenConicRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point)) {
-	mid := EvalConic(p0, p1, p2, w, 0.5)
-	chordMid := p0.Lerp(p2, 0.5)
-	if depth >= 10 || mid.Dist(chordMid) <= tol {
-		emit(p2)
-		return
-	}
-	wNext := math.Sqrt(0.5 * (1 + w))
-	inv := 1.0 / (1 + w)
-	c1 := Point{X: (p0.X + w*p1.X) * inv, Y: (p0.Y + w*p1.Y) * inv}
-	c2 := Point{X: (w*p1.X + p2.X) * inv, Y: (w*p1.Y + p2.Y) * inv}
-	flattenConicRec(p0, c1, mid, wNext, tol, depth+1, emit)
-	flattenConicRec(mid, c2, p2, wNext, tol, depth+1, emit)
-}
-
 // ConicToCubics 将有理二次曲线转换为误差受控的三次贝塞尔段列表
 // 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, emit 三次段输出回调(c1,c2,end)
 func ConicToCubics(p0, p1, p2 Point, w, tol float64, emit func(Point, Point, Point)) {
@@ -250,25 +199,6 @@ func ConicToCubics(p0, p1, p2 Point, w, tol float64, emit func(Point, Point, Poi
 		tol = DefaultTolerance
 	}
 	conicToCubicsRec(p0, p1, p2, w, tol, 0, emit)
-}
-
-// conicToCubicsRec 递归转换有理二次曲线为高精度三次贝塞尔段
-// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 深度, emit 回调
-func conicToCubicsRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point, Point, Point)) {
-	k := 4.0 * w / (3.0 * (1.0 + w))
-	c1 := p0.Lerp(p1, k)
-	c2 := p2.Lerp(p1, k)
-	if depth >= 6 || EvalConic(p0, p1, p2, w, 0.5).Dist(EvalCubic(p0, c1, c2, p2, 0.5)) <= tol {
-		emit(c1, c2, p2)
-		return
-	}
-	mid := EvalConic(p0, p1, p2, w, 0.5)
-	wNext := math.Sqrt(0.5 * (1 + w))
-	inv := 1.0 / (1 + w)
-	q1 := Point{X: (p0.X + w*p1.X) * inv, Y: (p0.Y + w*p1.Y) * inv}
-	q2 := Point{X: (w*p1.X + p2.X) * inv, Y: (w*p1.Y + p2.Y) * inv}
-	conicToCubicsRec(p0, q1, mid, wNext, tol, depth+1, emit)
-	conicToCubicsRec(mid, q2, p2, wNext, tol, depth+1, emit)
 }
 
 // ArcToConics 将端点参数化椭圆弧精确分解为最多4段有理二次弧（每段<=90度）
@@ -338,6 +268,42 @@ func ArcToConics(start Point, rx, ry, xAxisRotDeg float64, largeArc, sweep bool,
 	return true
 }
 
+// flattenConicRec 递归细分有理二次曲线直至中点弦高满足容差
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 当前深度, emit 回调
+func flattenConicRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point)) {
+	mid := EvalConic(p0, p1, p2, w, 0.5)
+	chordMid := p0.Lerp(p2, 0.5)
+	if depth >= 10 || mid.Dist(chordMid) <= tol {
+		emit(p2)
+		return
+	}
+	wNext := math.Sqrt(0.5 * (1 + w))
+	inv := 1.0 / (1 + w)
+	c1 := Point{X: (p0.X + w*p1.X) * inv, Y: (p0.Y + w*p1.Y) * inv}
+	c2 := Point{X: (w*p1.X + p2.X) * inv, Y: (w*p1.Y + p2.Y) * inv}
+	flattenConicRec(p0, c1, mid, wNext, tol, depth+1, emit)
+	flattenConicRec(mid, c2, p2, wNext, tol, depth+1, emit)
+}
+
+// conicToCubicsRec 递归转换有理二次曲线为高精度三次贝塞尔段
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 深度, emit 回调
+func conicToCubicsRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point, Point, Point)) {
+	k := 4.0 * w / (3.0 * (1.0 + w))
+	c1 := p0.Lerp(p1, k)
+	c2 := p2.Lerp(p1, k)
+	if depth >= 6 || EvalConic(p0, p1, p2, w, 0.5).Dist(EvalCubic(p0, c1, c2, p2, 0.5)) <= tol {
+		emit(c1, c2, p2)
+		return
+	}
+	mid := EvalConic(p0, p1, p2, w, 0.5)
+	wNext := math.Sqrt(0.5 * (1 + w))
+	inv := 1.0 / (1 + w)
+	q1 := Point{X: (p0.X + w*p1.X) * inv, Y: (p0.Y + w*p1.Y) * inv}
+	q2 := Point{X: (w*p1.X + p2.X) * inv, Y: (w*p1.Y + p2.Y) * inv}
+	conicToCubicsRec(p0, q1, mid, wNext, tol, depth+1, emit)
+	conicToCubicsRec(mid, q2, p2, wNext, tol, depth+1, emit)
+}
+
 // ellipsePoint 按参数角与径向倍率计算旋转椭圆上的点或切线交点
 // 入参: cx 圆心X, cy 圆心Y, rx X半径, ry Y半径, cosPhi 旋转余弦, sinPhi 旋转正弦, angle 角度, radialScale 径向倍率
 // 返回: Point 坐标点
@@ -354,4 +320,38 @@ func vectorAngle(ux, uy, vx, vy float64) float64 {
 	dot := ux*vx + uy*vy
 	cross := ux*vy - uy*vx
 	return math.Atan2(cross, dot)
+}
+
+// cubicExtrema 求解一维三次贝塞尔导数在开区间(0,1)内的极值点参数
+// 入参: v0 起点值, v1 控制点1值, v2 控制点2值, v3 终点值
+// 返回: []float64 有效极值参数
+func cubicExtrema(v0, v1, v2, v3 float64) []float64 {
+	a := -v0 + 3*v1 - 3*v2 + v3
+	b := 2 * (v0 - 2*v1 + v2)
+	c := v1 - v0
+	var roots [2]float64
+	n := 0
+	if math.Abs(a) <= 1e-15 {
+		if math.Abs(b) > 1e-15 {
+			if t := -c / b; t > 0 && t < 1 {
+				roots[n] = t
+				n++
+			}
+		}
+		return roots[:n]
+	}
+	disc := b*b - 4*a*c
+	if disc < 0 {
+		return nil
+	}
+	sq := math.Sqrt(disc)
+	if t := (-b - sq) / (2 * a); t > 0 && t < 1 {
+		roots[n] = t
+		n++
+	}
+	if t := (-b + sq) / (2 * a); t > 0 && t < 1 {
+		roots[n] = t
+		n++
+	}
+	return roots[:n]
 }

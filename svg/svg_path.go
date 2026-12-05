@@ -17,15 +17,263 @@ package svg
 import (
 	"bytes"
 	"math"
+	"strconv"
 
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// encodePathData 将gfxgo.Path编码为高精度紧凑SVG路径数据（自动转换Conic为三次贝塞尔）
+// pathCursor 跟踪紧凑相对路径序列化的定点坐标状态
+type pathCursor struct {
+	hasPath bool
+	curX    int64
+	curY    int64
+	startX  int64
+	startY  int64
+	lastCmd byte
+}
+
+// fixedBox 表示定点量化后的整数包围盒
+type fixedBox struct {
+	minX, minY int64
+	maxX, maxY int64
+}
+
+// quantScale 返回定点量化缩放倍率，精度超过6位时返回0表示回退浮点编码
+// 入参: prec 小数精度位数
+// 返回: int64 缩放倍率
+func quantScale(prec int) int64 {
+	switch prec {
+	case 1:
+		return 10
+	case 2:
+		return 100
+	case 3:
+		return 1000
+	case 4:
+		return 10000
+	case 5:
+		return 100000
+	case 6:
+		return 1000000
+	default:
+		return 0
+	}
+}
+
+// quantizeXY 将浮点坐标按定点倍率四舍五入为安全整数坐标
+// 入参: x 横坐标, y 纵坐标, fscale 浮点缩放倍率
+// 返回: int64 量化X, int64 量化Y, bool 是否在安全范围内
+func quantizeXY(x, y, fscale float64) (int64, int64, bool) {
+	sx, sy := x*fscale, y*fscale
+	if math.IsNaN(sx) || math.IsInf(sx, 0) || math.IsNaN(sy) || math.IsInf(sy, 0) {
+		return 0, 0, false
+	}
+	if math.Abs(sx) > 1e15 || math.Abs(sy) > 1e15 {
+		return 0, 0, false
+	}
+	return int64(math.Round(sx)), int64(math.Round(sy)), true
+}
+
+// inspectCompactPath 校验路径能否安全定点量化并计算量化包围盒与指令数
+// 入参: path 仅含直线与标准贝塞尔的路径, fscale 浮点缩放倍率
+// 返回: fixedBox 量化包围盒, int 指令数, bool 是否支持紧凑编码
+func inspectCompactPath(path gfxgo.Path, fscale float64) (fixedBox, int, bool) {
+	var box fixedBox
+	hasPt := false
+	ops := 0
+	include := func(pt gfxgo.Point) bool {
+		qx, qy, ok := quantizeXY(pt.X, pt.Y, fscale)
+		if !ok {
+			return false
+		}
+		if !hasPt {
+			box = fixedBox{minX: qx, minY: qy, maxX: qx, maxY: qy}
+			hasPt = true
+		} else {
+			box.minX = min(box.minX, qx)
+			box.minY = min(box.minY, qy)
+			box.maxX = max(box.maxX, qx)
+			box.maxY = max(box.maxY, qy)
+		}
+		return true
+	}
+	for seg := range path.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove, gfxgo.VerbLine:
+			if !include(seg.P0) {
+				return fixedBox{}, 0, false
+			}
+			ops++
+		case gfxgo.VerbQuad:
+			if !include(seg.P0) || !include(seg.P1) {
+				return fixedBox{}, 0, false
+			}
+			ops++
+		case gfxgo.VerbCubic:
+			if !include(seg.P0) || !include(seg.P1) || !include(seg.P2) {
+				return fixedBox{}, 0, false
+			}
+			ops++
+		case gfxgo.VerbClose:
+			ops++
+		default:
+			return fixedBox{}, 0, false
+		}
+	}
+	return box, ops, hasPt
+}
+
+// appendFixedCoord 将定点整数格式化为去尾零与前导零的紧凑SVG数字
+// 入参: buf 输出缓冲, q 定点整数, prec 小数位数, scale 缩放倍率, needSep 非负数前是否需分隔空格
+// 返回: []byte 追加后的切片
+func appendFixedCoord(buf []byte, q int64, prec int, scale int64, needSep bool) []byte {
+	var u uint64
+	if q < 0 {
+		buf = append(buf, '-')
+		u = uint64(-q)
+	} else {
+		if needSep {
+			buf = append(buf, ' ')
+		}
+		u = uint64(q)
+	}
+	div := uint64(scale)
+	intPart := u / div
+	fracPart := u % div
+	if fracPart == 0 {
+		return strconv.AppendUint(buf, intPart, 10)
+	}
+	if intPart > 0 {
+		buf = strconv.AppendUint(buf, intPart, 10)
+	}
+	buf = append(buf, '.')
+	digits := prec
+	for fracPart%10 == 0 {
+		fracPart /= 10
+		digits--
+	}
+	var tmp [8]byte
+	pos := len(tmp)
+	for range digits {
+		pos--
+		tmp[pos] = byte('0' + fracPart%10)
+		fracPart /= 10
+	}
+	return append(buf, tmp[pos:]...)
+}
+
+// appendCompactPath 将路径按定点相对命令（M/m/h/v/l/q/c/z）追加到目标缓冲
+// 入参: buf 输出缓冲, path 仅含直线与标准贝塞尔的路径, prec 小数位数, scale 定点倍率, cur 坐标游标
+// 返回: []byte 追加后的切片
+func appendCompactPath(buf []byte, path gfxgo.Path, prec int, scale int64, cur *pathCursor) []byte {
+	fscale := float64(scale)
+	for seg := range path.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			qx, qy, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
+			if !cur.hasPath {
+				buf = append(buf, 'M')
+				buf = appendFixedCoord(buf, qx, prec, scale, false)
+				buf = appendFixedCoord(buf, qy, prec, scale, true)
+				cur.hasPath = true
+			} else {
+				buf = append(buf, 'm')
+				buf = appendFixedCoord(buf, qx-cur.curX, prec, scale, false)
+				buf = appendFixedCoord(buf, qy-cur.curY, prec, scale, true)
+			}
+			cur.curX, cur.curY = qx, qy
+			cur.startX, cur.startY = qx, qy
+			cur.lastCmd = 0
+		case gfxgo.VerbLine:
+			qx, qy, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
+			dx, dy := qx-cur.curX, qy-cur.curY
+			if dx != 0 || dy != 0 {
+				if dy == 0 {
+					if cur.lastCmd != 'h' {
+						buf = append(buf, 'h')
+						buf = appendFixedCoord(buf, dx, prec, scale, false)
+						cur.lastCmd = 'h'
+					} else {
+						buf = appendFixedCoord(buf, dx, prec, scale, true)
+					}
+					cur.curX = qx
+				} else if dx == 0 {
+					if cur.lastCmd != 'v' {
+						buf = append(buf, 'v')
+						buf = appendFixedCoord(buf, dy, prec, scale, false)
+						cur.lastCmd = 'v'
+					} else {
+						buf = appendFixedCoord(buf, dy, prec, scale, true)
+					}
+					cur.curY = qy
+				} else {
+					if cur.lastCmd != 'l' {
+						buf = append(buf, 'l')
+						buf = appendFixedCoord(buf, dx, prec, scale, false)
+						cur.lastCmd = 'l'
+					} else {
+						buf = appendFixedCoord(buf, dx, prec, scale, true)
+					}
+					buf = appendFixedCoord(buf, dy, prec, scale, true)
+					cur.curX, cur.curY = qx, qy
+				}
+			}
+		case gfxgo.VerbQuad:
+			qcx, qcy, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
+			qx, qy, _ := quantizeXY(seg.P1.X, seg.P1.Y, fscale)
+			if cur.lastCmd != 'q' {
+				buf = append(buf, 'q')
+				buf = appendFixedCoord(buf, qcx-cur.curX, prec, scale, false)
+				cur.lastCmd = 'q'
+			} else {
+				buf = appendFixedCoord(buf, qcx-cur.curX, prec, scale, true)
+			}
+			buf = appendFixedCoord(buf, qcy-cur.curY, prec, scale, true)
+			buf = appendFixedCoord(buf, qx-cur.curX, prec, scale, true)
+			buf = appendFixedCoord(buf, qy-cur.curY, prec, scale, true)
+			cur.curX, cur.curY = qx, qy
+		case gfxgo.VerbCubic:
+			qc1x, qc1y, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
+			qc2x, qc2y, _ := quantizeXY(seg.P1.X, seg.P1.Y, fscale)
+			qx, qy, _ := quantizeXY(seg.P2.X, seg.P2.Y, fscale)
+			if cur.lastCmd != 'c' {
+				buf = append(buf, 'c')
+				buf = appendFixedCoord(buf, qc1x-cur.curX, prec, scale, false)
+				cur.lastCmd = 'c'
+			} else {
+				buf = appendFixedCoord(buf, qc1x-cur.curX, prec, scale, true)
+			}
+			buf = appendFixedCoord(buf, qc1y-cur.curY, prec, scale, true)
+			buf = appendFixedCoord(buf, qc2x-cur.curX, prec, scale, true)
+			buf = appendFixedCoord(buf, qc2y-cur.curY, prec, scale, true)
+			buf = appendFixedCoord(buf, qx-cur.curX, prec, scale, true)
+			buf = appendFixedCoord(buf, qy-cur.curY, prec, scale, true)
+			cur.curX, cur.curY = qx, qy
+		case gfxgo.VerbClose:
+			buf = append(buf, 'z')
+			cur.curX, cur.curY = cur.startX, cur.startY
+			cur.lastCmd = 'z'
+		}
+	}
+	return buf
+}
+
+// encodePathData 将gfxgo.Path编码为高精度紧凑SVG相对路径数据，超量程自动回退浮点编码
 // 入参: path 源路径
 // 返回: string 紧凑SVG d字符串
 func (e *encoder) encodePathData(path gfxgo.Path) string {
-	return path.ToSVG(e.prec)
+	if path.Empty() {
+		return ""
+	}
+	curves := path.ToCurves(math.Pow(10, -float64(e.prec)) * 0.5)
+	if scale := quantScale(e.prec); scale > 0 {
+		if _, _, ok := inspectCompactPath(curves, float64(scale)); ok {
+			var cur pathCursor
+			buf := appendCompactPath(make([]byte, 0, curves.Len()*10), curves, e.prec, scale, &cur)
+			return string(buf)
+		}
+	}
+	return curves.ToSVG(e.prec)
 }
 
 // writeTransformAttr 在矩阵非单位矩阵时向目标缓冲写出SVG transform属性

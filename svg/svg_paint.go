@@ -67,62 +67,58 @@ func (e *encoder) resolvePaint(paint gfxgo.Paint) (string, float32, error) {
 	}
 }
 
-// defineLinearGradient 在defs中写出SVG 2线性渐变定义
+// defineLinearGradient 在defs中去重写出SVG 2线性渐变定义
 // 入参: g 渐变参数
 // 返回: string 定义ID
 func (e *encoder) defineLinearGradient(g *gfxgo.GradientSpec) string {
-	id := e.allocDefID()
-	e.defs.WriteString(`<linearGradient id="`)
-	e.defs.WriteString(id)
-	e.defs.WriteString(`" gradientUnits="userSpaceOnUse" x1="`)
-	e.defs.WriteString(e.fmtNum(g.Start.X))
-	e.defs.WriteString(`" y1="`)
-	e.defs.WriteString(e.fmtNum(g.Start.Y))
-	e.defs.WriteString(`" x2="`)
-	e.defs.WriteString(e.fmtNum(g.End.X))
-	e.defs.WriteString(`" y2="`)
-	e.defs.WriteString(e.fmtNum(g.End.Y))
-	e.defs.WriteByte('"')
-	e.writeSpreadAttr(&e.defs, g.Spread)
-	e.writeGradientTransformAttr(&e.defs, g.Matrix)
-	e.defs.WriteByte('>')
-	e.writeStops(&e.defs, g.Stops)
-	e.defs.WriteString(`</linearGradient>`)
-	return id
+	var body bytes.Buffer
+	body.WriteString(`" gradientUnits="userSpaceOnUse" x1="`)
+	body.WriteString(e.fmtNum(g.Start.X))
+	body.WriteString(`" y1="`)
+	body.WriteString(e.fmtNum(g.Start.Y))
+	body.WriteString(`" x2="`)
+	body.WriteString(e.fmtNum(g.End.X))
+	body.WriteString(`" y2="`)
+	body.WriteString(e.fmtNum(g.End.Y))
+	body.WriteByte('"')
+	e.writeSpreadAttr(&body, g.Spread)
+	e.writeGradientTransformAttr(&body, g.Matrix)
+	body.WriteByte('>')
+	e.writeStops(&body, g.Stops)
+	body.WriteString(`</linearGradient>`)
+	return e.registerDef(`<linearGradient id="`, body.String())
 }
 
-// defineRadialGradient 在defs中写出SVG 2双圆径向渐变定义（含fx/fy/fr）
+// defineRadialGradient 在defs中去重写出SVG 2双圆径向渐变定义（含fx/fy/fr）
 // 入参: g 渐变参数
 // 返回: string 定义ID
 func (e *encoder) defineRadialGradient(g *gfxgo.GradientSpec) string {
-	id := e.allocDefID()
-	e.defs.WriteString(`<radialGradient id="`)
-	e.defs.WriteString(id)
-	e.defs.WriteString(`" gradientUnits="userSpaceOnUse" cx="`)
-	e.defs.WriteString(e.fmtNum(g.End.X))
-	e.defs.WriteString(`" cy="`)
-	e.defs.WriteString(e.fmtNum(g.End.Y))
-	e.defs.WriteString(`" r="`)
-	e.defs.WriteString(e.fmtNum(g.R1))
-	e.defs.WriteString(`" fx="`)
-	e.defs.WriteString(e.fmtNum(g.Start.X))
-	e.defs.WriteString(`" fy="`)
-	e.defs.WriteString(e.fmtNum(g.Start.Y))
-	e.defs.WriteByte('"')
+	var body bytes.Buffer
+	body.WriteString(`" gradientUnits="userSpaceOnUse" cx="`)
+	body.WriteString(e.fmtNum(g.End.X))
+	body.WriteString(`" cy="`)
+	body.WriteString(e.fmtNum(g.End.Y))
+	body.WriteString(`" r="`)
+	body.WriteString(e.fmtNum(g.R1))
+	body.WriteString(`" fx="`)
+	body.WriteString(e.fmtNum(g.Start.X))
+	body.WriteString(`" fy="`)
+	body.WriteString(e.fmtNum(g.Start.Y))
+	body.WriteByte('"')
 	if g.R0 > 0 {
-		e.defs.WriteString(` fr="`)
-		e.defs.WriteString(e.fmtNum(g.R0))
-		e.defs.WriteByte('"')
+		body.WriteString(` fr="`)
+		body.WriteString(e.fmtNum(g.R0))
+		body.WriteByte('"')
 	}
-	e.writeSpreadAttr(&e.defs, g.Spread)
-	e.writeGradientTransformAttr(&e.defs, g.Matrix)
-	e.defs.WriteByte('>')
-	e.writeStops(&e.defs, g.Stops)
-	e.defs.WriteString(`</radialGradient>`)
-	return id
+	e.writeSpreadAttr(&body, g.Spread)
+	e.writeGradientTransformAttr(&body, g.Matrix)
+	body.WriteByte('>')
+	e.writeStops(&body, g.Stops)
+	body.WriteString(`</radialGradient>`)
+	return e.registerDef(`<radialGradient id="`, body.String())
 }
 
-// definePattern 在defs中写出平铺底纹pattern定义
+// definePattern 在defs中去重写出平铺底纹pattern定义
 // 入参: pat 底纹配置
 // 返回: string 定义ID, error 导出错误
 func (e *encoder) definePattern(pat *gfxgo.PatternSpec) (string, error) {
@@ -137,18 +133,14 @@ func (e *encoder) definePattern(pat *gfxgo.PatternSpec) (string, error) {
 	if w <= 0 || h <= 0 {
 		return "", nil
 	}
-	id := e.allocDefID()
 	var inner bytes.Buffer
 	if pat.Scene != nil {
-		subEnc := &encoder{ctx: e.ctx, opts: e.opts, prec: e.prec, nextDefID: e.nextDefID}
+		subEnc := e.subEncoder()
 		if err := pat.Scene.Play(e.ctx, subEnc); err != nil {
 			return "", err
 		}
-		if subEnc.defs.Len() > 0 {
-			e.defs.Write(subEnc.defs.Bytes())
-		}
+		subEnc.flushPendingFill()
 		inner.Write(subEnc.body.Bytes())
-		e.nextDefID = subEnc.nextDefID
 	} else if pat.Surface != nil {
 		href, err := e.surfaceHref(pat.Surface)
 		if err != nil {
@@ -162,29 +154,28 @@ func (e *encoder) definePattern(pat *gfxgo.PatternSpec) (string, error) {
 		inner.WriteString(html.EscapeString(href))
 		inner.WriteString(`"/>`)
 	}
-	e.defs.WriteString(`<pattern id="`)
-	e.defs.WriteString(id)
-	e.defs.WriteString(`" patternUnits="userSpaceOnUse" x="`)
-	e.defs.WriteString(e.fmtNum(pat.Bounds.Min.X))
-	e.defs.WriteString(`" y="`)
-	e.defs.WriteString(e.fmtNum(pat.Bounds.Min.Y))
-	e.defs.WriteString(`" width="`)
-	e.defs.WriteString(e.fmtNum(w))
-	e.defs.WriteString(`" height="`)
-	e.defs.WriteString(e.fmtNum(h))
-	e.defs.WriteByte('"')
+	var body bytes.Buffer
+	body.WriteString(`" patternUnits="userSpaceOnUse" x="`)
+	body.WriteString(e.fmtNum(pat.Bounds.Min.X))
+	body.WriteString(`" y="`)
+	body.WriteString(e.fmtNum(pat.Bounds.Min.Y))
+	body.WriteString(`" width="`)
+	body.WriteString(e.fmtNum(w))
+	body.WriteString(`" height="`)
+	body.WriteString(e.fmtNum(h))
+	body.WriteByte('"')
 	if !pat.Matrix.IsZero() && !pat.Matrix.IsIdentity() {
-		e.defs.WriteString(` patternTransform="`)
-		e.writeMatrixValue(&e.defs, pat.Matrix)
-		e.defs.WriteByte('"')
+		body.WriteString(` patternTransform="`)
+		e.writeMatrixValue(&body, pat.Matrix)
+		body.WriteByte('"')
 	}
-	e.defs.WriteByte('>')
-	e.defs.Write(inner.Bytes())
-	e.defs.WriteString(`</pattern>`)
-	return id, nil
+	body.WriteByte('>')
+	body.Write(inner.Bytes())
+	body.WriteString(`</pattern>`)
+	return e.registerDef(`<pattern id="`, body.String()), nil
 }
 
-// defineImagePattern 将ImagePaint包装为SVG pattern以便应用于任意矢量填充或描边
+// defineImagePattern 将ImagePaint去重包装为SVG pattern以便应用于任意矢量填充或描边
 // 入参: img 图像着色器配置
 // 返回: string 定义ID, error 导出错误
 func (e *encoder) defineImagePattern(img *gfxgo.ImagePaintSpec) (string, error) {
@@ -192,32 +183,30 @@ func (e *encoder) defineImagePattern(img *gfxgo.ImagePaintSpec) (string, error) 
 	if err != nil || href == "" {
 		return "", err
 	}
-	id := e.allocDefID()
 	w := e.fmtNum(float64(img.Surface.Width))
 	h := e.fmtNum(float64(img.Surface.Height))
-	e.defs.WriteString(`<pattern id="`)
-	e.defs.WriteString(id)
-	e.defs.WriteString(`" patternUnits="userSpaceOnUse" width="`)
-	e.defs.WriteString(w)
-	e.defs.WriteString(`" height="`)
-	e.defs.WriteString(h)
-	e.defs.WriteByte('"')
+	var body bytes.Buffer
+	body.WriteString(`" patternUnits="userSpaceOnUse" width="`)
+	body.WriteString(w)
+	body.WriteString(`" height="`)
+	body.WriteString(h)
+	body.WriteByte('"')
 	if !img.Matrix.IsZero() && !img.Matrix.IsIdentity() {
-		e.defs.WriteString(` patternTransform="`)
-		e.writeMatrixValue(&e.defs, img.Matrix)
-		e.defs.WriteByte('"')
+		body.WriteString(` patternTransform="`)
+		e.writeMatrixValue(&body, img.Matrix)
+		body.WriteByte('"')
 	}
-	e.defs.WriteString(`><image width="`)
-	e.defs.WriteString(w)
-	e.defs.WriteString(`" height="`)
-	e.defs.WriteString(h)
-	e.defs.WriteString(`" preserveAspectRatio="none" href="`)
-	e.defs.WriteString(html.EscapeString(href))
-	e.defs.WriteString(`"/></pattern>`)
-	return id, nil
+	body.WriteString(`><image width="`)
+	body.WriteString(w)
+	body.WriteString(`" height="`)
+	body.WriteString(h)
+	body.WriteString(`" preserveAspectRatio="none" href="`)
+	body.WriteString(html.EscapeString(href))
+	body.WriteString(`"/></pattern>`)
+	return e.registerDef(`<pattern id="`, body.String()), nil
 }
 
-// defineClipPath 在defs中写出矢量裁剪路径定义
+// defineClipPath 在defs中去重写出矢量裁剪路径定义
 // 入参: path 裁剪路径, rule 填充规则, matrix 变换矩阵
 // 返回: string 定义ID
 func (e *encoder) defineClipPath(path gfxgo.Path, rule gfxgo.FillRule, matrix gfxgo.Matrix) string {
@@ -225,36 +214,30 @@ func (e *encoder) defineClipPath(path gfxgo.Path, rule gfxgo.FillRule, matrix gf
 	if d == "" {
 		return ""
 	}
-	id := e.allocDefID()
-	e.defs.WriteString(`<clipPath id="`)
-	e.defs.WriteString(id)
-	e.defs.WriteString(`"><path d="`)
-	e.defs.WriteString(d)
-	e.defs.WriteByte('"')
+	var body bytes.Buffer
+	body.WriteString(`"><path d="`)
+	body.WriteString(d)
+	body.WriteByte('"')
 	if rule == gfxgo.FillEvenOdd {
-		e.defs.WriteString(` clip-rule="evenodd"`)
+		body.WriteString(` clip-rule="evenodd"`)
 	}
-	e.writeTransformAttr(&e.defs, matrix)
-	e.defs.WriteString(`/></clipPath>`)
-	return id
+	e.writeTransformAttr(&body, matrix)
+	body.WriteString(`/></clipPath>`)
+	return e.registerDef(`<clipPath id="`, body.String())
 }
 
-// defineSoftMask 在defs中写出SVG 2软蒙版定义（含Alpha/Luminosity模式）
+// defineSoftMask 在defs中去重写出SVG 2软蒙版定义（含Alpha/Luminosity模式）
 // 入参: mask 软蒙版配置, matrix 图层矩阵
 // 返回: string 定义ID, error 导出错误
 func (e *encoder) defineSoftMask(mask *gfxgo.SoftMask, matrix gfxgo.Matrix) (string, error) {
-	id := e.allocDefID()
 	var inner bytes.Buffer
 	if mask.Scene != nil {
-		subEnc := &encoder{ctx: e.ctx, opts: e.opts, prec: e.prec, nextDefID: e.nextDefID}
+		subEnc := e.subEncoder()
 		if err := mask.Scene.Play(e.ctx, subEnc); err != nil {
 			return "", err
 		}
-		if subEnc.defs.Len() > 0 {
-			e.defs.Write(subEnc.defs.Bytes())
-		}
+		subEnc.flushPendingFill()
 		inner.Write(subEnc.body.Bytes())
-		e.nextDefID = subEnc.nextDefID
 	} else if mask.Surface != nil {
 		href, err := e.surfaceHref(mask.Surface)
 		if err != nil {
@@ -272,20 +255,19 @@ func (e *encoder) defineSoftMask(mask *gfxgo.SoftMask, matrix gfxgo.Matrix) (str
 		inner.WriteString(html.EscapeString(href))
 		inner.WriteString(`"/>`)
 	}
-	e.defs.WriteString(`<mask id="`)
-	e.defs.WriteString(id)
-	e.defs.WriteByte('"')
+	var body bytes.Buffer
+	body.WriteByte('"')
 	if mask.Mode == gfxgo.MaskAlpha {
-		e.defs.WriteString(` style="mask-type:alpha"`)
+		body.WriteString(` style="mask-type:alpha"`)
 	} else {
-		e.defs.WriteString(` style="mask-type:luminance"`)
+		body.WriteString(` style="mask-type:luminance"`)
 	}
-	e.defs.WriteString(`><g`)
-	e.writeTransformAttr(&e.defs, matrix)
-	e.defs.WriteByte('>')
-	e.defs.Write(inner.Bytes())
-	e.defs.WriteString(`</g></mask>`)
-	return id, nil
+	body.WriteString(`><g`)
+	e.writeTransformAttr(&body, matrix)
+	body.WriteByte('>')
+	body.Write(inner.Bytes())
+	body.WriteString(`</g></mask>`)
+	return e.registerDef(`<mask id="`, body.String()), nil
 }
 
 // writeSpreadAttr 写出渐变延展属性

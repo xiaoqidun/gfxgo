@@ -52,6 +52,7 @@ type GradientInterpolation uint8
 // 渐变插值空间枚举
 const (
 	GradientInterpSRGB GradientInterpolation = iota
+	GradientInterpPremul
 	GradientInterpLinear
 	GradientInterpOklab
 )
@@ -73,6 +74,12 @@ type MeshTriangle struct {
 	A, B, C MeshVertex
 }
 
+// MeshPatch 表示双三次张量积曲面片，Points[u][v]为4x4控制点网格，Colors[u][v]为四角颜色
+type MeshPatch struct {
+	Points [4][4]Point
+	Colors [2][2]Color
+}
+
 // GradientSpec 描述线性、双圆径向、扫描角（Sweep）或函数采样渐变参数
 type GradientSpec struct {
 	Start, End  Point
@@ -81,18 +88,22 @@ type GradientSpec struct {
 	EndAngle    float64
 	Stops       []ColorStop
 	Spread      SpreadMode
+	Period      float64
 	ExtendStart bool
 	ExtendEnd   bool
+	Background  *Color
 	Interp      GradientInterpolation
 	Matrix      Matrix
 	Sample      func(t float64) Color
 }
 
-// MeshSpec 描述三角高洛德网格渐变参数
+// MeshSpec 描述三角高洛德与双三次曲面片网格渐变参数
 type MeshSpec struct {
 	Triangles  []MeshTriangle
+	Patches    []MeshPatch
 	Background *Color
 	Matrix     Matrix
+	Tolerance  float64
 }
 
 // PatternSpec 描述平铺矢量或位图底纹着色器
@@ -132,6 +143,29 @@ type Paint struct {
 	Pattern  *PatternSpec
 	Image    *ImagePaintSpec
 	Shader   *ShaderSpec
+}
+
+// meshTriAccel 保存预计算重心系数的三角形加速结构，消除每像素除法运算
+type meshTriAccel struct {
+	cx, cy     float64
+	uX, uY     float64
+	vX, vY     float64
+	minX, minY float64
+	maxX, maxY float64
+	ca, cb, cc Color
+}
+
+// meshBVHNode 保存保序包围盒层级节点及右子树偏移，不重排原始三角形顺序
+type meshBVHNode struct {
+	minX, minY, maxX, maxY float64
+	right                  int
+}
+
+// meshBVH 保存只读网格加速结构，支持多瓦片并发无锁查询且严格保序覆盖
+type meshBVH struct {
+	tris  []meshTriAccel
+	nodes []meshBVHNode
+	bg    *Color
 }
 
 // Solid 构造纯色着色器
@@ -207,6 +241,40 @@ func MeshGradient(triangles []MeshTriangle, bg *Color) Paint {
 	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Triangles: cp, Background: bg, Matrix: Identity()}}
 }
 
+// CoonsPatch 由12个边界三次贝塞尔控制点与四角颜色构造双三次Coons曲面片
+// 入参: p00..p01 按下、右、上、左逆序环绕的12个边界控制点, c00..c01 对应(0,0)/(1,0)/(1,1)/(0,1)四角颜色
+// 返回: MeshPatch 等价的4x4双三次张量积曲面片
+func CoonsPatch(p00, p10, p20, p30, p31, p32, p33, p23, p13, p03, p02, p01 Point, c00, c10, c11, c01 Color) MeshPatch {
+	var pts [4][4]Point
+	pts[0][0], pts[1][0], pts[2][0], pts[3][0] = p00, p10, p20, p30
+	pts[3][1], pts[3][2], pts[3][3] = p31, p32, p33
+	pts[2][3], pts[1][3], pts[0][3] = p23, p13, p03
+	pts[0][2], pts[0][1] = p02, p01
+	coonsInner := func(corner, adjA, adjB, oppA, oppB, farA, farB, diag Point) Point {
+		return Point{
+			X: (-4*corner.X + 6*(adjA.X+adjB.X) - 2*(oppA.X+oppB.X) + 3*(farA.X+farB.X) - diag.X) / 9,
+			Y: (-4*corner.Y + 6*(adjA.Y+adjB.Y) - 2*(oppA.Y+oppB.Y) + 3*(farA.Y+farB.Y) - diag.Y) / 9,
+		}
+	}
+	pts[1][1] = coonsInner(p00, p01, p10, p03, p30, p31, p13, p33)
+	pts[2][1] = coonsInner(p30, p31, p20, p33, p00, p01, p23, p03)
+	pts[1][2] = coonsInner(p03, p02, p13, p00, p33, p32, p10, p30)
+	pts[2][2] = coonsInner(p33, p32, p23, p30, p03, p02, p20, p00)
+	return MeshPatch{
+		Points: pts,
+		Colors: [2][2]Color{{c00, c01}, {c10, c11}},
+	}
+}
+
+// MeshPatchGradient 构造双三次曲面片网格渐变着色器
+// 入参: patches 双三次曲面片列表, bg 可选背景色
+// 返回: Paint 网格渐变着色器
+func MeshPatchGradient(patches []MeshPatch, bg *Color) Paint {
+	cp := make([]MeshPatch, len(patches))
+	copy(cp, patches)
+	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Patches: cp, Background: bg, Matrix: Identity()}}
+}
+
 // ImagePaint 构造图像着色器
 // 入参: s 图像表面, m 局部到设备/画布变换矩阵, filter 重采样模式
 // 返回: Paint 图像着色器
@@ -258,6 +326,12 @@ func sampleGradientAt(kind PaintKind, g *GradientSpec, pt Point) (Color, bool) {
 	if g == nil {
 		return Transparent, false
 	}
+	fallback := func() (Color, bool) {
+		if g.Background != nil {
+			return *g.Background, true
+		}
+		return Transparent, false
+	}
 	var t float64
 	switch kind {
 	case PaintLinear:
@@ -269,15 +343,15 @@ func sampleGradientAt(kind PaintKind, g *GradientSpec, pt Point) (Color, bool) {
 			t = pt.Sub(g.Start).Dot(d) / lenSq
 		}
 	case PaintRadial:
-		val, ok := solveTwoCircleRadial(g.Start, g.R0, g.End, g.R1, pt)
+		val, ok := solveTwoCircleRadial(g.Start, g.R0, g.End, g.R1, pt, g.ExtendStart, g.ExtendEnd)
 		if !ok {
-			return Transparent, false
+			return fallback()
 		}
 		t = val
 	case PaintSweep:
 		span := g.EndAngle - g.StartAngle
 		if math.Abs(span) <= 1e-12 {
-			return Transparent, false
+			return fallback()
 		}
 		ang := math.Atan2(pt.Y-g.Start.Y, pt.X-g.Start.X) - g.StartAngle
 		ang = math.Mod(ang, 2*math.Pi)
@@ -288,76 +362,89 @@ func sampleGradientAt(kind PaintKind, g *GradientSpec, pt Point) (Color, bool) {
 	default:
 		return Transparent, false
 	}
-	t, ok := applySpread(t, g.Spread, g.ExtendStart, g.ExtendEnd)
+	t, ok := applySpread(t, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd)
 	if !ok {
-		return Transparent, false
+		return fallback()
 	}
 	return evalGradientColor(g, t), true
 }
 
-// solveTwoCircleRadial 求解双圆径向渐变最大合法非负半径参数t
-// 入参: c0 起始圆心, r0 起始半径, c1 终止圆心, r1 终止半径, p 查询点
+// solveTwoCircleRadial 在允许的延展域内求解双圆径向渐变最大合法非负半径参数t
+// 入参: c0 起始圆心, r0 起始半径, c1 终止圆心, r1 终止半径, p 查询点, extStart 起点延展, extEnd 终点延展
 // 返回: float64 渐变参数t, bool 是否有解
-func solveTwoCircleRadial(c0 Point, r0 float64, c1 Point, r1 float64, p Point) (float64, bool) {
+func solveTwoCircleRadial(c0 Point, r0 float64, c1 Point, r1 float64, p Point, extStart, extEnd bool) (float64, bool) {
 	dx, dy, dr := c1.X-c0.X, c1.Y-c0.Y, r1-r0
 	px, py := p.X-c0.X, p.Y-c0.Y
 	a := dx*dx + dy*dy - dr*dr
 	b := -2 * (px*dx + py*dy + r0*dr)
 	c := px*px + py*py - r0*r0
+	t0, t1 := math.NaN(), math.NaN()
 	if math.Abs(a) <= 1e-12 {
 		if math.Abs(b) <= 1e-12 {
 			return 0, false
 		}
-		t := -c / b
-		return t, r0+t*dr >= -1e-9
+		t0 = -c / b
+	} else {
+		disc := b*b - 4*a*c
+		if disc < 0 {
+			return 0, false
+		}
+		q := -0.5 * (b + math.Copysign(math.Sqrt(disc), b))
+		if q == 0 {
+			t0 = -b / (2 * a)
+		} else {
+			t0, t1 = q/a, c/q
+		}
 	}
-	disc := b*b - 4*a*c
-	if disc < 0 {
-		return 0, false
+	best := math.Inf(-1)
+	for _, t := range [2]float64{t0, t1} {
+		if math.IsNaN(t) || math.IsInf(t, 0) || r0+t*dr < -1e-9 {
+			continue
+		}
+		if (t < 0 && !extStart) || (t > 1 && !extEnd) {
+			continue
+		}
+		if t > best {
+			best = t
+		}
 	}
-	sq := math.Sqrt(disc)
-	t1 := (-b + sq) / (2 * a)
-	t2 := (-b - sq) / (2 * a)
-	if t1 < t2 {
-		t1, t2 = t2, t1
-	}
-	if r0+t1*dr >= -1e-9 {
-		return t1, true
-	}
-	if r0+t2*dr >= -1e-9 {
-		return t2, true
-	}
-	return 0, false
+	return best, !math.IsInf(best, -1)
 }
 
-// applySpread 按延展策略将参数t映射回[0,1]，超界且不延展时返回false
-// 入参: t 原始参数, mode 延展模式, extStart 起点延展, extEnd 终点延展
+// applySpread 按延展策略与周期将参数t映射回[0,1]，超界且不延展时返回false
+// 入参: t 原始参数, mode 延展模式, period 重复或反射周期（<=0按1处理）, extStart 起点延展, extEnd 终点延展
 // 返回: float64 映射参数, bool 是否有效
-func applySpread(t float64, mode SpreadMode, extStart, extEnd bool) (float64, bool) {
+func applySpread(t float64, mode SpreadMode, period float64, extStart, extEnd bool) (float64, bool) {
 	if math.IsNaN(t) || math.IsInf(t, 0) {
 		return 0, false
 	}
+	if (t < 0 && !extStart) || (t > 1 && !extEnd) {
+		return 0, false
+	}
+	if period <= 0 {
+		period = 1
+	}
 	switch mode {
 	case SpreadRepeat:
-		t = t - math.Floor(t)
-		return t, true
-	case SpreadReflect:
-		t = math.Mod(math.Abs(t), 2)
-		if t > 1 {
-			t = 2 - t
+		t = math.Mod(t, period)
+		if t < 0 {
+			t += period
 		}
-		return t, true
+		return t / period, true
+	case SpreadReflect:
+		v := math.Mod(t, 2*period) / period
+		if v < 0 {
+			v += 2
+		}
+		if v > 1 {
+			v = 2 - v
+		}
+		return v, true
 	default:
 		if t < 0 {
-			if !extStart {
-				return 0, false
-			}
 			return 0, true
 		}
 		if t > 1 {
-			if !extEnd {
-				return 0, false
-			}
 			return 1, true
 		}
 		return t, true
@@ -398,6 +485,14 @@ func evalGradientColor(g *GradientSpec, t float64) Color {
 	}
 	f := float32((t - s0.Offset) / span)
 	switch g.Interp {
+	case GradientInterpPremul:
+		p0, p1 := s0.Color.Premul(), s1.Color.Premul()
+		pm := p0.Lerp(p1, f)
+		if pm.A <= 1e-6 {
+			return Transparent
+		}
+		invA := 1 / pm.A
+		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A}
 	case GradientInterpOklab:
 		return s0.Color.LerpOklab(s1.Color, f)
 	case GradientInterpLinear:
@@ -409,6 +504,300 @@ func evalGradientColor(g *GradientSpec, t float64) Color {
 	}
 }
 
+// buildMeshBVH 将网格三角形与双三次曲面片自适应展开并构建保序BVH加速结构
+// 入参: m 网格渐变参数, tol 曲面细分几何平直度容差
+// 返回: *meshBVH 只读网格加速结构
+func buildMeshBVH(m *MeshSpec, tol float64) *meshBVH {
+	if m == nil {
+		return nil
+	}
+	if m.Tolerance > 0 {
+		tol = m.Tolerance
+	}
+	if tol <= 0 {
+		tol = 0.25
+	}
+	bvh := &meshBVH{
+		tris: make([]meshTriAccel, 0, len(m.Triangles)+len(m.Patches)*16),
+		bg:   m.Background,
+	}
+	for _, tri := range m.Triangles {
+		bvh.appendTriangle(tri.A, tri.B, tri.C)
+	}
+	flatLimit := tol * 8
+	for _, patch := range m.Patches {
+		emitted := 0
+		triangulateMeshPatch(bvh, patch.Points, patch.Colors, 0, 1, 0, 1, flatLimit, 0, &emitted)
+	}
+	if len(bvh.tris) > 8 {
+		bvh.nodes = make([]meshBVHNode, 0, len(bvh.tris)/4+2)
+		bvh.buildNode(0, len(bvh.tris))
+	}
+	return bvh
+}
+
+// appendTriangle 预计算单个三角形的重心系数与包围盒并追加到加速列表
+// 入参: a 顶点A, b 顶点B, c 顶点C
+func (b *meshBVH) appendTriangle(a, bb, c MeshVertex) {
+	det := (bb.Pos.Y-c.Pos.Y)*(a.Pos.X-c.Pos.X) + (c.Pos.X-bb.Pos.X)*(a.Pos.Y-c.Pos.Y)
+	if math.IsNaN(det) || math.IsInf(det, 0) || math.Abs(det) <= 1e-18 {
+		return
+	}
+	inv := 1 / det
+	b.tris = append(b.tris, meshTriAccel{
+		cx:   c.Pos.X,
+		cy:   c.Pos.Y,
+		uX:   (bb.Pos.Y - c.Pos.Y) * inv,
+		uY:   (c.Pos.X - bb.Pos.X) * inv,
+		vX:   (c.Pos.Y - a.Pos.Y) * inv,
+		vY:   (a.Pos.X - c.Pos.X) * inv,
+		minX: min(a.Pos.X, min(bb.Pos.X, c.Pos.X)),
+		minY: min(a.Pos.Y, min(bb.Pos.Y, c.Pos.Y)),
+		maxX: max(a.Pos.X, max(bb.Pos.X, c.Pos.X)),
+		maxY: max(a.Pos.Y, max(bb.Pos.Y, c.Pos.Y)),
+		ca:   a.Color,
+		cb:   bb.Color,
+		cc:   c.Color,
+	})
+}
+
+// buildNode 按绘制顺序递归构建保序BVH节点并对叶节点包围盒执行ULP外扩
+// 入参: first 起始三角形索引, end 结束三角形索引
+// 返回: int 当前节点索引
+func (b *meshBVH) buildNode(first, end int) int {
+	index := len(b.nodes)
+	b.nodes = append(b.nodes, meshBVHNode{})
+	if end-first <= 8 {
+		node := meshBVHNode{minX: math.Inf(1), minY: math.Inf(1), maxX: math.Inf(-1), maxY: math.Inf(-1)}
+		for i := first; i < end; i++ {
+			t := &b.tris[i]
+			node.minX = min(node.minX, t.minX)
+			node.minY = min(node.minY, t.minY)
+			node.maxX = max(node.maxX, t.maxX)
+			node.maxY = max(node.maxY, t.maxY)
+		}
+		if !math.IsInf(node.minX, 0) && !math.IsInf(node.minY, 0) && !math.IsInf(node.maxX, 0) && !math.IsInf(node.maxY, 0) {
+			dx := 2e-6*(node.maxX-node.minX) + 1e-12*max(math.Abs(node.minX), math.Abs(node.maxX))
+			dy := 2e-6*(node.maxY-node.minY) + 1e-12*max(math.Abs(node.minY), math.Abs(node.maxY))
+			node.minX = math.Nextafter(node.minX-dx, math.Inf(-1))
+			node.maxX = math.Nextafter(node.maxX+dx, math.Inf(1))
+			node.minY = math.Nextafter(node.minY-dy, math.Inf(-1))
+			node.maxY = math.Nextafter(node.maxY+dy, math.Inf(1))
+		}
+		b.nodes[index] = node
+		return index
+	}
+	mid := first + (end-first)/2
+	left := b.buildNode(first, mid)
+	right := b.buildNode(mid, end)
+	ln, rn := b.nodes[left], b.nodes[right]
+	b.nodes[index] = meshBVHNode{
+		minX:  min(ln.minX, rn.minX),
+		minY:  min(ln.minY, rn.minY),
+		maxX:  max(ln.maxX, rn.maxX),
+		maxY:  max(ln.maxY, rn.maxY),
+		right: right,
+	}
+	return index
+}
+
+// sample 在只读网格加速结构中按后画覆盖先画顺序采样局部坐标颜色
+// 入参: pt 局部坐标
+// 返回: Color 采样颜色, bool 是否命中三角形或背景
+func (b *meshBVH) sample(pt Point) (Color, bool) {
+	if b == nil {
+		return Transparent, false
+	}
+	if len(b.nodes) > 0 {
+		if col, ok := b.sampleNode(0, 0, len(b.tris), pt.X, pt.Y); ok {
+			return col, true
+		}
+	} else {
+		for i := len(b.tris) - 1; i >= 0; i-- {
+			if col, ok := b.tris[i].sample(pt.X, pt.Y); ok {
+				return col, true
+			}
+		}
+	}
+	if b.bg != nil {
+		return *b.bg, true
+	}
+	return Transparent, false
+}
+
+// sampleNode 优先遍历右子树（后绘制区域）并在包围盒外剪枝整组三角形
+// 入参: index 节点索引, first 起始三角形, end 结束三角形, x 横坐标, y 纵坐标
+// 返回: Color 采样颜色, bool 是否命中
+func (b *meshBVH) sampleNode(index, first, end int, x, y float64) (Color, bool) {
+	node := b.nodes[index]
+	if x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
+		return Transparent, false
+	}
+	if end-first <= 8 {
+		for i := end - 1; i >= first; i-- {
+			if col, ok := b.tris[i].sample(x, y); ok {
+				return col, true
+			}
+		}
+		return Transparent, false
+	}
+	mid := first + (end-first)/2
+	if col, ok := b.sampleNode(node.right, mid, end, x, y); ok {
+		return col, true
+	}
+	return b.sampleNode(index+1, first, mid, x, y)
+}
+
+// sample 使用预计算重心系数无除法判定并插值单个三角形颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: Color 采样颜色, bool 是否位于三角形内
+func (t *meshTriAccel) sample(x, y float64) (Color, bool) {
+	dx, dy := x-t.cx, y-t.cy
+	u := t.uX*dx + t.uY*dy
+	v := t.vX*dx + t.vY*dy
+	w := 1 - u - v
+	if u < -1e-6 || v < -1e-6 || w < -1e-6 {
+		return Transparent, false
+	}
+	fu, fv, fw := float32(max(u, 0)), float32(max(v, 0)), float32(max(w, 0))
+	sum := fu + fv + fw
+	if sum <= 0 {
+		return Transparent, false
+	}
+	inv := 1 / sum
+	fu, fv, fw = fu*inv, fv*inv, fw*inv
+	return Color{
+		R: t.ca.R*fu + t.cb.R*fv + t.cc.R*fw,
+		G: t.ca.G*fu + t.cb.G*fv + t.cc.G*fw,
+		B: t.ca.B*fu + t.cb.B*fv + t.cc.B*fw,
+		A: t.ca.A*fu + t.cb.A*fv + t.cc.A*fw,
+	}, true
+}
+
+// triangulateMeshPatch 按二阶导数平直度自适应细分双三次曲面片并输出有序三角形
+// 入参: dst 网格加速构造器, pts 4x4控制点网格, cols 四角颜色, u0 起始u, u1 结束u, v0 起始v, v1 结束v, flatLimit 平直度阈值, depth 递归深度, emitted 已输出计数
+func triangulateMeshPatch(dst *meshBVH, pts [4][4]Point, cols [2][2]Color, u0, u1, v0, v1, flatLimit float64, depth int, emitted *int) {
+	needU, needV := false, false
+	if depth < 10 && *emitted < 65536 {
+		var duu2, dvv2, duv2 float64
+		for i := range 4 {
+			for j := range 4 {
+				a := pts[i][j]
+				if i < 2 {
+					b, c := pts[i+1][j], pts[i+2][j]
+					dx, dy := c.X-2*b.X+a.X, c.Y-2*b.Y+a.Y
+					if d := dx*dx + dy*dy; d > duu2 {
+						duu2 = d
+					}
+				}
+				if j < 2 {
+					b, c := pts[i][j+1], pts[i][j+2]
+					dx, dy := c.X-2*b.X+a.X, c.Y-2*b.Y+a.Y
+					if d := dx*dx + dy*dy; d > dvv2 {
+						dvv2 = d
+					}
+				}
+				if i < 3 && j < 3 {
+					b, c, d := pts[i+1][j], pts[i][j+1], pts[i+1][j+1]
+					dx, dy := d.X-b.X-c.X+a.X, d.Y-b.Y-c.Y+a.Y
+					if v := dx*dx + dy*dy; v > duv2 {
+						duv2 = v
+					}
+				}
+			}
+		}
+		duu := 6 * math.Sqrt(duu2)
+		dvv := 6 * math.Sqrt(dvv2)
+		duv := 9 * math.Sqrt(duv2)
+		needU = duu+duv > flatLimit
+		needV = dvv+duv > flatLimit
+	}
+	if !needU && !needV {
+		c00 := bilerpPatchColor(cols, u0, v0)
+		c10 := bilerpPatchColor(cols, u1, v0)
+		c01 := bilerpPatchColor(cols, u0, v1)
+		c11 := bilerpPatchColor(cols, u1, v1)
+		v00 := MeshVertex{Pos: pts[0][0], Color: c00}
+		v10 := MeshVertex{Pos: pts[3][0], Color: c10}
+		v01 := MeshVertex{Pos: pts[0][3], Color: c01}
+		v11 := MeshVertex{Pos: pts[3][3], Color: c11}
+		dst.appendTriangle(v00, v10, v01)
+		dst.appendTriangle(v10, v11, v01)
+		*emitted += 2
+		return
+	}
+	if needU && needV {
+		um, vm := (u0+u1)*0.5, (v0+v1)*0.5
+		left, right := splitMeshPatchU(pts)
+		lb, lt := splitMeshPatchV(left)
+		rb, rt := splitMeshPatchV(right)
+		triangulateMeshPatch(dst, lb, cols, u0, um, v0, vm, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, rb, cols, um, u1, v0, vm, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, lt, cols, u0, um, vm, v1, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, rt, cols, um, u1, vm, v1, flatLimit, depth+1, emitted)
+		return
+	}
+	if needU {
+		um := (u0 + u1) * 0.5
+		left, right := splitMeshPatchU(pts)
+		triangulateMeshPatch(dst, left, cols, u0, um, v0, v1, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, right, cols, um, u1, v0, v1, flatLimit, depth+1, emitted)
+		return
+	}
+	vm := (v0 + v1) * 0.5
+	bottom, top := splitMeshPatchV(pts)
+	triangulateMeshPatch(dst, bottom, cols, u0, u1, v0, vm, flatLimit, depth+1, emitted)
+	triangulateMeshPatch(dst, top, cols, u0, u1, vm, v1, flatLimit, depth+1, emitted)
+}
+
+// splitMeshCubic 将三次贝塞尔曲线在中点一分为二
+// 入参: p0 起点, p1 第一控制点, p2 第二控制点, p3 终点
+// 返回: [4]Point 左半段, [4]Point 右半段
+func splitMeshCubic(p0, p1, p2, p3 Point) ([4]Point, [4]Point) {
+	m01 := Point{X: (p0.X + p1.X) * 0.5, Y: (p0.Y + p1.Y) * 0.5}
+	m12 := Point{X: (p1.X + p2.X) * 0.5, Y: (p1.Y + p2.Y) * 0.5}
+	m23 := Point{X: (p2.X + p3.X) * 0.5, Y: (p2.Y + p3.Y) * 0.5}
+	m012 := Point{X: (m01.X + m12.X) * 0.5, Y: (m01.Y + m12.Y) * 0.5}
+	m123 := Point{X: (m12.X + m23.X) * 0.5, Y: (m12.Y + m23.Y) * 0.5}
+	mid := Point{X: (m012.X + m123.X) * 0.5, Y: (m012.Y + m123.Y) * 0.5}
+	return [4]Point{p0, m01, m012, mid}, [4]Point{mid, m123, m23, p3}
+}
+
+// splitMeshPatchU 沿u中点将4x4双三次曲面切分为左右两片
+// 入参: p 曲面控制点网格
+// 返回: [4][4]Point 左半片, [4][4]Point 右半片
+func splitMeshPatchU(p [4][4]Point) ([4][4]Point, [4][4]Point) {
+	var left, right [4][4]Point
+	for j := range 4 {
+		l, r := splitMeshCubic(p[0][j], p[1][j], p[2][j], p[3][j])
+		for i := range 4 {
+			left[i][j], right[i][j] = l[i], r[i]
+		}
+	}
+	return left, right
+}
+
+// splitMeshPatchV 沿v中点将4x4双三次曲面切分为上下两片
+// 入参: p 曲面控制点网格
+// 返回: [4][4]Point 下半片, [4][4]Point 上半片
+func splitMeshPatchV(p [4][4]Point) ([4][4]Point, [4][4]Point) {
+	var bottom, top [4][4]Point
+	for i := range 4 {
+		bottom[i], top[i] = splitMeshCubic(p[i][0], p[i][1], p[i][2], p[i][3])
+	}
+	return bottom, top
+}
+
+// bilerpPatchColor 在双三次曲面片四角颜色之间执行参数(u,v)双线性插值
+// 入参: cols 四角颜色, u 横向参数, v 纵向参数
+// 返回: Color 插值颜色
+func bilerpPatchColor(cols [2][2]Color, u, v float64) Color {
+	fu, fv := float32(u), float32(v)
+	bottom := cols[0][0].Lerp(cols[1][0], fu)
+	top := cols[0][1].Lerp(cols[1][1], fu)
+	return bottom.Lerp(top, fv)
+}
+
 // sampleMeshAt 在网格局部坐标处执行重心插值采样
 // 入参: m 网格渐变参数, pt 局部坐标
 // 返回: Color 采样颜色, bool 是否命中网格或背景
@@ -416,37 +805,5 @@ func sampleMeshAt(m *MeshSpec, pt Point) (Color, bool) {
 	if m == nil {
 		return Transparent, false
 	}
-	for i := len(m.Triangles) - 1; i >= 0; i-- {
-		tri := m.Triangles[i]
-		v0 := tri.B.Pos.Sub(tri.A.Pos)
-		v1 := tri.C.Pos.Sub(tri.A.Pos)
-		den := v0.Cross(v1)
-		if math.Abs(den) <= 1e-12 {
-			continue
-		}
-		v2 := pt.Sub(tri.A.Pos)
-		u := v2.Cross(v1) / den
-		v := v0.Cross(v2) / den
-		w := 1 - u - v
-		if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
-			fu, fv, fw := float32(max(u, 0)), float32(max(v, 0)), float32(max(w, 0))
-			sum := fu + fv + fw
-			if sum <= 0 {
-				continue
-			}
-			inv := 1 / sum
-			fu, fv, fw = fu*inv, fv*inv, fw*inv
-			a := tri.A.Color.A*fw + tri.B.Color.A*fu + tri.C.Color.A*fv
-			return Color{
-				R: tri.A.Color.R*fw + tri.B.Color.R*fu + tri.C.Color.R*fv,
-				G: tri.A.Color.G*fw + tri.B.Color.G*fu + tri.C.Color.G*fv,
-				B: tri.A.Color.B*fw + tri.B.Color.B*fu + tri.C.Color.B*fv,
-				A: a,
-			}, true
-		}
-	}
-	if m.Background != nil {
-		return *m.Background, true
-	}
-	return Transparent, false
+	return buildMeshBVH(m, m.Tolerance).sample(pt)
 }

@@ -32,14 +32,58 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// Options 配置SVG 2矢量导出尺寸、单位、精度、元数据与资源外置钩子
+// PathMergeMode 定义SVG纯色填充路径合并策略
+type PathMergeMode uint8
+
+// 路径合并策略枚举
+const (
+	PathMergeOff PathMergeMode = iota
+	PathMergeAuto
+	PathMergeFull
+)
+
+// PathMergeOptions 配置SVG纯色填充路径合并策略与自动窗口上限
+type PathMergeOptions struct {
+	Mode      PathMergeMode
+	MaxExtent float64
+	MaxOps    int
+	MaxBytes  int
+}
+
+// Options 配置SVG 2矢量导出尺寸、单位、精度、路径合并、元数据与资源外置钩子
 type Options struct {
 	Width     float64
 	Height    float64
 	Unit      string
 	Precision int
+	PathMerge PathMergeOptions
 	Metadata  string
 	ImageHref func(surface *gfxgo.Surface) (string, error)
+}
+
+// defRegistry 维护文档级defs缓冲与内容去重索引，供嵌套底纹与蒙版共享
+type defRegistry struct {
+	nextID int
+	ids    map[string]string
+	buf    bytes.Buffer
+}
+
+// encoder 实现gfxgo.Target Interface，单遍构建SVG 2 defs定义区与正文图元流
+type encoder struct {
+	ctx           context.Context
+	opts          Options
+	prec          int
+	merge         PathMergeOptions
+	defs          *defRegistry
+	body          bytes.Buffer
+	layerDepth    int
+	tagStack      []string
+	hasPending    bool
+	pendingFill   string
+	pendingData   []byte
+	pendingCursor pathCursor
+	pendingBox    fixedBox
+	pendingOps    int
 }
 
 // Encode 将不可变gfxgo.Scene序列化为紧凑SVG 2矢量文档
@@ -70,14 +114,17 @@ func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts Options) 
 		}
 	}
 	enc := &encoder{
-		ctx:  ctx,
-		opts: opts,
-		prec: prec,
+		ctx:   ctx,
+		opts:  opts,
+		prec:  prec,
+		merge: opts.PathMerge.normalize(),
+		defs:  &defRegistry{ids: make(map[string]string)},
 	}
 	if scene != nil {
 		if err := scene.Play(ctx, enc); err != nil {
 			return err
 		}
+		enc.flushPendingFill()
 	}
 	bw := bufio.NewWriterSize(w, 32<<10)
 	_, _ = bw.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" width="`)
@@ -94,9 +141,9 @@ func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts Options) 
 	if opts.Metadata != "" {
 		_, _ = bw.WriteString(opts.Metadata)
 	}
-	if enc.defs.Len() > 0 {
+	if enc.defs.buf.Len() > 0 {
 		_, _ = bw.WriteString(`<defs>`)
-		_, _ = bw.Write(enc.defs.Bytes())
+		_, _ = bw.Write(enc.defs.buf.Bytes())
 		_, _ = bw.WriteString(`</defs>`)
 	}
 	_, _ = bw.Write(enc.body.Bytes())
@@ -104,26 +151,7 @@ func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts Options) 
 	return bw.Flush()
 }
 
-// encoder 实现gfxgo.Target Interface，单遍构建SVG 2 defs定义区与正文图元流
-type encoder struct {
-	ctx        context.Context
-	opts       Options
-	prec       int
-	nextDefID  int
-	defs       bytes.Buffer
-	body       bytes.Buffer
-	layerDepth int
-	tagStack   []string
-}
-
-// allocDefID 分配文档内唯一defs元素编号
-// 返回: string 定义ID
-func (e *encoder) allocDefID() string {
-	e.nextDefID++
-	return "d" + strconv.Itoa(e.nextDefID)
-}
-
-// Fill 输出矢量路径填充元素
+// Fill 输出矢量路径填充元素，开启合并模式时自动合并连续同色不透明非零路径
 // 入参: path 路径, rule 填充规则, matrix 变换矩阵, paint 着色器
 // 返回: error 导出错误
 func (e *encoder) Fill(path gfxgo.Path, rule gfxgo.FillRule, matrix gfxgo.Matrix, paint gfxgo.Paint) error {
@@ -134,6 +162,51 @@ func (e *encoder) Fill(path gfxgo.Path, rule gfxgo.FillRule, matrix gfxgo.Matrix
 	if err != nil || fillAttr == "" {
 		return err
 	}
+	if e.merge.Mode != PathMergeOff && paint.Kind == gfxgo.PaintSolid && rule == gfxgo.FillNonZero && opacity >= 1-1e-4 {
+		if scale := quantScale(e.prec); scale > 0 {
+			tp := path
+			if !matrix.IsZero() && !matrix.IsIdentity() {
+				tp = path.Transform(matrix)
+			}
+			curves := tp.ToCurves(math.Pow(10, -float64(e.prec)) * 0.5)
+			if box, ops, ok := inspectCompactPath(curves, float64(scale)); ok {
+				if e.merge.Mode == PathMergeFull {
+					if e.hasPending && e.pendingFill != fillAttr {
+						e.flushPendingFill()
+					}
+					if !e.hasPending {
+						e.hasPending = true
+						e.pendingFill = fillAttr
+						e.pendingCursor = pathCursor{}
+						e.pendingData = e.pendingData[:0]
+					}
+					e.pendingData = appendCompactPath(e.pendingData, curves, e.prec, scale, &e.pendingCursor)
+					e.pendingOps += ops
+					return nil
+				}
+				maxExt := int64(math.Round(e.merge.MaxExtent * float64(scale)))
+				if e.hasPending && e.pendingFill == fillAttr {
+					uMinX, uMinY := min(e.pendingBox.minX, box.minX), min(e.pendingBox.minY, box.minY)
+					uMaxX, uMaxY := max(e.pendingBox.maxX, box.maxX), max(e.pendingBox.maxY, box.maxY)
+					if uMaxX-uMinX <= maxExt && uMaxY-uMinY <= maxExt && e.pendingOps+ops <= e.merge.MaxOps && len(e.pendingData) < e.merge.MaxBytes {
+						e.pendingBox = fixedBox{minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY}
+						e.pendingData = appendCompactPath(e.pendingData, curves, e.prec, scale, &e.pendingCursor)
+						e.pendingOps += ops
+						return nil
+					}
+				}
+				e.flushPendingFill()
+				e.hasPending = true
+				e.pendingFill = fillAttr
+				e.pendingBox = box
+				e.pendingOps = ops
+				e.pendingCursor = pathCursor{}
+				e.pendingData = appendCompactPath(e.pendingData[:0], curves, e.prec, scale, &e.pendingCursor)
+				return nil
+			}
+		}
+	}
+	e.flushPendingFill()
 	d := e.encodePathData(path)
 	if d == "" {
 		return nil
@@ -170,6 +243,7 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 		}
 		return e.Fill(outlined, gfxgo.FillNonZero, matrix, paint)
 	}
+	e.flushPendingFill()
 	strokeAttr, opacity, err := e.resolvePaint(paint)
 	if err != nil || strokeAttr == "" {
 		return err
@@ -241,6 +315,7 @@ func (e *encoder) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo
 	if surface == nil || dst.Empty() || opacity <= 0 {
 		return nil
 	}
+	e.flushPendingFill()
 	href, err := e.surfaceHref(surface)
 	if err != nil || href == "" {
 		return err
@@ -276,24 +351,24 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 	if mask == nil || dst.Empty() {
 		return nil
 	}
+	e.flushPendingFill()
 	href, err := e.surfaceHref(mask)
 	if err != nil || href == "" {
 		return err
 	}
-	maskID := e.allocDefID()
-	e.defs.WriteString(`<mask id="`)
-	e.defs.WriteString(maskID)
-	e.defs.WriteString(`"><image x="`)
-	e.defs.WriteString(e.fmtNum(dst.Min.X))
-	e.defs.WriteString(`" y="`)
-	e.defs.WriteString(e.fmtNum(dst.Min.Y))
-	e.defs.WriteString(`" width="`)
-	e.defs.WriteString(e.fmtNum(dst.Width()))
-	e.defs.WriteString(`" height="`)
-	e.defs.WriteString(e.fmtNum(dst.Height()))
-	e.defs.WriteString(`" preserveAspectRatio="none" href="`)
-	e.defs.WriteString(html.EscapeString(href))
-	e.defs.WriteString(`"/></mask>`)
+	var maskBody bytes.Buffer
+	maskBody.WriteString(`"><image x="`)
+	maskBody.WriteString(e.fmtNum(dst.Min.X))
+	maskBody.WriteString(`" y="`)
+	maskBody.WriteString(e.fmtNum(dst.Min.Y))
+	maskBody.WriteString(`" width="`)
+	maskBody.WriteString(e.fmtNum(dst.Width()))
+	maskBody.WriteString(`" height="`)
+	maskBody.WriteString(e.fmtNum(dst.Height()))
+	maskBody.WriteString(`" preserveAspectRatio="none" href="`)
+	maskBody.WriteString(html.EscapeString(href))
+	maskBody.WriteString(`"/></mask>`)
+	maskID := e.registerDef(`<mask id="`, maskBody.String())
 	fillAttr, opacity, err := e.resolvePaint(paint)
 	if err != nil || fillAttr == "" {
 		return err
@@ -328,6 +403,7 @@ func (e *encoder) DrawScene(sub *gfxgo.Scene, matrix gfxgo.Matrix, opacity float
 	if sub == nil || sub.Empty() || opacity <= 0 {
 		return nil
 	}
+	e.flushPendingFill()
 	e.body.WriteString(`<g`)
 	if opacity < 1-1e-4 {
 		e.body.WriteString(` opacity="`)
@@ -339,6 +415,7 @@ func (e *encoder) DrawScene(sub *gfxgo.Scene, matrix gfxgo.Matrix, opacity float
 	if err := sub.Play(e.ctx, e); err != nil {
 		return err
 	}
+	e.flushPendingFill()
 	e.body.WriteString(`</g>`)
 	return nil
 }
@@ -347,6 +424,7 @@ func (e *encoder) DrawScene(sub *gfxgo.Scene, matrix gfxgo.Matrix, opacity float
 // 入参: spec 图层配置, matrix 图层矩阵
 // 返回: error 导出错误
 func (e *encoder) PushLayer(spec gfxgo.LayerSpec, matrix gfxgo.Matrix) error {
+	e.flushPendingFill()
 	e.layerDepth++
 	e.body.WriteString(`<g`)
 	if !spec.Clip.Empty() {
@@ -393,6 +471,7 @@ func (e *encoder) PopLayer() error {
 	if e.layerDepth <= 0 {
 		return nil
 	}
+	e.flushPendingFill()
 	e.layerDepth--
 	e.body.WriteString(`</g>`)
 	return nil
@@ -402,6 +481,7 @@ func (e *encoder) PopLayer() error {
 // 入参: tag 标签信息
 // 返回: error 导出错误
 func (e *encoder) PushTag(tag gfxgo.Tag) error {
+	e.flushPendingFill()
 	name := tag.Name
 	if name == "" {
 		name = "g"
@@ -431,12 +511,83 @@ func (e *encoder) PopTag() error {
 	if len(e.tagStack) == 0 {
 		return nil
 	}
+	e.flushPendingFill()
 	name := e.tagStack[len(e.tagStack)-1]
 	e.tagStack = e.tagStack[:len(e.tagStack)-1]
 	e.body.WriteString(`</`)
 	e.body.WriteString(name)
 	e.body.WriteByte('>')
 	return nil
+}
+
+// normalize 归整合并选项并补齐自动模式默认阈值
+// 返回: PathMergeOptions 归整后的配置
+func (o PathMergeOptions) normalize() PathMergeOptions {
+	if o.Mode != PathMergeAuto {
+		return PathMergeOptions{Mode: o.Mode}
+	}
+	out := PathMergeOptions{
+		Mode:      PathMergeAuto,
+		MaxExtent: o.MaxExtent,
+		MaxOps:    o.MaxOps,
+		MaxBytes:  o.MaxBytes,
+	}
+	if out.MaxExtent <= 0 {
+		out.MaxExtent = 16
+	}
+	if out.MaxOps <= 0 {
+		out.MaxOps = 160
+	}
+	if out.MaxBytes <= 0 {
+		out.MaxBytes = 2048
+	}
+	return out
+}
+
+// subEncoder 创建共享文档级defs注册表的子编码器
+// 返回: *encoder 子编码器
+func (e *encoder) subEncoder() *encoder {
+	return &encoder{
+		ctx:   e.ctx,
+		opts:  e.opts,
+		prec:  e.prec,
+		merge: e.merge,
+		defs:  e.defs,
+	}
+}
+
+// registerDef 按模板内容去重注册defs元素，已存在时直接复用既有ID
+// 入参: prefix 含id属性开头的标签前缀, suffix id引号之后至闭合标签的完整模板
+// 返回: string 定义ID
+func (e *encoder) registerDef(prefix, suffix string) string {
+	key := prefix + "\x00" + suffix
+	if id, ok := e.defs.ids[key]; ok {
+		return id
+	}
+	e.defs.nextID++
+	id := "d" + strconv.Itoa(e.defs.nextID)
+	e.defs.ids[key] = id
+	e.defs.buf.WriteString(prefix)
+	e.defs.buf.WriteString(id)
+	e.defs.buf.WriteString(suffix)
+	return id
+}
+
+// flushPendingFill 将已缓存的待合并纯色填充路径写入正文缓冲
+func (e *encoder) flushPendingFill() {
+	if !e.hasPending {
+		return
+	}
+	e.body.WriteString(`<path d="`)
+	e.body.Write(e.pendingData)
+	e.body.WriteString(`" fill="`)
+	e.body.WriteString(e.pendingFill)
+	e.body.WriteString(`"/>`)
+	e.hasPending = false
+	e.pendingFill = ""
+	e.pendingData = e.pendingData[:0]
+	e.pendingCursor = pathCursor{}
+	e.pendingOps = 0
 }
 
 // surfaceHref 通过调用方外置钩子或内嵌PNG Data URI返回图像引用地址
@@ -511,10 +662,13 @@ func svgBlendName(mode gfxgo.BlendMode) string {
 	}
 }
 
-// formatHexColor 将非预乘Color编码为#rrggbb十六进制字符串与透明度
+// formatHexColor 将非预乘Color编码为紧凑十六进制字符串（可简写时采用#rgb）与透明度
 // 入参: c 浮点颜色
 // 返回: string 十六进制颜色, float32 透明度
 func formatHexColor(c gfxgo.Color) (string, float32) {
 	n := c.ToNRGBA8()
+	if n.R>>4 == n.R&0xf && n.G>>4 == n.G&0xf && n.B>>4 == n.B&0xf {
+		return fmt.Sprintf("#%x%x%x", n.R&0xf, n.G&0xf, n.B&0xf), float32(n.A) / 255.0
+	}
 	return fmt.Sprintf("#%02x%02x%02x", n.R, n.G, n.B), float32(n.A) / 255.0
 }

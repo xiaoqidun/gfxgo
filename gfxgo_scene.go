@@ -331,47 +331,6 @@ func (r *Recorder) Finish() *Scene {
 	return s
 }
 
-// addMatrix 追加矩阵并返回索引，相邻相同时直接复用
-// 入参: m 矩阵
-// 返回: int 矩阵索引
-func (r *Recorder) addMatrix(m Matrix) int {
-	if n := len(r.matrices); n > 0 && r.matrices[n-1] == m {
-		return n - 1
-	}
-	r.matrices = append(r.matrices, m)
-	return len(r.matrices) - 1
-}
-
-// addPath 追加路径并返回索引
-// 入参: p 路径
-// 返回: int 路径索引
-func (r *Recorder) addPath(p Path) int {
-	r.paths = append(r.paths, p)
-	return len(r.paths) - 1
-}
-
-// addPaint 追加着色器并返回索引
-// 入参: p 着色器
-// 返回: int 着色器索引
-func (r *Recorder) addPaint(p Paint) int {
-	r.paints = append(r.paints, p)
-	return len(r.paints) - 1
-}
-
-// unionBounds 合并图元保守包围盒
-// 入参: b 图元包围盒
-func (r *Recorder) unionBounds(b Rect) {
-	if b.Empty() {
-		return
-	}
-	if !r.hasBounds {
-		r.bounds = b
-		r.hasBounds = true
-		return
-	}
-	r.bounds = r.bounds.Union(b)
-}
-
 // ID 返回场景稳定唯一标识，供GPU后端缓存命令缓冲
 // 返回: uint64 唯一标识
 func (s *Scene) ID() uint64 {
@@ -454,4 +413,45 @@ func (s *Scene) Play(ctx context.Context, target Target) error {
 		}
 	}
 	return nil
+}
+
+// addMatrix 追加矩阵并返回索引，相邻相同时直接复用
+// 入参: m 矩阵
+// 返回: int 矩阵索引
+func (r *Recorder) addMatrix(m Matrix) int {
+	if n := len(r.matrices); n > 0 && r.matrices[n-1] == m {
+		return n - 1
+	}
+	r.matrices = append(r.matrices, m)
+	return len(r.matrices) - 1
+}
+
+// addPath 追加路径并返回索引
+// 入参: p 路径
+// 返回: int 路径索引
+func (r *Recorder) addPath(p Path) int {
+	r.paths = append(r.paths, p)
+	return len(r.paths) - 1
+}
+
+// addPaint 追加着色器并返回索引
+// 入参: p 着色器
+// 返回: int 着色器索引
+func (r *Recorder) addPaint(p Paint) int {
+	r.paints = append(r.paints, p)
+	return len(r.paints) - 1
+}
+
+// unionBounds 合并图元保守包围盒
+// 入参: b 图元包围盒
+func (r *Recorder) unionBounds(b Rect) {
+	if b.Empty() {
+		return
+	}
+	if !r.hasBounds {
+		r.bounds = b
+		r.hasBounds = true
+		return
+	}
+	r.bounds = r.bounds.Union(b)
 }
