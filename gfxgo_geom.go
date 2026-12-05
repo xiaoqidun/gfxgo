@@ -87,7 +87,7 @@ func (p Point) LenSq() float64 {
 // 返回: Point 单位向量
 func (p Point) Norm() Point {
 	l := p.Len()
-	if l <= DefaultEpsilon || math.IsNaN(l) || math.IsInf(l, 0) {
+	if !(l > DefaultEpsilon && l-l == 0) {
 		return Point{}
 	}
 	return Point{X: p.X / l, Y: p.Y / l}
@@ -110,7 +110,7 @@ func (p Point) Dist(q Point) float64 {
 // Finite 判断坐标分量是否均为有限数
 // 返回: bool 是否有限
 func (p Point) Finite() bool {
-	return !math.IsNaN(p.X) && !math.IsInf(p.X, 0) && !math.IsNaN(p.Y) && !math.IsInf(p.Y, 0)
+	return p.X-p.X == 0 && p.Y-p.Y == 0
 }
 
 // RectXYWH 按左上坐标与宽高构造规范化矩形
@@ -318,7 +318,7 @@ func (m Matrix) IsAffine() bool {
 // 返回: bool 是否有限
 func (m Matrix) Finite() bool {
 	for _, v := range m {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
+		if v-v != 0 {
 			return false
 		}
 	}
@@ -418,12 +418,7 @@ func (m Matrix) TransformVector(v Point) Point {
 // MaxScale 返回矩阵线性列向量的最大欧氏长度，用于细分容差与线宽估算
 // 返回: float64 最大缩放倍率
 func (m Matrix) MaxScale() float64 {
-	sx := math.Hypot(m[0], m[3])
-	sy := math.Hypot(m[1], m[4])
-	if sx > sy {
-		return sx
-	}
-	return sy
+	return max(math.Hypot(m[0], m[3]), math.Hypot(m[1], m[4]))
 }
 
 // AffineParams 按标准顺序返回[a b c d e f]六个仿射参数

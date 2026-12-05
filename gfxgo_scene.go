@@ -214,14 +214,18 @@ func (r *Recorder) Stroke(path Path, style StrokeStyle, paint Paint) {
 	r.strokeOps = append(r.strokeOps, strokeCmd{pathIdx: pi, strokeIdx: si, paintIdx: pni, matIdx: mi})
 	r.ops = append(r.ops, opStroke)
 	r.opIndex = append(r.opIndex, idx)
-	pad := max(cloned.Width, 1) * max(cloned.effectiveMiterLimit(), 1)
+	w := cloned.Width
+	if !(w > 1 && w-w == 0) {
+		w = 1
+	}
+	pad := w * max(cloned.effectiveMiterLimit(), 1)
 	r.unionBounds(path.Bounds().Expand(pad, pad).Transform(cur))
 }
 
 // DrawImage 录制一条像素表面绘制指令
 // 入参: surface 源像素表面, dst 局部目标矩形, filter 重采样模式, opacity 附加透明度
 func (r *Recorder) DrawImage(surface *Surface, dst Rect, filter FilterMode, opacity float32) {
-	if surface == nil || dst.Empty() || opacity <= 0 {
+	if surface == nil || dst.Empty() || !(opacity > 0) {
 		return
 	}
 	cur := r.curMatrix()
@@ -256,7 +260,7 @@ func (r *Recorder) DrawMask(mask *Surface, dst Rect, paint Paint) {
 // DrawScene 录制一条嵌套子Scene复用指令
 // 入参: sub 不可变子场景, transform 局部变换矩阵, opacity 附加透明度
 func (r *Recorder) DrawScene(sub *Scene, transform Matrix, opacity float32) {
-	if sub == nil || sub.Empty() || opacity <= 0 {
+	if sub == nil || sub.Empty() || !(opacity > 0) {
 		return
 	}
 	m := r.curMatrix().Mul(normalizeMatrix(transform))

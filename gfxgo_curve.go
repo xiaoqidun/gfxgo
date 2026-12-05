@@ -78,11 +78,13 @@ func QuadBounds(p0, p1, p2 Point) Rect {
 // 返回: Rect 紧密包围盒
 func CubicBounds(p0, p1, p2, p3 Point) Rect {
 	r := Rect{Min: p0, Max: p0}.UnionPoint(p3)
-	for _, t := range cubicExtrema(p0.X, p1.X, p2.X, p3.X) {
-		r = r.UnionPoint(EvalCubic(p0, p1, p2, p3, t))
+	rx, nx := cubicExtrema(p0.X, p1.X, p2.X, p3.X)
+	for i := range nx {
+		r = r.UnionPoint(EvalCubic(p0, p1, p2, p3, rx[i]))
 	}
-	for _, t := range cubicExtrema(p0.Y, p1.Y, p2.Y, p3.Y) {
-		r = r.UnionPoint(EvalCubic(p0, p1, p2, p3, t))
+	ry, ny := cubicExtrema(p0.Y, p1.Y, p2.Y, p3.Y)
+	for i := range ny {
+		r = r.UnionPoint(EvalCubic(p0, p1, p2, p3, ry[i]))
 	}
 	return r
 }
@@ -96,29 +98,13 @@ func ConicBounds(p0, p1, p2 Point, w float64) Rect {
 		return r
 	}
 	r = r.UnionPoint(EvalConic(p0, p1, p2, w, 0.5))
-	for _, fn := range [2]func(Point) float64{func(p Point) float64 { return p.X }, func(p Point) float64 { return p.Y }} {
-		x0, x1, x2 := fn(p0), fn(p1), fn(p2)
-		c0 := w * (x1 - x0)
-		c1 := x2 - x0
-		c2 := w * (x2 - x1)
-		pa := c0 - c1 + c2
-		pb := c1 - 2*c0
-		pc := c0
-		if math.Abs(pa) <= 1e-15 {
-			if math.Abs(pb) > 1e-15 {
-				if t := -pc / pb; t > 0 && t < 1 {
-					r = r.UnionPoint(EvalConic(p0, p1, p2, w, t))
-				}
-			}
-		} else if disc := pb*pb - 4*pa*pc; disc >= 0 {
-			sq := math.Sqrt(disc)
-			if t := (-pb - sq) / (2 * pa); t > 0 && t < 1 {
-				r = r.UnionPoint(EvalConic(p0, p1, p2, w, t))
-			}
-			if t := (-pb + sq) / (2 * pa); t > 0 && t < 1 {
-				r = r.UnionPoint(EvalConic(p0, p1, p2, w, t))
-			}
-		}
+	rx, nx := conicExtrema(p0.X, p1.X, p2.X, w)
+	for i := range nx {
+		r = r.UnionPoint(EvalConic(p0, p1, p2, w, rx[i]))
+	}
+	ry, ny := conicExtrema(p0.Y, p1.Y, p2.Y, w)
+	for i := range ny {
+		r = r.UnionPoint(EvalConic(p0, p1, p2, w, ry[i]))
 	}
 	return r
 }
@@ -291,11 +277,11 @@ func conicToCubicsRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Poi
 	k := 4.0 * w / (3.0 * (1.0 + w))
 	c1 := p0.Lerp(p1, k)
 	c2 := p2.Lerp(p1, k)
-	if depth >= 6 || EvalConic(p0, p1, p2, w, 0.5).Dist(EvalCubic(p0, c1, c2, p2, 0.5)) <= tol {
+	mid := EvalConic(p0, p1, p2, w, 0.5)
+	if depth >= 6 || mid.Dist(EvalCubic(p0, c1, c2, p2, 0.5)) <= tol {
 		emit(c1, c2, p2)
 		return
 	}
-	mid := EvalConic(p0, p1, p2, w, 0.5)
 	wNext := math.Sqrt(0.5 * (1 + w))
 	inv := 1.0 / (1 + w)
 	q1 := Point{X: (p0.X + w*p1.X) * inv, Y: (p0.Y + w*p1.Y) * inv}
@@ -324,8 +310,8 @@ func vectorAngle(ux, uy, vx, vy float64) float64 {
 
 // cubicExtrema 求解一维三次贝塞尔导数在开区间(0,1)内的极值点参数
 // 入参: v0 起点值, v1 控制点1值, v2 控制点2值, v3 终点值
-// 返回: []float64 有效极值参数
-func cubicExtrema(v0, v1, v2, v3 float64) []float64 {
+// 返回: [2]float64 极值参数数组, int 有效极值个数
+func cubicExtrema(v0, v1, v2, v3 float64) ([2]float64, int) {
 	a := -v0 + 3*v1 - 3*v2 + v3
 	b := 2 * (v0 - 2*v1 + v2)
 	c := v1 - v0
@@ -338,11 +324,11 @@ func cubicExtrema(v0, v1, v2, v3 float64) []float64 {
 				n++
 			}
 		}
-		return roots[:n]
+		return roots, n
 	}
 	disc := b*b - 4*a*c
 	if disc < 0 {
-		return nil
+		return roots, 0
 	}
 	sq := math.Sqrt(disc)
 	if t := (-b - sq) / (2 * a); t > 0 && t < 1 {
@@ -353,5 +339,42 @@ func cubicExtrema(v0, v1, v2, v3 float64) []float64 {
 		roots[n] = t
 		n++
 	}
-	return roots[:n]
+	return roots, n
+}
+
+// conicExtrema 求解一维有理二次贝塞尔导数在开区间(0,1)内的极值点参数
+// 入参: x0 起点值, x1 控制点值, x2 终点值, w 权重
+// 返回: [2]float64 极值参数数组, int 有效极值个数
+func conicExtrema(x0, x1, x2, w float64) ([2]float64, int) {
+	c0 := w * (x1 - x0)
+	c1 := x2 - x0
+	c2 := w * (x2 - x1)
+	pa := c0 - c1 + c2
+	pb := c1 - 2*c0
+	pc := c0
+	var roots [2]float64
+	n := 0
+	if math.Abs(pa) <= 1e-15 {
+		if math.Abs(pb) > 1e-15 {
+			if t := -pc / pb; t > 0 && t < 1 {
+				roots[n] = t
+				n++
+			}
+		}
+		return roots, n
+	}
+	disc := pb*pb - 4*pa*pc
+	if disc < 0 {
+		return roots, 0
+	}
+	sq := math.Sqrt(disc)
+	if t := (-pb - sq) / (2 * pa); t > 0 && t < 1 {
+		roots[n] = t
+		n++
+	}
+	if t := (-pb + sq) / (2 * pa); t > 0 && t < 1 {
+		roots[n] = t
+		n++
+	}
+	return roots, n
 }

@@ -75,12 +75,14 @@ type matchedRule struct {
 
 // evaluator 负责将只读Document树按SVG 2语义求值为不可变gfxgo.Scene
 type evaluator struct {
-	ctx       context.Context
-	doc       *Document
-	opts      DecodeOptions
-	dpi       float64
-	activeIDs map[string]bool
-	steps     int
+	ctx        context.Context
+	doc        *Document
+	opts       DecodeOptions
+	dpi        float64
+	activeIDs  map[string]bool
+	chain      []*svgNode
+	matchedBuf []matchedRule
+	steps      int
 }
 
 // BuildScene 根据已解析的Document树按解码选项构建不可变gfxgo.Scene
@@ -113,11 +115,12 @@ func (d *Document) BuildScene(ctx context.Context, opts DecodeOptions) (*gfxgo.S
 		opts:      opts,
 		dpi:       dpi,
 		activeIDs: make(map[string]bool),
+		chain:     make([]*svgNode, 1, 16),
 	}
+	ev.chain[0] = d.root
 	rec := gfxgo.NewRecorder()
 	base := defaultStyle(curColor)
-	chain := []*svgNode{d.root}
-	rootStyle := ev.resolveStyle(d.root, base, chain)
+	rootStyle := ev.resolveStyle(d.root, base, ev.chain)
 	if strings.EqualFold(rootStyle.display, "none") {
 		return rec.Finish(), nil
 	}
@@ -135,7 +138,7 @@ func (d *Document) BuildScene(ctx context.Context, opts DecodeOptions) (*gfxgo.S
 		}
 	}
 	for _, child := range d.root.children {
-		if err := ev.evalNode(rec, child, rootStyle, chain, vpW, vpH); err != nil {
+		if err := ev.evalNode(rec, child, rootStyle, vpW, vpH); err != nil {
 			return nil, err
 		}
 	}
@@ -193,7 +196,7 @@ func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*s
 		applyStyleProp(&st, k, v, parent, e.dpi)
 	}
 	if len(e.doc.rules) > 0 {
-		var matched []matchedRule
+		matched := e.matchedBuf[:0]
 		for _, rule := range e.doc.rules {
 			bestSpec := -1
 			for _, sel := range rule.selectors {
@@ -205,6 +208,7 @@ func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*s
 				matched = append(matched, matchedRule{spec: bestSpec, order: rule.order, decls: rule.decls})
 			}
 		}
+		e.matchedBuf = matched
 		slices.SortFunc(matched, func(a, b matchedRule) int {
 			if c := cmp.Compare(a.spec, b.spec); c != 0 {
 				return c
@@ -345,9 +349,9 @@ func applyStyleProp(st *computedStyle, k, v string, parent computedStyle, dpi fl
 }
 
 // evalNode 求值单个SVG元素，处理变换、图层裁剪蒙版混合及各类图元绘制
-// 入参: rec 场景录制器, node 当前节点, parent 父样式, parentChain 父祖先链, vpW 当前视口宽, vpH 当前视口高
+// 入参: rec 场景录制器, node 当前节点, parent 父样式, vpW 当前视口宽, vpH 当前视口高
 // 返回: error 求值或取消错误
-func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computedStyle, parentChain []*svgNode, vpW, vpH float64) error {
+func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computedStyle, vpW, vpH float64) error {
 	e.steps++
 	if e.steps&127 == 0 {
 		if err := e.ctx.Err(); err != nil {
@@ -359,9 +363,19 @@ func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computed
 		"lineargradient", "radialgradient", "pattern", "clippath", "mask", "filter":
 		return nil
 	}
-	chain := append(parentChain, node)
-	st := e.resolveStyle(node, parent, chain)
-	if st.display == "none" {
+	prevChainLen := len(e.chain)
+	e.chain = append(e.chain, node)
+	err := e.evalNodeInChain(rec, node, parent, vpW, vpH)
+	e.chain = e.chain[:prevChainLen]
+	return err
+}
+
+// evalNodeInChain 在已入栈的祖先链上下文中求值单个SVG元素及其子树
+// 入参: rec 场景录制器, node 当前节点, parent 父样式, vpW 当前视口宽, vpH 当前视口高
+// 返回: error 求值或取消错误
+func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent computedStyle, vpW, vpH float64) error {
+	st := e.resolveStyle(node, parent, e.chain)
+	if st.display == "none" || st.opacity <= 0 {
 		return nil
 	}
 	hasTransform := false
@@ -432,32 +446,33 @@ func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computed
 	if needLayer {
 		rec.PushLayer(layerSpec)
 	}
+	visible := st.visibility != "hidden" && st.visibility != "collapse"
 	var evalErr error
 	switch {
 	case isShape:
-		if st.visibility != "hidden" && !shapePath.Empty() {
+		if visible && !shapePath.Empty() {
 			evalErr = e.drawShape(rec, shapePath, st, vpW, vpH)
 		}
 	case node.tag == "g" || node.tag == "a":
 		for _, child := range node.children {
-			if evalErr = e.evalNode(rec, child, st, chain, vpW, vpH); evalErr != nil {
+			if evalErr = e.evalNode(rec, child, st, vpW, vpH); evalErr != nil {
 				break
 			}
 		}
 	case node.tag == "svg":
-		evalErr = e.evalNestedSVG(rec, node, st, chain, vpW, vpH)
+		evalErr = e.evalNestedSVG(rec, node, st, vpW, vpH)
 	case node.tag == "use":
-		evalErr = e.evalUse(rec, node, st, chain, vpW, vpH)
+		evalErr = e.evalUse(rec, node, st, vpW, vpH)
 	case node.tag == "image":
-		if st.visibility != "hidden" {
+		if visible {
 			evalErr = e.evalImage(rec, node, st, vpW, vpH)
 		}
 	case node.tag == "text":
-		if st.visibility != "hidden" {
+		if visible {
 			evalErr = e.evalText(rec, node, st, vpW, vpH)
 		}
 	case node.tag == "foreignobject":
-		if st.visibility != "hidden" {
+		if visible {
 			evalErr = e.evalForeignObject(rec, node, st.fontSize, vpW, vpH)
 		}
 	}
@@ -471,9 +486,9 @@ func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computed
 }
 
 // evalNestedSVG 求值嵌套<svg>元素的局部坐标定位、视口裁剪与viewBox缩放
-// 入参: rec 场景录制器, node 嵌套svg节点, st 当前样式, chain 祖先链, vpW 父视口宽, vpH 父视口高
+// 入参: rec 场景录制器, node 嵌套svg节点, st 当前样式, vpW 父视口宽, vpH 父视口高
 // 返回: error 求值或取消错误
-func (e *evaluator) evalNestedSVG(rec *gfxgo.Recorder, node *svgNode, st computedStyle, chain []*svgNode, vpW, vpH float64) error {
+func (e *evaluator) evalNestedSVG(rec *gfxgo.Recorder, node *svgNode, st computedStyle, vpW, vpH float64) error {
 	x, _ := parseLength(node.attrs["x"], vpW, st.fontSize, e.dpi)
 	y, _ := parseLength(node.attrs["y"], vpH, st.fontSize, e.dpi)
 	w, okW := parseLength(node.attrs["width"], vpW, st.fontSize, e.dpi)
@@ -500,7 +515,7 @@ func (e *evaluator) evalNestedSVG(rec *gfxgo.Recorder, node *svgNode, st compute
 	}
 	var err error
 	for _, child := range node.children {
-		if err = e.evalNode(rec, child, st, chain, childW, childH); err != nil {
+		if err = e.evalNode(rec, child, st, childW, childH); err != nil {
 			break
 		}
 	}
@@ -510,9 +525,9 @@ func (e *evaluator) evalNestedSVG(rec *gfxgo.Recorder, node *svgNode, st compute
 }
 
 // evalUse 求值<use>复用元素，支持<symbol>/<svg>视口适配并自动打断循环引用
-// 入参: rec 场景录制器, node use节点, st 当前样式, chain 祖先链, vpW 视口宽, vpH 视口高
+// 入参: rec 场景录制器, node use节点, st 当前样式, vpW 视口宽, vpH 视口高
 // 返回: error 求值或取消错误
-func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle, chain []*svgNode, vpW, vpH float64) error {
+func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle, vpW, vpH float64) error {
 	ref := strings.TrimPrefix(strings.TrimSpace(node.attrs["href"]), "#")
 	if ref == "" || e.activeIDs[ref] {
 		return nil
@@ -559,15 +574,17 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 			rec.Concat(computeViewBoxMatrix(vb, gfxgo.RectXYWH(0, 0, w, h), target.attrs["preserveaspectratio"]))
 			childW, childH = vb.Width(), vb.Height()
 		}
-		targetChain := append(chain, target)
-		targetStyle := e.resolveStyle(target, st, targetChain)
+		prevLen := len(e.chain)
+		e.chain = append(e.chain, target)
+		targetStyle := e.resolveStyle(target, st, e.chain)
 		for _, child := range target.children {
-			if err = e.evalNode(rec, child, targetStyle, targetChain, childW, childH); err != nil {
+			if err = e.evalNode(rec, child, targetStyle, childW, childH); err != nil {
 				break
 			}
 		}
+		e.chain = e.chain[:prevLen]
 	} else {
-		err = e.evalNode(rec, target, st, chain, vpW, vpH)
+		err = e.evalNode(rec, target, st, vpW, vpH)
 	}
 	rec.Restore()
 	return err
@@ -748,7 +765,6 @@ func (e *evaluator) nodeBoxRect(node *svgNode, fontSize, vpW, vpH float64) gfxgo
 // 入参: node 元素节点, fontSize 当前字号, vpW 视口宽, vpH 视口高
 // 返回: gfxgo.Path 几何路径, bool 是否为矢量几何图元
 func (e *evaluator) buildShapePath(node *svgNode, fontSize, vpW, vpH float64) (gfxgo.Path, bool) {
-	vpDiag := math.Hypot(vpW, vpH) / math.Sqrt2
 	switch node.tag {
 	case "path":
 		p, err := gfxgo.ParseSVGPath(node.attrs["d"])
@@ -781,7 +797,7 @@ func (e *evaluator) buildShapePath(node *svgNode, fontSize, vpW, vpH float64) (g
 	case "circle":
 		cx, _ := parseLength(node.attrs["cx"], vpW, fontSize, e.dpi)
 		cy, _ := parseLength(node.attrs["cy"], vpH, fontSize, e.dpi)
-		r, _ := parseLength(node.attrs["r"], vpDiag, fontSize, e.dpi)
+		r, _ := parseLength(node.attrs["r"], math.Hypot(vpW, vpH)/math.Sqrt2, fontSize, e.dpi)
 		if r <= 0 {
 			return gfxgo.Path{}, true
 		}
@@ -981,6 +997,7 @@ func chainAttr(chain []*svgNode, key string) (string, bool) {
 // 返回: []gfxgo.ColorStop 色标序列
 func (e *evaluator) resolveGradientStops(chain []*svgNode, opacity float32, curColor gfxgo.Color) []gfxgo.ColorStop {
 	var stopNodes []*svgNode
+	var stopParent *svgNode
 	for _, n := range chain {
 		for _, ch := range n.children {
 			if ch.tag == "stop" {
@@ -988,6 +1005,7 @@ func (e *evaluator) resolveGradientStops(chain []*svgNode, opacity float32, curC
 			}
 		}
 		if len(stopNodes) > 0 {
+			stopParent = n
 			break
 		}
 	}
@@ -996,6 +1014,8 @@ func (e *evaluator) resolveGradientStops(chain []*svgNode, opacity float32, curC
 	}
 	stops := make([]gfxgo.ColorStop, 0, len(stopNodes))
 	lastOff := 0.0
+	var stopChain [2]*svgNode
+	stopChain[0] = stopParent
 	for _, sn := range stopNodes {
 		off := lastOff
 		if rawOff := strings.TrimSpace(sn.attrs["offset"]); rawOff != "" {
@@ -1005,6 +1025,37 @@ func (e *evaluator) resolveGradientStops(chain []*svgNode, opacity float32, curC
 		}
 		lastOff = off
 		colStr := sn.attrs["stop-color"]
+		opStr := sn.attrs["stop-opacity"]
+		if len(e.doc.rules) > 0 {
+			stopChain[1] = sn
+			matched := e.matchedBuf[:0]
+			for _, rule := range e.doc.rules {
+				bestSpec := -1
+				for _, sel := range rule.selectors {
+					if matchCSSSelector(sel, stopChain[:]) && sel.spec > bestSpec {
+						bestSpec = sel.spec
+					}
+				}
+				if bestSpec >= 0 {
+					matched = append(matched, matchedRule{spec: bestSpec, order: rule.order, decls: rule.decls})
+				}
+			}
+			e.matchedBuf = matched
+			slices.SortFunc(matched, func(a, b matchedRule) int {
+				if c := cmp.Compare(a.spec, b.spec); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.order, b.order)
+			})
+			for _, mr := range matched {
+				if v, ok := mr.decls["stop-color"]; ok {
+					colStr = v
+				}
+				if v, ok := mr.decls["stop-opacity"]; ok {
+					opStr = v
+				}
+			}
+		}
 		if v, ok := sn.inline["stop-color"]; ok {
 			colStr = v
 		}
@@ -1015,7 +1066,6 @@ func (e *evaluator) resolveGradientStops(chain []*svgNode, opacity float32, curC
 			}
 		}
 		stopOp := float32(1)
-		opStr := sn.attrs["stop-opacity"]
 		if v, ok := sn.inline["stop-opacity"]; ok {
 			opStr = v
 		}
@@ -1239,12 +1289,18 @@ func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxg
 		subRec.Concat(gfxgo.Scale(bbox.Width(), bbox.Height()))
 		childW, childH = 1, 1
 	}
-	patChain := []*svgNode{contentNode}
-	st := e.resolveStyle(contentNode, defaultStyle(curColor), patChain)
+	savedChain := e.chain
+	e.chain = []*svgNode{contentNode}
+	st := e.resolveStyle(contentNode, defaultStyle(curColor), e.chain)
+	var patErr error
 	for _, ch := range contentNode.children {
-		if err := e.evalNode(subRec, ch, st, patChain, childW, childH); err != nil {
-			return gfxgo.Paint{}, false, err
+		if patErr = e.evalNode(subRec, ch, st, childW, childH); patErr != nil {
+			break
 		}
+	}
+	e.chain = savedChain
+	if patErr != nil {
+		return gfxgo.Paint{}, false, patErr
 	}
 	if opacity < 1-1e-4 {
 		subRec.PopLayer()
@@ -1363,8 +1419,9 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 	}
 	e.activeIDs[id] = true
 	defer delete(e.activeIDs, id)
-	maskChain := []*svgNode{node}
-	st := e.resolveStyle(node, defaultStyle(gfxgo.Black), maskChain)
+	savedChain := e.chain
+	e.chain = []*svgNode{node}
+	st := e.resolveStyle(node, defaultStyle(gfxgo.Black), e.chain)
 	mode := gfxgo.MaskLuminosity
 	if st.maskType == "alpha" {
 		mode = gfxgo.MaskAlpha
@@ -1375,10 +1432,15 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 		subRec.Concat(gfxgo.Translate(bbox.Min.X, bbox.Min.Y).Mul(gfxgo.Scale(bbox.Width(), bbox.Height())))
 		cW, cH = 1, 1
 	}
+	var maskErr error
 	for _, ch := range node.children {
-		if err := e.evalNode(subRec, ch, st, maskChain, cW, cH); err != nil {
-			return nil, err
+		if maskErr = e.evalNode(subRec, ch, st, cW, cH); maskErr != nil {
+			break
 		}
+	}
+	e.chain = savedChain
+	if maskErr != nil {
+		return nil, maskErr
 	}
 	return &gfxgo.SoftMask{
 		Scene:  subRec.Finish(),

@@ -15,6 +15,7 @@
 package gfxgo
 
 import (
+	"encoding/binary"
 	"image"
 	"math"
 	"sync"
@@ -370,7 +371,81 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 		sc.horiz = make([]Color, needHoriz)
 	}
 	horiz := sc.horiz[:needHoriz]
-	fastSrcRGBA8 := src.Format == PixelRGBA8Premul && src.Space.IsSRGB()
+	fastSrcRGBA8 := src.Format == PixelRGBA8Premul
+	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && (src.Space.IsSRGB() || src.Space.IsLinear())
+	opacity := cmd.opacity
+	if fastSrcRGBA8 && fastDstRGBA8 && !boxArea && filter == FilterBilinear && clipMask == nil && opacity == 1 {
+		for sy := yPlan.minSrc; sy <= yPlan.maxSrc; sy++ {
+			hRow := horiz[(sy-yPlan.minSrc)*outW:]
+			sRow := src.Data[sy*src.Stride:]
+			for xi := range outW {
+				off := xPlan.tapOff[xi]
+				t0 := xPlan.taps[off]
+				t1 := xPlan.taps[off+1]
+				o0, o1 := t0.idx*4, t1.idx*4
+				w0, w1 := t0.w, t1.w
+				hRow[xi] = Color{
+					R: float32(sRow[o0])*w0 + float32(sRow[o1])*w1,
+					G: float32(sRow[o0+1])*w0 + float32(sRow[o1+1])*w1,
+					B: float32(sRow[o0+2])*w0 + float32(sRow[o1+2])*w1,
+					A: float32(sRow[o0+3])*w0 + float32(sRow[o1+3])*w1,
+				}
+			}
+		}
+		for yi, y := range yPlan.dst {
+			dy := y - origin.Y
+			dRow := target.Data[dy*target.Stride:]
+			yOff := yPlan.tapOff[yi]
+			t0 := yPlan.taps[yOff]
+			t1 := yPlan.taps[yOff+1]
+			r0 := horiz[(t0.idx-yPlan.minSrc)*outW:]
+			r1 := horiz[(t1.idx-yPlan.minSrc)*outW:]
+			w0, w1 := t0.w, t1.w
+			for xi, x := range xPlan.dst {
+				p0, p1 := r0[xi], r1[xi]
+				af := p0.A*w0 + p1.A*w1
+				if af < 0.5 {
+					continue
+				}
+				a8 := uint32(af + 0.5)
+				if a8 > 255 {
+					a8 = 255
+				}
+				r8 := uint32(p0.R*w0 + p1.R*w1 + 0.5)
+				g8 := uint32(p0.G*w0 + p1.G*w1 + 0.5)
+				b8 := uint32(p0.B*w0 + p1.B*w1 + 0.5)
+				if r8 > 255 {
+					r8 = 255
+				}
+				if g8 > 255 {
+					g8 = 255
+				}
+				if b8 > 255 {
+					b8 = 255
+				}
+				do := (x - origin.X) * 4
+				if a8 == 255 {
+					binary.LittleEndian.PutUint32(dRow[do:], r8|g8<<8|b8<<16|0xFF000000)
+					continue
+				}
+				inv := 255 - a8
+				if r8 <= a8 && g8 <= a8 && b8 <= a8 {
+					d := binary.LittleEndian.Uint32(dRow[do:])
+					rb := (d&0x00FF00FF)*inv + 0x00800080
+					rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+					ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+					ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+					binary.LittleEndian.PutUint32(dRow[do:], ((r8|b8<<16)+rb)|(((g8|a8<<16)+ga)<<8))
+					continue
+				}
+				dRow[do] = uint8(min(255, r8+div255(uint32(dRow[do])*inv)))
+				dRow[do+1] = uint8(min(255, g8+div255(uint32(dRow[do+1])*inv)))
+				dRow[do+2] = uint8(min(255, b8+div255(uint32(dRow[do+2])*inv)))
+				dRow[do+3] = uint8(min(255, a8+div255(uint32(dRow[do+3])*inv)))
+			}
+		}
+		return true
+	}
 	const inv255 = float32(1.0 / 255.0)
 	for sy := yPlan.minSrc; sy <= yPlan.maxSrc; sy++ {
 		hRow := horiz[(sy-yPlan.minSrc)*outW:]
@@ -411,8 +486,6 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 	}
 	tw := tileRect.Dx()
 	clampCubic := !boxArea && filter == FilterBicubic
-	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && (src.Space.IsSRGB() || src.Space.IsLinear())
-	opacity := cmd.opacity
 	for yi, y := range yPlan.dst {
 		dy := y - origin.Y
 		mRow := (y - tileRect.Min.Y) * tw

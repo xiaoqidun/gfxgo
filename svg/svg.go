@@ -26,7 +26,6 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/xiaoqidun/gfxgo"
 )
@@ -121,6 +120,8 @@ type encoder struct {
 	pendingCursor pathCursor
 	pendingBox    fixedBox
 	pendingOps    int
+	numBuf        [64]byte
+	pathBuf       []byte
 }
 
 // Encode 将不可变gfxgo.Scene序列化为紧凑SVG 2矢量文档
@@ -262,18 +263,18 @@ func (e *encoder) Fill(path gfxgo.Path, rule gfxgo.FillRule, matrix gfxgo.Matrix
 		}
 	}
 	e.flushPendingFill()
-	d := e.encodePathData(path)
-	if d == "" {
+	d := e.encodePathBytes(path)
+	if len(d) == 0 {
 		return nil
 	}
 	e.body.WriteString(`<path d="`)
-	e.body.WriteString(d)
+	e.body.Write(d)
 	e.body.WriteString(`" fill="`)
 	e.body.WriteString(fillAttr)
 	e.body.WriteByte('"')
 	if opacity < 1-1e-4 {
 		e.body.WriteString(` fill-opacity="`)
-		e.body.WriteString(e.fmtNum(float64(opacity)))
+		e.writeNum(&e.body, float64(opacity))
 		e.body.WriteByte('"')
 	}
 	if rule == gfxgo.FillEvenOdd {
@@ -314,20 +315,20 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 	if err != nil || strokeAttr == "" {
 		return err
 	}
-	d := e.encodePathData(path)
-	if d == "" {
+	d := e.encodePathBytes(path)
+	if len(d) == 0 {
 		return nil
 	}
 	e.body.WriteString(`<path d="`)
-	e.body.WriteString(d)
+	e.body.Write(d)
 	e.body.WriteString(`" fill="none" stroke="`)
 	e.body.WriteString(strokeAttr)
 	e.body.WriteString(`" stroke-width="`)
-	e.body.WriteString(e.fmtNum(style.Width))
+	e.writeNum(&e.body, style.Width)
 	e.body.WriteByte('"')
 	if opacity < 1-1e-4 {
 		e.body.WriteString(` stroke-opacity="`)
-		e.body.WriteString(e.fmtNum(float64(opacity)))
+		e.writeNum(&e.body, float64(opacity))
 		e.body.WriteByte('"')
 	}
 	if style.Hairline {
@@ -351,7 +352,7 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 	}
 	if style.MiterLimit != nil && *style.MiterLimit > 0 && math.Abs(*style.MiterLimit-4) > 1e-4 {
 		e.body.WriteString(` stroke-miterlimit="`)
-		e.body.WriteString(e.fmtNum(*style.MiterLimit))
+		e.writeNum(&e.body, *style.MiterLimit)
 		e.body.WriteByte('"')
 	}
 	if len(style.Dashes) > 0 {
@@ -360,12 +361,12 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 			if i > 0 {
 				e.body.WriteByte(' ')
 			}
-			e.body.WriteString(e.fmtNum(v))
+			e.writeNum(&e.body, v)
 		}
 		e.body.WriteByte('"')
 		if math.Abs(style.DashOffset) > 1e-6 {
 			e.body.WriteString(` stroke-dashoffset="`)
-			e.body.WriteString(e.fmtNum(style.DashOffset))
+			e.writeNum(&e.body, style.DashOffset)
 			e.body.WriteByte('"')
 		}
 	}
@@ -387,13 +388,13 @@ func (e *encoder) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo
 		return err
 	}
 	e.body.WriteString(`<image x="`)
-	e.body.WriteString(e.fmtNum(dst.Min.X))
+	e.writeNum(&e.body, dst.Min.X)
 	e.body.WriteString(`" y="`)
-	e.body.WriteString(e.fmtNum(dst.Min.Y))
+	e.writeNum(&e.body, dst.Min.Y)
 	e.body.WriteString(`" width="`)
-	e.body.WriteString(e.fmtNum(dst.Width()))
+	e.writeNum(&e.body, dst.Width())
 	e.body.WriteString(`" height="`)
-	e.body.WriteString(e.fmtNum(dst.Height()))
+	e.writeNum(&e.body, dst.Height())
 	e.body.WriteString(`" preserveAspectRatio="none" href="`)
 	e.body.WriteString(html.EscapeString(href))
 	e.body.WriteByte('"')
@@ -402,7 +403,7 @@ func (e *encoder) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo
 	}
 	if opacity < 1-1e-4 {
 		e.body.WriteString(` opacity="`)
-		e.body.WriteString(e.fmtNum(float64(opacity)))
+		e.writeNum(&e.body, float64(opacity))
 		e.body.WriteByte('"')
 	}
 	e.writeTransformAttr(&e.body, matrix)
@@ -424,13 +425,13 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 	}
 	var maskBody bytes.Buffer
 	maskBody.WriteString(`" style="mask-type:alpha"><image x="`)
-	maskBody.WriteString(e.fmtNum(dst.Min.X))
+	e.writeNum(&maskBody, dst.Min.X)
 	maskBody.WriteString(`" y="`)
-	maskBody.WriteString(e.fmtNum(dst.Min.Y))
+	e.writeNum(&maskBody, dst.Min.Y)
 	maskBody.WriteString(`" width="`)
-	maskBody.WriteString(e.fmtNum(dst.Width()))
+	e.writeNum(&maskBody, dst.Width())
 	maskBody.WriteString(`" height="`)
-	maskBody.WriteString(e.fmtNum(dst.Height()))
+	e.writeNum(&maskBody, dst.Height())
 	maskBody.WriteString(`" preserveAspectRatio="none" href="`)
 	maskBody.WriteString(html.EscapeString(href))
 	maskBody.WriteString(`"/></mask>`)
@@ -440,13 +441,13 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 		return err
 	}
 	e.body.WriteString(`<rect x="`)
-	e.body.WriteString(e.fmtNum(dst.Min.X))
+	e.writeNum(&e.body, dst.Min.X)
 	e.body.WriteString(`" y="`)
-	e.body.WriteString(e.fmtNum(dst.Min.Y))
+	e.writeNum(&e.body, dst.Min.Y)
 	e.body.WriteString(`" width="`)
-	e.body.WriteString(e.fmtNum(dst.Width()))
+	e.writeNum(&e.body, dst.Width())
 	e.body.WriteString(`" height="`)
-	e.body.WriteString(e.fmtNum(dst.Height()))
+	e.writeNum(&e.body, dst.Height())
 	e.body.WriteString(`" fill="`)
 	e.body.WriteString(fillAttr)
 	e.body.WriteString(`" mask="url(#`)
@@ -454,7 +455,7 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 	e.body.WriteString(`)"`)
 	if opacity < 1-1e-4 {
 		e.body.WriteString(` fill-opacity="`)
-		e.body.WriteString(e.fmtNum(float64(opacity)))
+		e.writeNum(&e.body, float64(opacity))
 		e.body.WriteByte('"')
 	}
 	e.writeTransformAttr(&e.body, matrix)
@@ -473,7 +474,7 @@ func (e *encoder) DrawScene(sub *gfxgo.Scene, matrix gfxgo.Matrix, opacity float
 	e.body.WriteString(`<g`)
 	if opacity < 1-1e-4 {
 		e.body.WriteString(` opacity="`)
-		e.body.WriteString(e.fmtNum(float64(opacity)))
+		e.writeNum(&e.body, float64(opacity))
 		e.body.WriteByte('"')
 	}
 	e.writeTransformAttr(&e.body, matrix)
@@ -503,7 +504,7 @@ func (e *encoder) PushLayer(spec gfxgo.LayerSpec, matrix gfxgo.Matrix) error {
 	}
 	if spec.Opacity != nil && *spec.Opacity < 1-1e-4 {
 		e.body.WriteString(` opacity="`)
-		e.body.WriteString(e.fmtNum(float64(*spec.Opacity)))
+		e.writeNum(&e.body, float64(*spec.Opacity))
 		e.body.WriteByte('"')
 	}
 	if blend := svgBlendName(spec.Blend); blend != "" {
@@ -674,29 +675,61 @@ func (e *encoder) surfaceHref(s *gfxgo.Surface) (string, error) {
 	if e.opts.ImageHref != nil {
 		return e.opts.ImageHref(s)
 	}
+	img := s.ToImage()
+	if img == nil {
+		return "", nil
+	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, s.ToImage()); err != nil {
+	if err := png.Encode(&buf, img); err != nil {
 		return "", err
 	}
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+}
+
+// formatNumBytes 使用复用栈缓冲按配置精度格式化紧凑浮点数切片，零字符串分配
+// 入参: v 浮点数
+// 返回: []byte 紧凑数字字节切片
+func (e *encoder) formatNumBytes(v float64) []byte {
+	if math.Abs(v) < 1e-12 || v-v != 0 {
+		e.numBuf[0] = '0'
+		return e.numBuf[:1]
+	}
+	buf := strconv.AppendFloat(e.numBuf[:0], v, 'f', e.prec, 64)
+	dot := -1
+	for i, c := range buf {
+		if c == '.' {
+			dot = i
+			break
+		}
+	}
+	if dot >= 0 {
+		end := len(buf)
+		for end > dot && buf[end-1] == '0' {
+			end--
+		}
+		if end == dot+1 {
+			end = dot
+		}
+		buf = buf[:end]
+	}
+	if len(buf) == 2 && buf[0] == '-' && buf[1] == '0' {
+		e.numBuf[0] = '0'
+		return e.numBuf[:1]
+	}
+	return buf
+}
+
+// writeNum 零分配将紧凑浮点数写入目标缓冲
+// 入参: buf 目标缓冲, v 浮点数
+func (e *encoder) writeNum(buf *bytes.Buffer, v float64) {
+	buf.Write(e.formatNumBytes(v))
 }
 
 // fmtNum 按配置小数精度格式化浮点数并去除尾部多余零
 // 入参: v 浮点数
 // 返回: string 紧凑数字字符串
 func (e *encoder) fmtNum(v float64) string {
-	if math.Abs(v) < 1e-12 || math.IsNaN(v) || math.IsInf(v, 0) {
-		return "0"
-	}
-	s := strconv.FormatFloat(v, 'f', e.prec, 64)
-	if strings.ContainsRune(s, '.') {
-		s = strings.TrimRight(s, "0")
-		s = strings.TrimRight(s, ".")
-	}
-	if s == "-0" {
-		return "0"
-	}
-	return s
+	return string(e.formatNumBytes(v))
 }
 
 // svgBlendName 将BlendMode映射为W3C CSS mix-blend-mode标准名称

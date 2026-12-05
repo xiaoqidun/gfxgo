@@ -200,7 +200,7 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 				if len(rawBufs) > 0 {
 					buf := rawBufs[len(rawBufs)-1]
 					rawBufs = rawBufs[:len(rawBufs)-1]
-					top.rawXML = bytes.Clone(buf.Bytes())
+					top.rawXML = buf.Bytes()
 					if len(rawBufs) > 0 {
 						rawBufs[len(rawBufs)-1].Write(top.rawXML)
 						writeXMLEndTag(rawBufs[len(rawBufs)-1], t)

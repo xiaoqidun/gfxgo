@@ -61,6 +61,7 @@ type compiledOp struct {
 	gradLUT     *[1024]uint32
 	gradBgPx    uint32
 	gradHasBg   bool
+	gradOpaque  bool
 	patternSurf *Surface
 	patternTile Rect
 	matrix      Matrix
@@ -92,6 +93,17 @@ type strokeCompileJob struct {
 	hairline bool
 }
 
+// tileRGBABuf 封装定长瓦片RGBA8缓冲与内嵌Surface头，供sync.Pool零装箱零分配复用
+type tileRGBABuf struct {
+	surf Surface
+	data [tileSize * tileSize * 4]byte
+}
+
+// tileAlphaBuf 封装定长瓦片Alpha8掩码缓冲，供sync.Pool零装箱复用
+type tileAlphaBuf struct {
+	data [tileSize * tileSize]byte
+}
+
 // tileLayerState 保存瓦片渲染执行时的单层裁剪与离屏合成状态
 type tileLayerState struct {
 	spec         LayerSpec
@@ -99,12 +111,11 @@ type tileLayerState struct {
 	clipRect     image.Rectangle
 	offRect      image.Rectangle
 	prevMask     []byte
-	ownedMask    []byte
 	layerMask    []byte
-	ownMask      bool
+	ownMaskBuf   *tileAlphaBuf
 	offscreen    *Surface
-	ownOffBuf    []byte
-	ownBackBuf   []byte
+	ownOffBuf    *tileRGBABuf
+	ownBackBuf   *tileRGBABuf
 	memBytes     int64
 	prevTarget   *Surface
 	prevOrigin   image.Point
@@ -118,16 +129,16 @@ type tileLayerState struct {
 // defaultEngine 为包级默认CPU执行引擎
 var defaultEngine Engine = CPUEngine{}
 
-// tileRGBAPool 与 tileAlphaPool 复用瓦片内离屏合成RGBA8与Alpha8临时缓冲，消除透明组大内存分配
+// tileRGBAPool 与 tileAlphaPool 复用瓦片内离屏合成RGBA8与Alpha8临时缓冲，消除透明组大内存与装箱分配
 var (
 	tileRGBAPool = sync.Pool{
 		New: func() any {
-			return make([]byte, tileSize*tileSize*4)
+			return new(tileRGBABuf)
 		},
 	}
 	tileAlphaPool = sync.Pool{
 		New: func() any {
-			return make([]byte, tileSize*tileSize)
+			return new(tileAlphaBuf)
 		},
 	}
 )
@@ -214,7 +225,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	}
 	ops := make([]compiledOp, 0, len(scene.ops))
 	var strokeJobs []strokeCompileJob
-	if err := compileSceneOps(b, scene, rootMat, tol, 0, target, opts.HDRPeakNits, &ops, &strokeJobs); err != nil {
+	if err := compileSceneOps(b, scene, rootMat, tol, 0, 0, target, opts.HDRPeakNits, &ops, &strokeJobs); err != nil {
 		return err
 	}
 	if len(strokeJobs) > 0 {
@@ -480,11 +491,11 @@ func makeTileRect(region image.Rectangle, tx, ty int) image.Rectangle {
 	return image.Rect(x0, y0, x1, y1)
 }
 
-// compileSceneOps 递归展平嵌套Scene并收集待并发轮廓展开的Stroke任务，同时预编译网格、底纹与渐变LUT资源
-// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 嵌套深度, target 目标表面, hdrPeakNits HDR峰值亮度, out 输出切片指针, jobs 待展开描边任务列表指针
+// compileSceneOps 递归展平嵌套Scene并收集待并发轮廓展开的Stroke任务，同时校验图层深度限额并预编译网格、底纹与渐变LUT资源
+// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 子场景嵌套深度, layerDepth 当前图层嵌套深度, target 目标表面, hdrPeakNits HDR峰值亮度, out 输出切片指针, jobs 待展开描边任务列表指针
 // 返回: error 预算或取消错误
-func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth int, target *Surface, hdrPeakNits float64, out *[]compiledOp, jobs *[]strokeCompileJob) error {
-	if b.limits.MaxLayers > 0 && depth > b.limits.MaxLayers {
+func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, layerDepth int, target *Surface, hdrPeakNits float64, out *[]compiledOp, jobs *[]strokeCompileJob) error {
+	if b.limits.MaxLayers > 0 && (depth > b.limits.MaxLayers || layerDepth > b.limits.MaxLayers) {
 		return ErrLimit
 	}
 	fastGrad := target.Format == PixelRGBA8Premul && target.Space.IsSRGB()
@@ -507,7 +518,7 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			}
 			bounds := p.Bounds().Transform(m).Expand(1, 1)
 			paintInv, hasPaintInv := preparePaintMatrix(paint, m)
-			gradLUT, gradBgPx, gradHasBg := compileGradientLUT(paint, fastGrad, hdrPeakNits)
+			gradLUT, gradBgPx, gradHasBg, gradOpaque := compileGradientLUT(paint, fastGrad, hdrPeakNits)
 			*out = append(*out, compiledOp{
 				op:          opFill,
 				bounds:      bounds,
@@ -519,6 +530,7 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				gradLUT:     gradLUT,
 				gradBgPx:    gradBgPx,
 				gradHasBg:   gradHasBg,
+				gradOpaque:  gradOpaque,
 				patternSurf: patSurf,
 				patternTile: patTile,
 				matrix:      m,
@@ -537,7 +549,7 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				return err
 			}
 			paintInv, hasPaintInv := preparePaintMatrix(paint, m)
-			gradLUT, gradBgPx, gradHasBg := compileGradientLUT(paint, fastGrad, hdrPeakNits)
+			gradLUT, gradBgPx, gradHasBg, gradOpaque := compileGradientLUT(paint, fastGrad, hdrPeakNits)
 			opIdx := len(*out)
 			*out = append(*out, compiledOp{
 				op:          opFill,
@@ -547,6 +559,7 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 				gradLUT:     gradLUT,
 				gradBgPx:    gradBgPx,
 				gradHasBg:   gradHasBg,
+				gradOpaque:  gradOpaque,
 				patternSurf: patSurf,
 				patternTile: patTile,
 				matrix:      m,
@@ -614,22 +627,32 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth i
 			sub := s.subScenes[c.sceneIdx]
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			if c.opacity < 1 {
+				if b.limits.MaxLayers > 0 && layerDepth+1 > b.limits.MaxLayers {
+					return ErrLimit
+				}
 				*out = append(*out, compiledOp{op: opPushLayer, matrix: m, layer: LayerSpec{Opacity: new(c.opacity), Isolated: true}})
-				if err := compileSceneOps(b, sub, m, tol, depth+1, target, hdrPeakNits, out, jobs); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, layerDepth+1, target, hdrPeakNits, out, jobs); err != nil {
 					return err
 				}
 				*out = append(*out, compiledOp{op: opPopLayer})
 			} else {
-				if err := compileSceneOps(b, sub, m, tol, depth+1, target, hdrPeakNits, out, jobs); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, layerDepth, target, hdrPeakNits, out, jobs); err != nil {
 					return err
 				}
 			}
 		case opPushLayer:
+			layerDepth++
+			if b.limits.MaxLayers > 0 && layerDepth > b.limits.MaxLayers {
+				return ErrLimit
+			}
 			c := s.layerCmds[idx]
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			spec := s.layers[c.layerIdx]
 			*out = append(*out, compiledOp{op: opPushLayer, matrix: m, layer: spec})
 		case opPopLayer:
+			if layerDepth > 0 {
+				layerDepth--
+			}
 			*out = append(*out, compiledOp{op: opPopLayer})
 		}
 	}
@@ -775,11 +798,12 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 						if rectBounds, isRect := pathAxisAlignedPixelRect(cmd.layer.Clip, cmd.matrix); isRect {
 							curClip = curClip.Intersect(rectBounds)
 						} else {
-							maskBuf, owned, maskBytes, err := allocTileMask(b, tileRect)
+							maskBuf, maskPoolBuf, maskBytes, err := allocTileMask(b, tileRect)
 							if err != nil {
 								releaseLayerBuffers(b, &st)
 								return err
 							}
+							st.ownMaskBuf = maskPoolBuf
 							st.memBytes += maskBytes
 							ras.reset(curClip)
 							ras.addPath(cmd.layer.Clip, cmd.matrix, tol)
@@ -801,12 +825,8 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 							})
 							if needOffscreen {
 								st.layerMask = maskBuf
-								st.ownedMask = maskBuf
-								st.ownMask = owned
 							} else {
 								curMask = maskBuf
-								st.ownedMask = maskBuf
-								st.ownMask = owned
 							}
 						}
 					}
@@ -895,10 +915,11 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 						}
 					}
 					var softMask *Surface
+					var maskPoolBuf *tileRGBABuf
 					var maskMem int64
 					if st.spec.Mask != nil {
 						var err error
-						softMask, maskMem, err = renderSoftMask(b, st.spec.Mask, st.matrix, tileRect)
+						softMask, maskPoolBuf, maskMem, err = renderSoftMask(b, st.spec.Mask, st.matrix, tileRect)
 						if err != nil {
 							releaseLayerBuffers(b, &st)
 							return err
@@ -906,6 +927,9 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 					}
 					if st.spec.BackdropFilter != nil {
 						if err := applyBackdropFilter(b, st.spec.BackdropFilter, st.prevTarget, st.prevOrigin, st.offRect, tileRect, curClip, softMask, st.spec.Mask, st.layerMask); err != nil {
+							if maskPoolBuf != nil {
+								tileRGBAPool.Put(maskPoolBuf)
+							}
 							b.releaseMemory(maskMem)
 							releaseLayerBuffers(b, &st)
 							return err
@@ -932,6 +956,9 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 							childShape = st.tracker.shape
 						}
 						mergeChildShape(st.prevTracker, childShape, st.offRect, tileRect, curClip, softMask, st.spec.Mask, st.layerMask)
+					}
+					if maskPoolBuf != nil {
+						tileRGBAPool.Put(maskPoolBuf)
 					}
 					b.releaseMemory(maskMem)
 				}
@@ -1016,7 +1043,7 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 	}
 	if ks == nil && tr == nil && cmd.gradLUT != nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
 		if cmd.hasPaintInv {
-			fillGradientSpansRGBA8(ras, cmd.rule, cmd.paint.Kind, cmd.paint.Gradient, cmd.paintInv, cmd.gradLUT, cmd.gradBgPx, cmd.gradHasBg, target, origin, tileRect, clipMask)
+			fillGradientSpansRGBA8(ras, cmd.rule, cmd.paint.Kind, cmd.paint.Gradient, cmd.paintInv, cmd.gradLUT, cmd.gradBgPx, cmd.gradHasBg, cmd.gradOpaque, target, origin, tileRect, clipMask)
 		}
 		return
 	}
@@ -1097,21 +1124,25 @@ func preparePaintMatrix(paint Paint, mat Matrix) (Matrix, bool) {
 
 // compileGradientLUT 在帧编译阶段预构建1024级预乘RGBA8打包查找表供全帧瓦片共享
 // 入参: paint 着色器, fastGrad 目标表面是否满足RGBA8 sRGB快路径, hdrPeakNits 可选HDR峰值亮度
-// 返回: *[1024]uint32 打包查找表, uint32 打包背景像素, bool 是否含可见背景
-func compileGradientLUT(paint Paint, fastGrad bool, hdrPeakNits float64) (*[1024]uint32, uint32, bool) {
-	if !fastGrad || (paint.Kind != PaintLinear && paint.Kind != PaintRadial) || paint.Gradient == nil || paint.Gradient.Sample != nil {
-		return nil, 0, false
+// 返回: *[1024]uint32 打包查找表, uint32 打包背景像素, bool 是否含可见背景, bool 查找表是否全不透明
+func compileGradientLUT(paint Paint, fastGrad bool, hdrPeakNits float64) (*[1024]uint32, uint32, bool, bool) {
+	if !fastGrad || (paint.Kind != PaintLinear && paint.Kind != PaintRadial && paint.Kind != PaintSweep) || paint.Gradient == nil || paint.Gradient.Sample != nil {
+		return nil, 0, false, false
 	}
 	g := paint.Gradient
 	const lutSize = 1024
 	const lutMax = lutSize - 1
 	lut := new([lutSize]uint32)
+	opaque := true
 	for i := range lutSize {
 		col := evalGradientColor(g, float64(i)/float64(lutMax))
 		if hdrPeakNits > 0 {
 			col = ToneMapHDR(col, hdrPeakNits)
 		}
 		px := col.ToRGBA8()
+		if px.A != 255 {
+			opaque = false
+		}
 		lut[i] = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
 	}
 	var bgPx uint32
@@ -1127,19 +1158,19 @@ func compileGradientLUT(paint Paint, fastGrad bool, hdrPeakNits float64) (*[1024
 			hasBg = true
 		}
 	}
-	return lut, bgPx, hasBg
+	return lut, bgPx, hasBg, opaque
 }
 
-// fillGradientSpansRGBA8 使用预编译1024级预乘RGBA8打包查找表高速渲染线性与双圆径向渐变Span
-// 入参: ras 解析光栅器, rule 填充规则, kind 渐变类型, g 渐变规格, paintInv 设备到渐变局部逆矩阵, lut 预编译查找表, bgPx 打包背景像素, hasBg 是否有背景色, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码
-func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKind, g *GradientSpec, paintInv Matrix, lut *[1024]uint32, bgPx uint32, hasBg bool, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte) {
+// fillGradientSpansRGBA8 使用预编译1024级预乘RGBA8打包查找表高速渲染线性、双圆径向与扫描角渐变Span
+// 入参: ras 解析光栅器, rule 填充规则, kind 渐变类型, g 渐变规格, paintInv 设备到渐变局部逆矩阵, lut 预编译查找表, bgPx 打包背景像素, hasBg 是否有背景色, opaque 查找表是否全不透明, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码
+func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKind, g *GradientSpec, paintInv Matrix, lut *[1024]uint32, bgPx uint32, hasBg, opaque bool, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte) {
 	const lutMax = 1023
 	tw := tileRect.Dx()
+	affine := paintInv.IsAffine()
 	if kind == PaintLinear {
 		d := g.End.Sub(g.Start)
 		lenSq := d.LenSq()
 		var tdx, tdy, t00 float64
-		affine := paintInv.IsAffine()
 		if lenSq > 1e-18 {
 			invLen := 1.0 / lenSq
 			gx, gy := d.X*invLen, d.Y*invLen
@@ -1157,11 +1188,45 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 			mRow := (y - tileRect.Min.Y) * tw
 			py := float64(y) + 0.5
 			if fastPad {
-				t := (t00 + (float64(x0)+0.5)*tdx + py*tdy) * float64(lutMax)
+				count := x1 - x0
+				tStart := (t00 + (float64(x0)+0.5)*tdx + py*tdy) * float64(lutMax)
 				dt := tdx * float64(lutMax)
 				if clipMask == nil && cov == 255 {
 					off := (x0 - origin.X) * 4
-					for range x1 - x0 {
+					tEnd := tStart + float64(count-1)*dt
+					if opaque {
+						if tStart <= 0 && tEnd <= 0 {
+							fillSolid32Span(row[off:], lut[0], count)
+							return
+						}
+						if tStart >= lutMax && tEnd >= lutMax {
+							fillSolid32Span(row[off:], lut[lutMax], count)
+							return
+						}
+						if dt == 0 {
+							idx := min(max(int(tStart+0.5), 0), lutMax)
+							fillSolid32Span(row[off:], lut[idx], count)
+							return
+						}
+						if math.Abs(tStart) < 1e9 && math.Abs(dt) < 1e7 {
+							tf := fastRoundInt64(tStart*65536) + 32768
+							dtf := fastRoundInt64(dt * 65536)
+							for range count {
+								idx := tf >> 16
+								tf += dtf
+								if idx < 0 {
+									idx = 0
+								} else if idx > lutMax {
+									idx = lutMax
+								}
+								binary.LittleEndian.PutUint32(row[off:], lut[idx])
+								off += 4
+							}
+							return
+						}
+					}
+					t := tStart
+					for range count {
 						idx := int(t + 0.5)
 						t += dt
 						if idx < 0 {
@@ -1180,6 +1245,7 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 					}
 					return
 				}
+				t := tStart
 				for x := x0; x < x1; x++ {
 					idx := int(t + 0.5)
 					t += dt
@@ -1244,12 +1310,7 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 					}
 					px = bgPx
 				} else {
-					idx := int(mapped*float64(lutMax) + 0.5)
-					if idx < 0 {
-						idx = 0
-					} else if idx > lutMax {
-						idx = lutMax
-					}
+					idx := min(max(int(mapped*float64(lutMax)+0.5), 0), lutMax)
 					px = lut[idx]
 				}
 				a := uint8(px >> 24)
@@ -1266,12 +1327,160 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 		})
 		return
 	}
+	if kind == PaintSweep {
+		span := g.EndAngle - g.StartAngle
+		if math.Abs(span) <= 1e-12 {
+			if !hasBg {
+				return
+			}
+			r8, g8, b8, a8 := uint8(bgPx), uint8(bgPx>>8), uint8(bgPx>>16), uint8(bgPx>>24)
+			ras.sweep(rule, func(y, x0, x1 int, cov uint8) {
+				dy := y - origin.Y
+				row := target.Data[dy*target.Stride:]
+				if clipMask == nil {
+					blendSolidSpanRGBA8(row[(x0-origin.X)*4:], r8, g8, b8, a8, cov, x1-x0)
+					return
+				}
+				mRow := (y - tileRect.Min.Y) * tw
+				for x := x0; x < x1; x++ {
+					mc := clipMask[mRow+(x-tileRect.Min.X)]
+					if mc == 0 {
+						continue
+					}
+					c := uint8(div255(uint32(cov) * uint32(mc)))
+					if c != 0 {
+						blendPixelRGBA8(row[(x-origin.X)*4:], r8, g8, b8, a8, c, BlendNormal)
+					}
+				}
+			})
+			return
+		}
+		invSpan := 1.0 / span
+		scaleLUT := float64(lutMax) * invSpan
+		fastPad := affine && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
+		m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
+		const twoPi = 2 * math.Pi
+		ras.sweep(rule, func(y, x0, x1 int, cov uint8) {
+			dy := y - origin.Y
+			row := target.Data[dy*target.Stride:]
+			mRow := (y - tileRect.Min.Y) * tw
+			py := float64(y) + 0.5
+			px0 := float64(x0) + 0.5
+			lx := m0*px0 + m1*py + m2 - g.Start.X
+			ly := m3*px0 + m4*py + m5 - g.Start.Y
+			if fastPad && opaque && clipMask == nil && cov == 255 {
+				off := (x0 - origin.X) * 4
+				for range x1 - x0 {
+					ang := math.Atan2(ly, lx) - g.StartAngle
+					lx += m0
+					ly += m3
+					ang = math.Mod(ang, twoPi)
+					if ang < 0 {
+						ang += twoPi
+					}
+					idx := int(ang*scaleLUT + 0.5)
+					if idx < 0 {
+						idx = 0
+					} else if idx > lutMax {
+						idx = lutMax
+					}
+					binary.LittleEndian.PutUint32(row[off:], lut[idx])
+					off += 4
+				}
+				return
+			}
+			for x := x0; x < x1; x++ {
+				var rx, ry float64
+				if affine {
+					rx, ry = lx, ly
+					lx += m0
+					ly += m3
+				} else {
+					lp := paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: py})
+					rx, ry = lp.X-g.Start.X, lp.Y-g.Start.Y
+				}
+				c := cov
+				if clipMask != nil {
+					mc := clipMask[mRow+(x-tileRect.Min.X)]
+					if mc == 0 {
+						continue
+					}
+					c = uint8(div255(uint32(cov) * uint32(mc)))
+					if c == 0 {
+						continue
+					}
+				}
+				ang := math.Atan2(ry, rx) - g.StartAngle
+				ang = math.Mod(ang, twoPi)
+				if ang < 0 {
+					ang += twoPi
+				}
+				mapped, ok := applySpread(ang*invSpan, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd)
+				var px uint32
+				if !ok {
+					if !hasBg {
+						continue
+					}
+					px = bgPx
+				} else {
+					idx := min(max(int(mapped*float64(lutMax)+0.5), 0), lutMax)
+					px = lut[idx]
+				}
+				a := uint8(px >> 24)
+				if a == 0 {
+					continue
+				}
+				off := (x - origin.X) * 4
+				if c == 255 && a == 255 {
+					binary.LittleEndian.PutUint32(row[off:], px)
+				} else {
+					blendPixelRGBA8(row[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, BlendNormal)
+				}
+			}
+		})
+		return
+	}
+	m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
+	concentric := affine && g.Start == g.End && g.R0 == 0 && g.R1 > 1e-12
+	fastConcentricPad := concentric && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
+	var invR1, scaleRadialLUT float64
+	if concentric {
+		invR1 = 1.0 / g.R1
+		scaleRadialLUT = float64(lutMax) * invR1
+	}
 	ras.sweep(rule, func(y, x0, x1 int, cov uint8) {
 		dy := y - origin.Y
 		row := target.Data[dy*target.Stride:]
 		mRow := (y - tileRect.Min.Y) * tw
 		py := float64(y) + 0.5
+		px0 := float64(x0) + 0.5
+		lx := m0*px0 + m1*py + m2
+		ly := m3*px0 + m4*py + m5
+		if fastConcentricPad && opaque && clipMask == nil && cov == 255 {
+			rx := lx - g.Start.X
+			ry := ly - g.Start.Y
+			off := (x0 - origin.X) * 4
+			for range x1 - x0 {
+				idx := int(math.Sqrt(rx*rx+ry*ry)*scaleRadialLUT + 0.5)
+				rx += m0
+				ry += m3
+				if idx > lutMax {
+					idx = lutMax
+				}
+				binary.LittleEndian.PutUint32(row[off:], lut[idx])
+				off += 4
+			}
+			return
+		}
 		for x := x0; x < x1; x++ {
+			var lp Point
+			if affine {
+				lp = Point{X: lx, Y: ly}
+				lx += m0
+				ly += m3
+			} else {
+				lp = paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: py})
+			}
 			c := cov
 			if clipMask != nil {
 				mc := clipMask[mRow+(x-tileRect.Min.X)]
@@ -1283,17 +1492,18 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 					continue
 				}
 			}
-			lp := paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: py})
-			val, ok := solveTwoCircleRadial(g.Start, g.R0, g.End, g.R1, lp, g.ExtendStart, g.ExtendEnd)
+			var val float64
+			var ok bool
+			if concentric {
+				rx, ry := lp.X-g.Start.X, lp.Y-g.Start.Y
+				val, ok = math.Sqrt(rx*rx+ry*ry)*invR1, true
+			} else {
+				val, ok = solveTwoCircleRadial(g.Start, g.R0, g.End, g.R1, lp, g.ExtendStart, g.ExtendEnd)
+			}
 			var px uint32
 			if ok {
 				if mapped, mok := applySpread(val, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd); mok {
-					idx := int(mapped*float64(lutMax) + 0.5)
-					if idx < 0 {
-						idx = 0
-					} else if idx > lutMax {
-						idx = lutMax
-					}
+					idx := min(max(int(mapped*float64(lutMax)+0.5), 0), lutMax)
 					px = lut[idx]
 				} else if hasBg {
 					px = bgPx
@@ -1708,19 +1918,7 @@ func clearSurfaceRegionEncoded(dst *Surface, region image.Rectangle, c Color) {
 		v := uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
 		firstOff := region.Min.Y*dst.Stride + region.Min.X*4
 		first := dst.Data[firstOff : firstOff+rowBytes]
-		if region.Dx() <= 8 {
-			for i := 0; i < rowBytes; i += 4 {
-				binary.LittleEndian.PutUint32(first[i:], v)
-			}
-		} else {
-			binary.LittleEndian.PutUint32(first[0:], v)
-			binary.LittleEndian.PutUint32(first[4:], v)
-			binary.LittleEndian.PutUint32(first[8:], v)
-			binary.LittleEndian.PutUint32(first[12:], v)
-			for filled := 16; filled < rowBytes; filled <<= 1 {
-				copy(first[filled:rowBytes], first[:filled])
-			}
-		}
+		fillSolid32Span(first, v, region.Dx())
 		for y := region.Min.Y + 1; y < region.Max.Y; y++ {
 			o := y*dst.Stride + region.Min.X*4
 			copy(dst.Data[o:o+rowBytes], first)
@@ -1735,33 +1933,59 @@ func clearSurfaceRegionEncoded(dst *Surface, region image.Rectangle, c Color) {
 	}
 }
 
+// fillSolid32Span 以倍增拷贝方式向目标缓冲高速写入连续打包RGBA8像素
+// 入参: dst 目标起始切片, px 打包像素值, count 像素数
+func fillSolid32Span(dst []byte, px uint32, count int) {
+	if count <= 0 {
+		return
+	}
+	n := count * 4
+	_ = dst[n-1]
+	if count <= 8 {
+		for i := 0; i < n; i += 4 {
+			binary.LittleEndian.PutUint32(dst[i:], px)
+		}
+		return
+	}
+	binary.LittleEndian.PutUint32(dst[0:], px)
+	binary.LittleEndian.PutUint32(dst[4:], px)
+	binary.LittleEndian.PutUint32(dst[8:], px)
+	binary.LittleEndian.PutUint32(dst[12:], px)
+	for filled := 16; filled < n; filled <<= 1 {
+		copy(dst[filled:n], dst[:filled])
+	}
+}
+
 // allocTileMask 从复用池或按需分配与瓦片同尺寸的Alpha8裁剪掩码缓冲
 // 入参: b 预算跟踪器, tileRect 瓦片矩形
-// 返回: []byte 掩码缓冲, bool 是否来自池, int64 记账字节数, error 内存限额错误
-func allocTileMask(b *budget, tileRect image.Rectangle) ([]byte, bool, int64, error) {
+// 返回: []byte 掩码缓冲, *tileAlphaBuf 若来自复用池则返回缓冲指针, int64 记账字节数, error 内存限额错误
+func allocTileMask(b *budget, tileRect image.Rectangle) ([]byte, *tileAlphaBuf, int64, error) {
 	size := tileRect.Dx() * tileRect.Dy()
 	if size <= tileSize*tileSize {
-		buf := tileAlphaPool.Get().([]byte)
-		clear(buf[:size])
-		return buf[:size], true, 0, nil
+		tb := tileAlphaPool.Get().(*tileAlphaBuf)
+		buf := tb.data[:size]
+		clear(buf)
+		return buf, tb, 0, nil
 	}
 	mem := int64(size)
 	if err := b.addMemory(mem); err != nil {
-		return nil, false, 0, err
+		return nil, nil, 0, err
 	}
-	return make([]byte, size), false, mem, nil
+	return make([]byte, size), nil, mem, nil
 }
 
 // allocTileOffscreen 从复用池或按需分配瓦片级离屏合成表面
 // 入参: b 预算跟踪器, tileRect 瓦片矩形, format 像素格式, space 色彩空间
-// 返回: *Surface 离屏表面, []byte 若来自RGBA8池则返回原切片, int64 记账字节数, error 内存限额错误
-func allocTileOffscreen(b *budget, tileRect image.Rectangle, format PixelFormat, space ColorSpace) (*Surface, []byte, int64, error) {
+// 返回: *Surface 离屏表面, *tileRGBABuf 若来自复用池则返回缓冲指针, int64 记账字节数, error 内存限额错误
+func allocTileOffscreen(b *budget, tileRect image.Rectangle, format PixelFormat, space ColorSpace) (*Surface, *tileRGBABuf, int64, error) {
 	w, h := tileRect.Dx(), tileRect.Dy()
 	if format == PixelRGBA8Premul && w*h <= tileSize*tileSize {
-		buf := tileRGBAPool.Get().([]byte)
+		tb := tileRGBAPool.Get().(*tileRGBABuf)
 		n := w * h * 4
-		clear(buf[:n])
-		return &Surface{Width: w, Height: h, Stride: w * 4, Channels: 4, Format: PixelRGBA8Premul, Space: space, Data: buf[:n]}, buf, 0, nil
+		buf := tb.data[:n]
+		clear(buf)
+		tb.surf = Surface{Width: w, Height: h, Stride: w * 4, Channels: 4, Format: PixelRGBA8Premul, Space: space, Data: buf}
+		return &tb.surf, tb, 0, nil
 	}
 	mem := int64(w) * int64(h) * int64(format.BytesPerPixel())
 	if err := b.addMemory(mem); err != nil {
@@ -1782,22 +2006,32 @@ func releaseLayerBuffers(b *budget, st *tileLayerState) {
 		b.releaseMemory(st.memBytes)
 		st.memBytes = 0
 	}
-	if st.ownMask {
-		buf := st.ownedMask
-		if cap(buf) == tileSize*tileSize {
-			tileAlphaPool.Put(buf[:tileSize*tileSize])
-		}
-		st.ownedMask = nil
-		st.ownMask = false
+	if st.ownMaskBuf != nil {
+		tileAlphaPool.Put(st.ownMaskBuf)
+		st.ownMaskBuf = nil
 	}
-	if st.ownOffBuf != nil && cap(st.ownOffBuf) == tileSize*tileSize*4 {
-		tileRGBAPool.Put(st.ownOffBuf[:tileSize*tileSize*4])
+	if st.ownOffBuf != nil {
+		tileRGBAPool.Put(st.ownOffBuf)
 		st.ownOffBuf = nil
 	}
-	if st.ownBackBuf != nil && cap(st.ownBackBuf) == tileSize*tileSize*4 {
-		tileRGBAPool.Put(st.ownBackBuf[:tileSize*tileSize*4])
+	if st.ownBackBuf != nil {
+		tileRGBAPool.Put(st.ownBackBuf)
 		st.ownBackBuf = nil
 	}
+}
+
+// clampPixelCoord 将浮点像素坐标安全钳位至int区间防止超大坐标取整溢出
+// 入参: v 浮点像素坐标
+// 返回: int 安全整数像素坐标
+func clampPixelCoord(v float64) int {
+	const bound = 1e9
+	if !(v > -bound) {
+		return -1_000_000_000
+	}
+	if v >= bound {
+		return 1_000_000_000
+	}
+	return int(v)
 }
 
 // rectToPixelBounds 将浮点包围盒保守向外取整为整数像素矩形
@@ -1808,10 +2042,10 @@ func rectToPixelBounds(r Rect) image.Rectangle {
 		return image.Rectangle{}
 	}
 	return image.Rect(
-		int(math.Floor(r.Min.X)),
-		int(math.Floor(r.Min.Y)),
-		int(math.Ceil(r.Max.X)),
-		int(math.Ceil(r.Max.Y)),
+		clampPixelCoord(math.Floor(r.Min.X)),
+		clampPixelCoord(math.Floor(r.Min.Y)),
+		clampPixelCoord(math.Ceil(r.Max.X)),
+		clampPixelCoord(math.Ceil(r.Max.Y)),
 	)
 }
 

@@ -395,20 +395,21 @@ func dashSubpathsInto(subpaths []flatSubpath, flatPts []Point, offset float64, p
 		for i := 0; i+1 < len(pts); i++ {
 			a, b := pts[i], pts[i+1]
 			segLen := a.Dist(b)
-			if math.IsNaN(segLen) || math.IsInf(segLen, 0) {
+			if segLen-segLen != 0 {
 				return nil, nil, ErrInvalid
 			}
 			if segLen <= DefaultEpsilon {
 				continue
 			}
-			segDir := Point{X: (b.X - a.X) / segLen, Y: (b.Y - a.Y) / segLen}
+			invLen := 1 / segLen
+			segDir := Point{X: (b.X - a.X) * invLen, Y: (b.Y - a.Y) * invLen}
 			for pos := 0.0; ; {
 				for dashLeft <= 0 {
 					if pattern[idx] == 0 && idx%2 == 0 && runStart < 0 {
 						atStart := !sp.closed && i == 0 && pos <= DefaultEpsilon
 						atEnd := !sp.closed && i+2 == len(pts) && pos >= segLen-DefaultEpsilon
 						pStart := len(outPts)
-						outPts = append(outPts, a.Lerp(b, pos/segLen))
+						outPts = append(outPts, a.Lerp(b, pos*invLen))
 						outSubs = append(outSubs, flatSubpath{start: pStart, count: 1, dir: segDir, drawn: true, fromStart: atStart, toEnd: atEnd})
 					}
 					idx = (idx + 1) % len(pattern)
@@ -427,11 +428,11 @@ func dashSubpathsInto(subpaths []flatSubpath, flatPts []Point, offset float64, p
 				if idx%2 == 0 {
 					if runStart < 0 {
 						runStart = len(outPts)
-						outPts = append(outPts, a.Lerp(b, pos/segLen))
+						outPts = append(outPts, a.Lerp(b, pos*invLen))
 						runDir = segDir
 						runFromStart = !sp.closed && i == 0 && pos <= DefaultEpsilon
 					}
-					endPt := a.Lerp(b, (pos+step)/segLen)
+					endPt := a.Lerp(b, (pos+step)*invLen)
 					if endPt.Dist(outPts[len(outPts)-1]) > DefaultEpsilon {
 						outPts = append(outPts, endPt)
 					}
@@ -677,7 +678,9 @@ func appendStrokeJoin(left, right *[]Point, pivot, d0, d1, n0, n1 Point, halfW, 
 			return
 		}
 		if join == JoinRound {
+			*left = append(*left, l0)
 			appendArcPoints(left, pivot, n0, n1, halfW, false, tol)
+			*left = append(*left, l1)
 			*right = append(*right, r0, pivot, r1)
 			return
 		}

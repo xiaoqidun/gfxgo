@@ -153,8 +153,15 @@ func (p Path) Transform(m Matrix) Path {
 	}
 	d := p.data
 	pts := make([]Point, len(d.points))
-	for i, pt := range d.points {
-		pts[i] = m.TransformPoint(pt)
+	if m.IsAffine() {
+		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
+		for i, pt := range d.points {
+			pts[i] = Point{X: m0*pt.X + m1*pt.Y + m2, Y: m3*pt.X + m4*pt.Y + m5}
+		}
+	} else {
+		for i, pt := range d.points {
+			pts[i] = m.TransformPoint(pt)
+		}
 	}
 	verbs := make([]Verb, len(d.verbs))
 	copy(verbs, d.verbs)
@@ -178,31 +185,46 @@ func (p Path) Flatten(tol float64) Path {
 	if tol <= 0 {
 		tol = DefaultTolerance
 	}
+	d := p.data
 	var b PathBuilder
+	b.grow(len(d.verbs)*2, len(d.points)*2)
 	var cur, start Point
-	for seg := range p.Segments() {
-		switch seg.Verb {
+	pi, wi := 0, 0
+	for _, v := range d.verbs {
+		switch v {
 		case VerbMove:
-			b.MoveTo(seg.P0)
-			cur, start = seg.P0, seg.P0
+			p0 := d.points[pi]
+			pi++
+			b.MoveTo(p0)
+			cur, start = p0, p0
 		case VerbLine:
-			b.LineTo(seg.P0)
-			cur = seg.P0
+			p0 := d.points[pi]
+			pi++
+			b.LineTo(p0)
+			cur = p0
 		case VerbQuad:
-			FlattenQuad(cur, seg.P0, seg.P1, tol, b.LineTo)
-			cur = seg.P1
+			p1, p2 := d.points[pi], d.points[pi+1]
+			pi += 2
+			FlattenQuad(cur, p1, p2, tol, b.LineTo)
+			cur = p2
 		case VerbCubic:
-			FlattenCubic(cur, seg.P0, seg.P1, seg.P2, tol, b.LineTo)
-			cur = seg.P2
+			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
+			pi += 3
+			FlattenCubic(cur, p1, p2, p3, tol, b.LineTo)
+			cur = p3
 		case VerbConic:
-			FlattenConic(cur, seg.P0, seg.P1, seg.Weight, tol, b.LineTo)
-			cur = seg.P1
+			p1, p2 := d.points[pi], d.points[pi+1]
+			w := d.weights[wi]
+			pi += 2
+			wi++
+			FlattenConic(cur, p1, p2, w, tol, b.LineTo)
+			cur = p2
 		case VerbClose:
 			b.Close()
 			cur = start
 		}
 	}
-	return b.Build()
+	return b.takePath()
 }
 
 // ToCurves 将路径中的有理二次弧转换为误差受控的三次贝塞尔段，供不支持Conic的格式消费
@@ -215,31 +237,46 @@ func (p Path) ToCurves(tol float64) Path {
 	if tol <= 0 {
 		tol = DefaultTolerance
 	}
+	d := p.data
 	var b PathBuilder
+	b.grow(len(d.verbs)+len(d.weights)*2, len(d.points)+len(d.weights)*4)
 	var cur, start Point
-	for seg := range p.Segments() {
-		switch seg.Verb {
+	pi, wi := 0, 0
+	for _, v := range d.verbs {
+		switch v {
 		case VerbMove:
-			b.MoveTo(seg.P0)
-			cur, start = seg.P0, seg.P0
+			p0 := d.points[pi]
+			pi++
+			b.MoveTo(p0)
+			cur, start = p0, p0
 		case VerbLine:
-			b.LineTo(seg.P0)
-			cur = seg.P0
+			p0 := d.points[pi]
+			pi++
+			b.LineTo(p0)
+			cur = p0
 		case VerbQuad:
-			b.QuadTo(seg.P0, seg.P1)
-			cur = seg.P1
+			p1, p2 := d.points[pi], d.points[pi+1]
+			pi += 2
+			b.QuadTo(p1, p2)
+			cur = p2
 		case VerbCubic:
-			b.CubicTo(seg.P0, seg.P1, seg.P2)
-			cur = seg.P2
+			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
+			pi += 3
+			b.CubicTo(p1, p2, p3)
+			cur = p3
 		case VerbConic:
-			ConicToCubics(cur, seg.P0, seg.P1, seg.Weight, tol, b.CubicTo)
-			cur = seg.P1
+			p1, p2 := d.points[pi], d.points[pi+1]
+			w := d.weights[wi]
+			pi += 2
+			wi++
+			ConicToCubics(cur, p1, p2, w, tol, b.CubicTo)
+			cur = p2
 		case VerbClose:
 			b.Close()
 			cur = start
 		}
 	}
-	return b.Build()
+	return b.takePath()
 }
 
 // Rect 判断路径是否为单个正面积轴对齐闭合矩形并返回其范围
@@ -352,50 +389,72 @@ func (p Path) ToSVG(precision int) string {
 		precision = 3
 	}
 	curves := p.ToCurves(math.Pow(10, -float64(precision)) * 0.5)
+	d := curves.data
 	var sb strings.Builder
-	sb.Grow(curves.Len() * 14)
+	sb.Grow(len(d.verbs) * 14)
+	var numBuf [64]byte
 	writeNum := func(v float64) {
-		if math.Abs(v) < 1e-12 {
-			v = 0
+		if math.Abs(v) < 1e-12 || v-v != 0 {
+			sb.WriteByte('0')
+			return
 		}
-		s := strconv.FormatFloat(v, 'f', precision, 64)
-		if strings.ContainsRune(s, '.') {
-			s = strings.TrimRight(s, "0")
-			s = strings.TrimRight(s, ".")
+		buf := strconv.AppendFloat(numBuf[:0], v, 'f', precision, 64)
+		dot := -1
+		for i, c := range buf {
+			if c == '.' {
+				dot = i
+				break
+			}
 		}
-		if s == "-0" {
-			s = "0"
+		if dot >= 0 {
+			end := len(buf)
+			for end > dot && buf[end-1] == '0' {
+				end--
+			}
+			if end == dot+1 {
+				end = dot
+			}
+			buf = buf[:end]
 		}
-		sb.WriteString(s)
+		if len(buf) == 2 && buf[0] == '-' && buf[1] == '0' {
+			sb.WriteByte('0')
+			return
+		}
+		sb.Write(buf)
 	}
 	writePt := func(pt Point) {
 		writeNum(pt.X)
 		sb.WriteByte(' ')
 		writeNum(pt.Y)
 	}
-	for seg := range curves.Segments() {
+	pi := 0
+	for _, v := range d.verbs {
 		if sb.Len() > 0 {
 			sb.WriteByte(' ')
 		}
-		switch seg.Verb {
+		switch v {
 		case VerbMove:
 			sb.WriteByte('M')
-			writePt(seg.P0)
+			writePt(d.points[pi])
+			pi++
 		case VerbLine:
 			sb.WriteByte('L')
-			writePt(seg.P0)
+			writePt(d.points[pi])
+			pi++
 		case VerbQuad:
 			sb.WriteByte('Q')
-			writePt(seg.P0)
+			writePt(d.points[pi])
 			sb.WriteByte(' ')
-			writePt(seg.P1)
+			writePt(d.points[pi+1])
+			pi += 2
 		case VerbCubic:
 			sb.WriteByte('C')
-			writePt(seg.P0)
+			writePt(d.points[pi])
 			sb.WriteByte(' ')
-			writePt(seg.P1)
+			writePt(d.points[pi+1])
 			sb.WriteByte(' ')
-			writePt(seg.P2)
+			writePt(d.points[pi+2])
+			pi += 3
 		case VerbClose:
 			sb.WriteByte('Z')
 		}
@@ -531,12 +590,12 @@ func (b *PathBuilder) AddRoundRect(r Rect, rx, ry float64) {
 	if r.Empty() {
 		return
 	}
-	rx = min(max(rx, 0), r.Width()*0.5)
-	ry = min(max(ry, 0), r.Height()*0.5)
-	if rx <= DefaultEpsilon || ry <= DefaultEpsilon {
+	if !(rx > DefaultEpsilon && rx-rx == 0) || !(ry > DefaultEpsilon && ry-ry == 0) {
 		b.AddRect(r)
 		return
 	}
+	rx = min(rx, r.Width()*0.5)
+	ry = min(ry, r.Height()*0.5)
 	w := math.Sqrt2 * 0.5
 	b.MoveTo(Point{X: r.Min.X + rx, Y: r.Min.Y})
 	b.LineTo(Point{X: r.Max.X - rx, Y: r.Min.Y})
@@ -559,7 +618,7 @@ func (b *PathBuilder) AddCircle(center Point, radius float64) {
 // AddEllipse 追加由四段精确有理二次弧构成的闭合椭圆
 // 入参: center 中心, rx X半径, ry Y半径
 func (b *PathBuilder) AddEllipse(center Point, rx, ry float64) {
-	if !center.Finite() || rx <= DefaultEpsilon || ry <= DefaultEpsilon {
+	if !center.Finite() || !(rx > DefaultEpsilon && rx-rx == 0) || !(ry > DefaultEpsilon && ry-ry == 0) {
 		return
 	}
 	w := math.Sqrt2 * 0.5
@@ -580,18 +639,27 @@ func (b *PathBuilder) AddPath(p Path, m Matrix) {
 	if !m.IsZero() && !m.IsIdentity() {
 		p = p.Transform(m)
 	}
-	for seg := range p.Segments() {
-		switch seg.Verb {
+	d := p.data
+	b.grow(len(b.verbs)+len(d.verbs), len(b.points)+len(d.points))
+	pi, wi := 0, 0
+	for _, v := range d.verbs {
+		switch v {
 		case VerbMove:
-			b.MoveTo(seg.P0)
+			b.MoveTo(d.points[pi])
+			pi++
 		case VerbLine:
-			b.LineTo(seg.P0)
+			b.LineTo(d.points[pi])
+			pi++
 		case VerbQuad:
-			b.QuadTo(seg.P0, seg.P1)
+			b.QuadTo(d.points[pi], d.points[pi+1])
+			pi += 2
 		case VerbCubic:
-			b.CubicTo(seg.P0, seg.P1, seg.P2)
+			b.CubicTo(d.points[pi], d.points[pi+1], d.points[pi+2])
+			pi += 3
 		case VerbConic:
-			b.ConicTo(seg.P0, seg.P1, seg.Weight)
+			b.ConicTo(d.points[pi], d.points[pi+1], d.weights[wi])
+			pi += 2
+			wi++
 		case VerbClose:
 			b.Close()
 		}
@@ -801,7 +869,7 @@ func ParseSVGPath(d string) (Path, error) {
 		}
 		prevCmd = cmd
 	}
-	return b.Build(), nil
+	return b.takePath(), nil
 }
 
 // grow 预扩容内部指令与顶点缓冲以减少批量构造路径时的切片重分配
@@ -842,20 +910,6 @@ func (b *PathBuilder) takePath() Path {
 func computePathBounds(d *pathData) Rect {
 	var r Rect
 	hasBounds := false
-	addRect := func(sub Rect) {
-		if !hasBounds {
-			r, hasBounds = sub, true
-			return
-		}
-		r = r.Union(sub)
-	}
-	addPoint := func(pt Point) {
-		if !hasBounds {
-			r, hasBounds = Rect{Min: pt, Max: pt}, true
-			return
-		}
-		r = r.UnionPoint(pt)
-	}
 	var cur, start Point
 	pi, wi := 0, 0
 	for _, v := range d.verbs {
@@ -864,28 +918,51 @@ func computePathBounds(d *pathData) Rect {
 			cur = d.points[pi]
 			start = cur
 			pi++
-			addPoint(cur)
+			if !hasBounds {
+				r, hasBounds = Rect{Min: cur, Max: cur}, true
+			} else {
+				r = r.UnionPoint(cur)
+			}
 		case VerbLine:
 			next := d.points[pi]
 			pi++
-			addPoint(next)
+			if !hasBounds {
+				r, hasBounds = Rect{Min: next, Max: next}, true
+			} else {
+				r = r.UnionPoint(next)
+			}
 			cur = next
 		case VerbQuad:
 			p1, p2 := d.points[pi], d.points[pi+1]
 			pi += 2
-			addRect(QuadBounds(cur, p1, p2))
+			sub := QuadBounds(cur, p1, p2)
+			if !hasBounds {
+				r, hasBounds = sub, true
+			} else {
+				r = r.Union(sub)
+			}
 			cur = p2
 		case VerbCubic:
 			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
 			pi += 3
-			addRect(CubicBounds(cur, p1, p2, p3))
+			sub := CubicBounds(cur, p1, p2, p3)
+			if !hasBounds {
+				r, hasBounds = sub, true
+			} else {
+				r = r.Union(sub)
+			}
 			cur = p3
 		case VerbConic:
 			p1, p2 := d.points[pi], d.points[pi+1]
 			w := d.weights[wi]
 			pi += 2
 			wi++
-			addRect(ConicBounds(cur, p1, p2, w))
+			sub := ConicBounds(cur, p1, p2, w)
+			if !hasBounds {
+				r, hasBounds = sub, true
+			} else {
+				r = r.Union(sub)
+			}
 			cur = p2
 		case VerbClose:
 			cur = start
@@ -902,18 +979,22 @@ func pathRectTransformed(p Path, m Matrix) (Rect, bool) {
 		return Rect{}, false
 	}
 	ident := m.IsIdentity()
+	m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
 	var pts [5]Point
 	n := 0
 	closed := false
-	for seg := range p.Segments() {
-		switch seg.Verb {
+	d := p.data
+	pi := 0
+	for _, v := range d.verbs {
+		switch v {
 		case VerbMove:
 			if n != 0 {
 				return Rect{}, false
 			}
-			pt := seg.P0
+			pt := d.points[pi]
+			pi++
 			if !ident {
-				pt = m.TransformPoint(pt)
+				pt = Point{X: m0*pt.X + m1*pt.Y + m2, Y: m3*pt.X + m4*pt.Y + m5}
 			}
 			if !pt.Finite() {
 				return Rect{}, false
@@ -924,9 +1005,10 @@ func pathRectTransformed(p Path, m Matrix) (Rect, bool) {
 			if closed || n == 0 || n >= 5 {
 				return Rect{}, false
 			}
-			pt := seg.P0
+			pt := d.points[pi]
+			pi++
 			if !ident {
-				pt = m.TransformPoint(pt)
+				pt = Point{X: m0*pt.X + m1*pt.Y + m2, Y: m3*pt.X + m4*pt.Y + m5}
 			}
 			if !pt.Finite() {
 				return Rect{}, false
@@ -1055,7 +1137,7 @@ func (p Path) linearContours() ([][]Point, bool) {
 func rectPath(r Rect) Path {
 	var b PathBuilder
 	b.AddRect(r)
-	return b.Build()
+	return b.takePath()
 }
 
 // polygonPath 构造单个闭合多边形路径
@@ -1066,12 +1148,13 @@ func polygonPath(pts []Point) Path {
 		return Path{}
 	}
 	var b PathBuilder
+	b.grow(len(pts)+1, len(pts))
 	b.MoveTo(pts[0])
 	for _, pt := range pts[1:] {
 		b.LineTo(pt)
 	}
 	b.Close()
-	return b.Build()
+	return b.takePath()
 }
 
 // skipSpace 跳过空白与逗号分隔符

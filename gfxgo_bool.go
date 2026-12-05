@@ -134,7 +134,7 @@ func Combine(left, right Path, op BoolOp, tol float64) (Path, error) {
 			var b PathBuilder
 			b.AddPath(ls, Identity())
 			b.AddPath(rs, Identity())
-			return b.Build(), nil
+			return b.takePath(), nil
 		}
 	}
 	if op == BoolIntersect {
@@ -622,7 +622,7 @@ func makeAtomicKey(u, v quantPt) atomicEdgeKey {
 func segmentsWinding(segs []polySeg, p Point) int {
 	winding := 0
 	for _, s := range segs {
-		if p.Y < s.minY || p.Y > s.maxY || s.a.Y == s.b.Y {
+		if p.Y < s.minY || p.Y > s.maxY || p.X > s.maxX || s.a.Y == s.b.Y {
 			continue
 		}
 		if s.a.Y <= p.Y {
@@ -697,7 +697,7 @@ func stitchDirectedEdges(edges []directedEdge) Path {
 			out.Close()
 		}
 	}
-	return out.Build()
+	return out.takePath()
 }
 
 // simplifyCollinearLoop 合并闭合轮廓中连续共线的多余中间顶点
@@ -753,7 +753,7 @@ func clipLinearPathByConvex(subject Path, window []Point, tol float64) (Path, bo
 	if count == 0 {
 		return Path{}, true
 	}
-	res, err := Simplify(b.Build(), FillNonZero, tol)
+	res, err := Simplify(b.takePath(), FillNonZero, tol)
 	if err != nil {
 		return Path{}, false
 	}

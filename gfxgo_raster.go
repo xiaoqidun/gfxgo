@@ -337,8 +337,7 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 		r.addScanlineSeg(ey0, fx0, fx1, int32(fy1-fy0)*dir)
 		return
 	}
-	totalDY := float64(fy1 - fy0)
-	totalDX := float64(fx1 - fx0)
+	dxPerY := float64(fx1-fx0) / float64(fy1-fy0)
 	curX := fx0
 	curY := fy0
 	for row := ey0; row <= ey1; row++ {
@@ -350,7 +349,7 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 		if nextY == fy1 {
 			nextX = fx1
 		} else {
-			nextX = fx0 + fastRoundInt64(totalDX*float64(nextY-fy0)/totalDY)
+			nextX = fx0 + fastRoundInt64(dxPerY*float64(nextY-fy0))
 		}
 		r.addScanlineSeg(row, curX, nextX, int32(nextY-curY)*dir)
 		curX = nextX
@@ -401,44 +400,78 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 		r.addCell(row, ex0, cover, cover*(rx0+rx1))
 		return
 	}
-	step := int32(1)
-	if fx1 < fx0 {
-		step = -1
-	}
-	totalDX := float64(fx1 - fx0)
-	totalCov := float64(cover)
+	covPerX := float64(cover) / float64(fx1-fx0)
 	curX := fx0
 	curCov := int32(0)
-	for x := ex0; ; x += step {
-		var nextX int64
-		if x == ex1 {
-			nextX = fx1
-		} else if step > 0 {
-			nextX = int64(x+1) << aaShift
-		} else {
-			nextX = int64(x) << aaShift
+	if fx0 < fx1 {
+		if fx0 < 0 {
+			leftCov := int32(fastRoundInt64(covPerX * float64(-fx0)))
+			if leftCov != 0 {
+				r.addCell(row, 0, leftCov, 0)
+			}
+			curX = 0
+			curCov = leftCov
+			ex0 = 0
 		}
+		endEx := ex1
+		if endEx >= w {
+			endEx = w - 1
+		}
+		for x := ex0; x <= endEx; x++ {
+			var nextX int64
+			var segCov int32
+			if x == ex1 {
+				nextX = fx1
+				segCov = cover - curCov
+			} else {
+				nextX = int64(x+1) << aaShift
+				targetCov := int32(fastRoundInt64(covPerX * float64(nextX-fx0)))
+				segCov = targetCov - curCov
+				curCov = targetCov
+			}
+			if segCov != 0 {
+				base := int64(x) << aaShift
+				rx0 := int32(curX - base)
+				rx1 := int32(nextX - base)
+				r.addCell(row, x, segCov, segCov*(rx0+rx1))
+			}
+			curX = nextX
+		}
+		return
+	}
+	if fx0 >= maxFX {
+		curX = maxFX
+		curCov = int32(fastRoundInt64(covPerX * float64(maxFX-fx0)))
+		ex0 = w - 1
+	}
+	endEx := ex1
+	if endEx < 0 {
+		endEx = 0
+	}
+	for x := ex0; x >= endEx; x-- {
+		var nextX int64
 		var segCov int32
 		if x == ex1 {
+			nextX = fx1
 			segCov = cover - curCov
 		} else {
-			targetCov := int32(fastRoundInt64(totalCov * float64(nextX-fx0) / totalDX))
+			nextX = int64(x) << aaShift
+			targetCov := int32(fastRoundInt64(covPerX * float64(nextX-fx0)))
 			segCov = targetCov - curCov
 			curCov = targetCov
 		}
 		if segCov != 0 {
-			if x < 0 {
-				r.addCell(row, 0, segCov, 0)
-			} else if x < w {
-				rx0 := int32(curX - (int64(x) << aaShift))
-				rx1 := int32(nextX - (int64(x) << aaShift))
-				r.addCell(row, x, segCov, segCov*(rx0+rx1))
-			}
-		}
-		if x == ex1 {
-			break
+			base := int64(x) << aaShift
+			rx0 := int32(curX - base)
+			rx1 := int32(nextX - base)
+			r.addCell(row, x, segCov, segCov*(rx0+rx1))
 		}
 		curX = nextX
+	}
+	if fx1 < 0 {
+		if rem := cover - curCov; rem != 0 {
+			r.addCell(row, 0, rem, 0)
+		}
 	}
 }
 
@@ -493,24 +526,29 @@ func (r *analyticRasterizer) sweep(rule FillRule, emit func(y, x0, x1 int, cov u
 				i++
 			}
 			area := (cover << (aaShift + 1)) + (cellCov << (aaShift + 1)) - cellArea
-			if a := calcCoverage(area, rule); a > 0 && x >= 0 && x < w {
-				emit(y, minX+x, minX+x+1, a)
-			}
+			a := calcCoverage(area, rule)
 			cover += cellCov
+			spanEnd := w
 			if i < n {
-				nextX := int(rc[i].x)
-				if nextX > w {
-					nextX = w
+				if nx := int(rc[i].x); nx < spanEnd {
+					spanEnd = nx
 				}
-				if spanStart := x + 1; spanStart < nextX {
-					if a := calcCoverage(cover<<(aaShift+1), rule); a > 0 {
-						emit(y, minX+spanStart, minX+nextX, a)
+			}
+			spanStart := x + 1
+			if spanStart < spanEnd {
+				spanA := calcCoverage(cover<<(aaShift+1), rule)
+				if a > 0 && x >= 0 && x < w {
+					if a == spanA {
+						emit(y, minX+x, minX+spanEnd, a)
+						continue
 					}
+					emit(y, minX+x, minX+x+1, a)
 				}
-			} else if spanStart := x + 1; spanStart < w {
-				if a := calcCoverage(cover<<(aaShift+1), rule); a > 0 {
-					emit(y, minX+spanStart, minX+w, a)
+				if spanA > 0 {
+					emit(y, minX+spanStart, minX+spanEnd, spanA)
 				}
+			} else if a > 0 && x >= 0 && x < w {
+				emit(y, minX+x, minX+x+1, a)
 			}
 		}
 	}
@@ -562,10 +600,10 @@ func fastRoundInt64(v float64) int64 {
 // 入参: area 累计面积（满像素对应2*256*256=131072）, rule 填充规则
 // 返回: uint8 抗锯齿覆盖率
 func calcCoverage(area int32, rule FillRule) uint8 {
-	cov := area >> (aaShift + 1)
-	if cov < 0 {
-		cov = -cov
+	if area < 0 {
+		area = -area
 	}
+	cov := area >> (aaShift + 1)
 	if rule == FillEvenOdd {
 		cov &= 511
 		if cov > 256 {

@@ -167,9 +167,9 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 					s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = sr, sg, sb, 255
 				} else if sa > 0 {
 					a := uint32(sa)
-					s.Data[dOff] = uint8((uint32(sr)*a + 127) / 255)
-					s.Data[dOff+1] = uint8((uint32(sg)*a + 127) / 255)
-					s.Data[dOff+2] = uint8((uint32(sb)*a + 127) / 255)
+					s.Data[dOff] = uint8(div255(uint32(sr) * a))
+					s.Data[dOff+1] = uint8(div255(uint32(sg) * a))
+					s.Data[dOff+2] = uint8(div255(uint32(sb) * a))
 					s.Data[dOff+3] = sa
 				}
 				sOff += 4
@@ -202,19 +202,49 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 			}
 		}
 		return s, nil
-	case *image.RGBA64, *image.NRGBA64:
+	case *image.RGBA64:
 		s, err := NewSurface(w, h, PixelRGBA16Premul, space)
 		if err != nil {
 			return nil, err
 		}
 		for y := range h {
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			dOff := y * s.Stride
-			for x := range w {
-				r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-				binary.LittleEndian.PutUint16(s.Data[dOff:], uint16(r))
-				binary.LittleEndian.PutUint16(s.Data[dOff+2:], uint16(g))
-				binary.LittleEndian.PutUint16(s.Data[dOff+4:], uint16(bl))
-				binary.LittleEndian.PutUint16(s.Data[dOff+6:], uint16(a))
+			for range w {
+				binary.LittleEndian.PutUint16(s.Data[dOff:], binary.BigEndian.Uint16(src.Pix[sOff:]))
+				binary.LittleEndian.PutUint16(s.Data[dOff+2:], binary.BigEndian.Uint16(src.Pix[sOff+2:]))
+				binary.LittleEndian.PutUint16(s.Data[dOff+4:], binary.BigEndian.Uint16(src.Pix[sOff+4:]))
+				binary.LittleEndian.PutUint16(s.Data[dOff+6:], binary.BigEndian.Uint16(src.Pix[sOff+6:]))
+				sOff += 8
+				dOff += 8
+			}
+		}
+		return s, nil
+	case *image.NRGBA64:
+		s, err := NewSurface(w, h, PixelRGBA16Premul, space)
+		if err != nil {
+			return nil, err
+		}
+		for y := range h {
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := y * s.Stride
+			for range w {
+				r := uint32(binary.BigEndian.Uint16(src.Pix[sOff:]))
+				g := uint32(binary.BigEndian.Uint16(src.Pix[sOff+2:]))
+				bl := uint32(binary.BigEndian.Uint16(src.Pix[sOff+4:]))
+				a := uint32(binary.BigEndian.Uint16(src.Pix[sOff+6:]))
+				if a == 65535 {
+					binary.LittleEndian.PutUint16(s.Data[dOff:], uint16(r))
+					binary.LittleEndian.PutUint16(s.Data[dOff+2:], uint16(g))
+					binary.LittleEndian.PutUint16(s.Data[dOff+4:], uint16(bl))
+					binary.LittleEndian.PutUint16(s.Data[dOff+6:], 65535)
+				} else if a > 0 {
+					binary.LittleEndian.PutUint16(s.Data[dOff:], uint16((r*a+32767)/65535))
+					binary.LittleEndian.PutUint16(s.Data[dOff+2:], uint16((g*a+32767)/65535))
+					binary.LittleEndian.PutUint16(s.Data[dOff+4:], uint16((bl*a+32767)/65535))
+					binary.LittleEndian.PutUint16(s.Data[dOff+6:], uint16(a))
+				}
+				sOff += 8
 				dOff += 8
 			}
 		}
@@ -255,16 +285,17 @@ func (s *Surface) Clear(c Color) {
 	switch s.Format {
 	case PixelRGBA8Premul, PixelBGRA8Premul:
 		px := c.ToRGBA8()
-		var p0, p1, p2, p3 uint8
+		var v uint32
 		if s.Format == PixelBGRA8Premul {
-			p0, p1, p2, p3 = px.B, px.G, px.R, px.A
+			v = uint32(px.B) | uint32(px.G)<<8 | uint32(px.R)<<16 | uint32(px.A)<<24
 		} else {
-			p0, p1, p2, p3 = px.R, px.G, px.B, px.A
+			v = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
 		}
 		rowBytes := s.Width * 4
 		first := s.Data[:rowBytes]
-		for i := 0; i < rowBytes; i += 4 {
-			first[i], first[i+1], first[i+2], first[i+3] = p0, p1, p2, p3
+		binary.LittleEndian.PutUint32(first[0:], v)
+		for filled := 4; filled < rowBytes; filled <<= 1 {
+			copy(first[filled:rowBytes], first[:filled])
 		}
 		for y := 1; y < s.Height; y++ {
 			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
@@ -273,11 +304,12 @@ func (s *Surface) Clear(c Color) {
 		px := c.ToRGBA64()
 		rowBytes := s.Width * 8
 		first := s.Data[:rowBytes]
-		for i := 0; i < rowBytes; i += 8 {
-			binary.LittleEndian.PutUint16(first[i:], px.R)
-			binary.LittleEndian.PutUint16(first[i+2:], px.G)
-			binary.LittleEndian.PutUint16(first[i+4:], px.B)
-			binary.LittleEndian.PutUint16(first[i+6:], px.A)
+		binary.LittleEndian.PutUint16(first[0:], px.R)
+		binary.LittleEndian.PutUint16(first[2:], px.G)
+		binary.LittleEndian.PutUint16(first[4:], px.B)
+		binary.LittleEndian.PutUint16(first[6:], px.A)
+		for filled := 8; filled < rowBytes; filled <<= 1 {
+			copy(first[filled:rowBytes], first[:filled])
 		}
 		for y := 1; y < s.Height; y++ {
 			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
@@ -286,40 +318,45 @@ func (s *Surface) Clear(c Color) {
 		pm := c.Premul()
 		rowBytes := s.Width * 16
 		first := s.Data[:rowBytes]
-		r, g, b, a := math.Float32bits(pm.R), math.Float32bits(pm.G), math.Float32bits(pm.B), math.Float32bits(pm.A)
-		for i := 0; i < rowBytes; i += 16 {
-			binary.LittleEndian.PutUint32(first[i:], r)
-			binary.LittleEndian.PutUint32(first[i+4:], g)
-			binary.LittleEndian.PutUint32(first[i+8:], b)
-			binary.LittleEndian.PutUint32(first[i+12:], a)
+		binary.LittleEndian.PutUint32(first[0:], math.Float32bits(pm.R))
+		binary.LittleEndian.PutUint32(first[4:], math.Float32bits(pm.G))
+		binary.LittleEndian.PutUint32(first[8:], math.Float32bits(pm.B))
+		binary.LittleEndian.PutUint32(first[12:], math.Float32bits(pm.A))
+		for filled := 16; filled < rowBytes; filled <<= 1 {
+			copy(first[filled:rowBytes], first[:filled])
 		}
 		for y := 1; y < s.Height; y++ {
 			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
 		}
 	case PixelAlpha8:
 		a := clampByte(float64(c.A) * 255.0)
-		for y := range s.Height {
-			row := s.Data[y*s.Stride : y*s.Stride+s.Width]
-			for x := range row {
-				row[x] = a
-			}
+		first := s.Data[:s.Width]
+		first[0] = a
+		for filled := 1; filled < s.Width; filled <<= 1 {
+			copy(first[filled:s.Width], first[:filled])
+		}
+		for y := 1; y < s.Height; y++ {
+			copy(s.Data[y*s.Stride:y*s.Stride+s.Width], first)
 		}
 	case PixelGray8:
 		pm := c.Premul()
 		g := clampByte((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 255.0)
-		for y := range s.Height {
-			row := s.Data[y*s.Stride : y*s.Stride+s.Width]
-			for x := range row {
-				row[x] = g
-			}
+		first := s.Data[:s.Width]
+		first[0] = g
+		for filled := 1; filled < s.Width; filled <<= 1 {
+			copy(first[filled:s.Width], first[:filled])
+		}
+		for y := 1; y < s.Height; y++ {
+			copy(s.Data[y*s.Stride:y*s.Stride+s.Width], first)
 		}
 	case PixelGray16:
 		pm := c.Premul()
 		g := clampUint16((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 65535.0)
 		rowBytes := s.Width * 2
 		first := s.Data[:rowBytes]
-		for i := 0; i < rowBytes; i += 2 {
-			binary.LittleEndian.PutUint16(first[i:], g)
+		binary.LittleEndian.PutUint16(first[0:], g)
+		for filled := 2; filled < rowBytes; filled <<= 1 {
+			copy(first[filled:rowBytes], first[:filled])
 		}
 		for y := 1; y < s.Height; y++ {
 			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
@@ -361,6 +398,17 @@ func (s *Surface) ToImage() image.Image {
 				out.Pix[dOff+6], out.Pix[dOff+7] = uint8(a>>8), uint8(a)
 				sOff += 8
 				dOff += 8
+			}
+		}
+		return out
+	}
+	if s.Format == PixelBGRA8Premul {
+		out := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
+		for y := range s.Height {
+			sRow := s.Data[y*s.Stride:]
+			dRow := out.Pix[y*out.Stride:]
+			for x := 0; x < s.Width*4; x += 4 {
+				dRow[x], dRow[x+1], dRow[x+2], dRow[x+3] = sRow[x+2], sRow[x+1], sRow[x], sRow[x+3]
 			}
 		}
 		return out

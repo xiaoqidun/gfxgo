@@ -104,20 +104,14 @@ func (t *shapeTracker) record(x, y int, shape float32) {
 
 // renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至当前瓦片区域
 // 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, tileRect 瓦片矩形
-// 返回: *Surface 与瓦片同尺寸的蒙版表面, int64 记账内存字节数, error 预算或渲染错误
-func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectangle) (*Surface, int64, error) {
+// 返回: *Surface 与瓦片同尺寸的蒙版表面, *tileRGBABuf 若来自复用池则返回缓冲指针, int64 记账内存字节数, error 预算或渲染错误
+func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectangle) (*Surface, *tileRGBABuf, int64, error) {
 	if mask == nil || (mask.Scene == nil && mask.Surface == nil) {
-		return nil, 0, nil
+		return nil, nil, 0, nil
 	}
-	w, h := tileRect.Dx(), tileRect.Dy()
-	memBytes := int64(w) * int64(h) * 4
-	if err := b.addMemory(memBytes); err != nil {
-		return nil, 0, err
-	}
-	surf, err := NewSurface(w, h, PixelRGBA8Premul, SRGB())
+	surf, ownBuf, memBytes, err := allocTileOffscreen(b, tileRect, PixelRGBA8Premul, SRGB())
 	if err != nil {
-		b.releaseMemory(memBytes)
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	if mask.Backdrop.A > 0 {
 		surf.Clear(mask.Backdrop)
@@ -125,14 +119,17 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 	if mask.Scene != nil {
 		m := Translate(-float64(tileRect.Min.X), -float64(tileRect.Min.Y)).Mul(mat.Mul(normalizeMatrix(mask.Matrix)))
 		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+			if ownBuf != nil {
+				tileRGBAPool.Put(ownBuf)
+			}
 			b.releaseMemory(memBytes)
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
-		return surf, memBytes, nil
+		return surf, ownBuf, memBytes, nil
 	}
 	src := mask.Surface
 	if !src.valid() {
-		return surf, memBytes, nil
+		return surf, ownBuf, memBytes, nil
 	}
 	bounds := mask.Bounds
 	if bounds.Empty() {
@@ -141,7 +138,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 	totalMat := mat.Mul(normalizeMatrix(mask.Matrix))
 	inv, ok := totalMat.Invert()
 	if !ok {
-		return surf, memBytes, nil
+		return surf, ownBuf, memBytes, nil
 	}
 	sxToPix := float64(src.Width) / bounds.Width()
 	syToPix := float64(src.Height) / bounds.Height()
@@ -163,7 +160,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 			writeBlendedPremulPixelInSpace(surf, x-tileRect.Min.X, dy, pm, src.Space, 255, BlendNormal)
 		}
 	}
-	return surf, memBytes, nil
+	return surf, ownBuf, memBytes, nil
 }
 
 // applyBackdropFilter 截取父表面背景区域执行背景滤镜并按图层裁剪与蒙版写回父表面
@@ -201,6 +198,108 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 		if opByte == 0 {
 			return
 		}
+		if clipMask == nil {
+			n := clipRect.Dx() * 4
+			if n <= 0 {
+				return
+			}
+			const mask64 = uint64(0x00FF00FF00FF00FF)
+			const bias64 = uint64(0x0080008000800080)
+			srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
+			dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
+			if opByte == 255 {
+				for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+					sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
+					dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
+					_ = sPix[n-1]
+					_ = dPix[n-1]
+					i := 0
+					for ; i+8 <= n; i += 8 {
+						s64 := binary.LittleEndian.Uint64(sPix[i:])
+						if s64 == 0 {
+							continue
+						}
+						if s64&0xFF000000FF000000 == 0xFF000000FF000000 {
+							binary.LittleEndian.PutUint64(dPix[i:], s64)
+							continue
+						}
+						s0 := uint32(s64)
+						s1 := uint32(s64 >> 32)
+						if s0 == s1 {
+							sa := s0 >> 24
+							if sa == 0 {
+								continue
+							}
+							sr, sg, sb := s0&0xFF, (s0>>8)&0xFF, (s0>>16)&0xFF
+							if sr <= sa && sg <= sa && sb <= sa {
+								inv64 := uint64(255 - sa)
+								srcRB := uint64(sr | sb<<16)
+								srcGA := uint64(sg | sa<<16)
+								srcRB64 := srcRB | srcRB<<32
+								srcGA64 := srcGA | srcGA<<32
+								d := binary.LittleEndian.Uint64(dPix[i:])
+								rb := (d&mask64)*inv64 + bias64
+								rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
+								ga := ((d>>8)&mask64)*inv64 + bias64
+								ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
+								binary.LittleEndian.PutUint64(dPix[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
+								continue
+							}
+						}
+						blendPackedPremulRGBA8(dPix[i:], s0, 255)
+						blendPackedPremulRGBA8(dPix[i+4:], s1, 255)
+					}
+					if i < n {
+						blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), 255)
+					}
+				}
+				return
+			}
+			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+				sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
+				dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
+				_ = sPix[n-1]
+				_ = dPix[n-1]
+				i := 0
+				for ; i+8 <= n; i += 8 {
+					s64 := binary.LittleEndian.Uint64(sPix[i:])
+					if s64 == 0 {
+						continue
+					}
+					s0 := uint32(s64)
+					s1 := uint32(s64 >> 32)
+					if s0 == s1 {
+						psa := div255((s0 >> 24) * opByte)
+						if psa == 0 {
+							continue
+						}
+						psr := div255((s0 & 0xFF) * opByte)
+						psg := div255(((s0 >> 8) & 0xFF) * opByte)
+						psb := div255(((s0 >> 16) & 0xFF) * opByte)
+						if psr <= psa && psg <= psa && psb <= psa {
+							inv64 := uint64(255 - psa)
+							srcRB := uint64(psr | psb<<16)
+							srcGA := uint64(psg | psa<<16)
+							srcRB64 := srcRB | srcRB<<32
+							srcGA64 := srcGA | srcGA<<32
+							d := binary.LittleEndian.Uint64(dPix[i:])
+							rb := (d&mask64)*inv64 + bias64
+							rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
+							ga := ((d>>8)&mask64)*inv64 + bias64
+							ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
+							binary.LittleEndian.PutUint64(dPix[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
+							continue
+						}
+					}
+					blendPackedPremulRGBA8(dPix[i:], s0, opByte)
+					blendPackedPremulRGBA8(dPix[i+4:], s1, opByte)
+				}
+				if i < n {
+					blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), opByte)
+				}
+			}
+			return
+		}
 		for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
 			sy := y - srcOrigin.Y
 			dy := y - dstOrigin.Y
@@ -209,16 +308,13 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 			mRow := (y - tileRect.Min.Y) * tw
 			for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
 				so := (x - srcOrigin.X) * 4
-				sa := sRow[so+3]
-				if sa == 0 {
+				s := binary.LittleEndian.Uint32(sRow[so:])
+				if s>>24 == 0 {
 					continue
 				}
-				cov := uint32(255)
-				if clipMask != nil {
-					cov = uint32(clipMask[mRow+(x-tileRect.Min.X)])
-					if cov == 0 {
-						continue
-					}
+				cov := uint32(clipMask[mRow+(x-tileRect.Min.X)])
+				if cov == 0 {
+					continue
 				}
 				scale := opByte
 				if cov < 255 {
@@ -227,51 +323,7 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 						continue
 					}
 				}
-				sr, sg, sb := uint32(sRow[so]), uint32(sRow[so+1]), uint32(sRow[so+2])
-				do := (x - dstOrigin.X) * 4
-				if scale == 255 {
-					if sa == 255 {
-						dRow[do], dRow[do+1], dRow[do+2], dRow[do+3] = uint8(sr), uint8(sg), uint8(sb), 255
-						continue
-					}
-					a := uint32(sa)
-					inv := 255 - a
-					if sr <= a && sg <= a && sb <= a {
-						d := binary.LittleEndian.Uint32(dRow[do:])
-						rb := (d&0x00FF00FF)*inv + 0x00800080
-						rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-						ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
-						ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-						binary.LittleEndian.PutUint32(dRow[do:], ((sr|sb<<16)+rb)|(((sg|a<<16)+ga)<<8))
-						continue
-					}
-					dRow[do] = uint8(min(255, sr+div255(uint32(dRow[do])*inv)))
-					dRow[do+1] = uint8(min(255, sg+div255(uint32(dRow[do+1])*inv)))
-					dRow[do+2] = uint8(min(255, sb+div255(uint32(dRow[do+2])*inv)))
-					dRow[do+3] = uint8(min(255, a+div255(uint32(dRow[do+3])*inv)))
-					continue
-				}
-				psa := div255(uint32(sa) * scale)
-				if psa == 0 {
-					continue
-				}
-				psr := div255(sr * scale)
-				psg := div255(sg * scale)
-				psb := div255(sb * scale)
-				inv := 255 - psa
-				if psr <= psa && psg <= psa && psb <= psa {
-					d := binary.LittleEndian.Uint32(dRow[do:])
-					rb := (d&0x00FF00FF)*inv + 0x00800080
-					rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-					ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
-					ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-					binary.LittleEndian.PutUint32(dRow[do:], ((psr|psb<<16)+rb)|(((psg|psa<<16)+ga)<<8))
-					continue
-				}
-				dRow[do] = uint8(min(255, psr+div255(uint32(dRow[do])*inv)))
-				dRow[do+1] = uint8(min(255, psg+div255(uint32(dRow[do+1])*inv)))
-				dRow[do+2] = uint8(min(255, psb+div255(uint32(dRow[do+2])*inv)))
-				dRow[do+3] = uint8(min(255, psa+div255(uint32(dRow[do+3])*inv)))
+				blendPackedPremulRGBA8(dRow[(x-dstOrigin.X)*4:], s, scale)
 			}
 		}
 		return
@@ -306,6 +358,58 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 			writeBlendedPremulPixelInSpace(dst, x-dstOrigin.X, dy, pm, src.Space, cov, mode)
 		}
 	}
+}
+
+// blendPackedPremulRGBA8 将打包小端预乘RGBA8像素按缩放因子scale[1..255]无除法SWAR合成至目标像素
+// 入参: dst 目标四字节起始切片, s 打包源预乘像素, scale 缩放因子[1..255]
+func blendPackedPremulRGBA8(dst []byte, s, scale uint32) {
+	sa := s >> 24
+	if sa == 0 {
+		return
+	}
+	sr, sg, sb := s&0xFF, (s>>8)&0xFF, (s>>16)&0xFF
+	if scale == 255 {
+		if sa == 255 {
+			binary.LittleEndian.PutUint32(dst, s)
+			return
+		}
+		inv := 255 - sa
+		if sr <= sa && sg <= sa && sb <= sa {
+			d := binary.LittleEndian.Uint32(dst)
+			rb := (d&0x00FF00FF)*inv + 0x00800080
+			rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+			ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			binary.LittleEndian.PutUint32(dst, ((sr|sb<<16)+rb)|(((sg|sa<<16)+ga)<<8))
+			return
+		}
+		dst[0] = uint8(min(255, sr+div255(uint32(dst[0])*inv)))
+		dst[1] = uint8(min(255, sg+div255(uint32(dst[1])*inv)))
+		dst[2] = uint8(min(255, sb+div255(uint32(dst[2])*inv)))
+		dst[3] = uint8(min(255, sa+div255(uint32(dst[3])*inv)))
+		return
+	}
+	psa := div255(sa * scale)
+	if psa == 0 {
+		return
+	}
+	psr := div255(sr * scale)
+	psg := div255(sg * scale)
+	psb := div255(sb * scale)
+	inv := 255 - psa
+	if psr <= psa && psg <= psa && psb <= psa {
+		d := binary.LittleEndian.Uint32(dst)
+		rb := (d&0x00FF00FF)*inv + 0x00800080
+		rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+		ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+		ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+		binary.LittleEndian.PutUint32(dst, ((psr|psb<<16)+rb)|(((psg|psa<<16)+ga)<<8))
+		return
+	}
+	dst[0] = uint8(min(255, psr+div255(uint32(dst[0])*inv)))
+	dst[1] = uint8(min(255, psg+div255(uint32(dst[1])*inv)))
+	dst[2] = uint8(min(255, psb+div255(uint32(dst[2])*inv)))
+	dst[3] = uint8(min(255, psa+div255(uint32(dst[3])*inv)))
 }
 
 // copySurfaceRegion 将源表面指定设备矩形区域内的预乘像素复制到目标表面

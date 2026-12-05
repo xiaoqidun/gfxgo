@@ -297,7 +297,8 @@ func (cs ColorSpace) ToLinear(c Color) Color {
 		return c
 	}
 	if cs.Transform != nil {
-		if rgb, err := cs.Transform.ToLinearSRGB([]float64{float64(c.R), float64(c.G), float64(c.B)}, IntentRelativeColorimetric); err == nil {
+		in := [3]float64{float64(c.R), float64(c.G), float64(c.B)}
+		if rgb, err := cs.Transform.ToLinearSRGB(in[:], IntentRelativeColorimetric); err == nil {
 			return Color{R: float32(rgb[0]), G: float32(rgb[1]), B: float32(rgb[2]), A: c.A}
 		}
 	}
@@ -531,7 +532,7 @@ func oklabToLinearSRGB(L, a, b float64) (float64, float64, float64) {
 // 入参: v 输入值
 // 返回: float32 裁剪结果
 func clampUnit32(v float32) float32 {
-	if v <= 0 || math.IsNaN(float64(v)) {
+	if !(v > 0) {
 		return 0
 	}
 	if v >= 1 {
@@ -544,7 +545,7 @@ func clampUnit32(v float32) float32 {
 // 入参: v 浮点值
 // 返回: uint8 八位整数
 func clampByte(v float64) uint8 {
-	if v <= 0 || math.IsNaN(v) {
+	if !(v > 0) {
 		return 0
 	}
 	if v >= 255 {
@@ -557,7 +558,7 @@ func clampByte(v float64) uint8 {
 // 入参: v 浮点值
 // 返回: uint16 十六位整数
 func clampUint16(v float64) uint16 {
-	if v <= 0 || math.IsNaN(v) {
+	if !(v > 0) {
 		return 0
 	}
 	if v >= 65535 {

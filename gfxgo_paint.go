@@ -341,12 +341,6 @@ func sampleGradientAt(kind PaintKind, g *GradientSpec, pt Point) (Color, bool) {
 	if g == nil {
 		return Transparent, false
 	}
-	fallback := func() (Color, bool) {
-		if g.Background != nil {
-			return *g.Background, true
-		}
-		return Transparent, false
-	}
 	var t float64
 	switch kind {
 	case PaintLinear:
@@ -360,13 +354,19 @@ func sampleGradientAt(kind PaintKind, g *GradientSpec, pt Point) (Color, bool) {
 	case PaintRadial:
 		val, ok := solveTwoCircleRadial(g.Start, g.R0, g.End, g.R1, pt, g.ExtendStart, g.ExtendEnd)
 		if !ok {
-			return fallback()
+			if g.Background != nil {
+				return *g.Background, true
+			}
+			return Transparent, false
 		}
 		t = val
 	case PaintSweep:
 		span := g.EndAngle - g.StartAngle
 		if math.Abs(span) <= 1e-12 {
-			return fallback()
+			if g.Background != nil {
+				return *g.Background, true
+			}
+			return Transparent, false
 		}
 		ang := math.Atan2(pt.Y-g.Start.Y, pt.X-g.Start.X) - g.StartAngle
 		ang = math.Mod(ang, 2*math.Pi)
@@ -379,7 +379,10 @@ func sampleGradientAt(kind PaintKind, g *GradientSpec, pt Point) (Color, bool) {
 	}
 	t, ok := applySpread(t, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd)
 	if !ok {
-		return fallback()
+		if g.Background != nil {
+			return *g.Background, true
+		}
+		return Transparent, false
 	}
 	return evalGradientColor(g, t), true
 }
@@ -669,18 +672,29 @@ func (b *meshBVH) sampleNode(index, first, end int, x, y float64) (Color, bool) 
 func (t *meshTriAccel) sample(x, y float64) (Color, bool) {
 	dx, dy := x-t.cx, y-t.cy
 	u := t.uX*dx + t.uY*dy
+	if u < -1e-6 {
+		return Transparent, false
+	}
 	v := t.vX*dx + t.vY*dy
+	if v < -1e-6 {
+		return Transparent, false
+	}
 	w := 1 - u - v
-	if u < -1e-6 || v < -1e-6 || w < -1e-6 {
+	if w < -1e-6 {
 		return Transparent, false
 	}
-	fu, fv, fw := float32(max(u, 0)), float32(max(v, 0)), float32(max(w, 0))
-	sum := fu + fv + fw
-	if sum <= 0 {
-		return Transparent, false
+	var fu, fv, fw float32
+	if u >= 0 && v >= 0 && w >= 0 {
+		fu, fv, fw = float32(u), float32(v), float32(w)
+	} else {
+		fu, fv, fw = float32(max(u, 0)), float32(max(v, 0)), float32(max(w, 0))
+		sum := fu + fv + fw
+		if sum <= 0 {
+			return Transparent, false
+		}
+		inv := 1 / sum
+		fu, fv, fw = fu*inv, fv*inv, fw*inv
 	}
-	inv := 1 / sum
-	fu, fv, fw = fu*inv, fv*inv, fw*inv
 	return Color{
 		R: t.ca.R*fu + t.cb.R*fv + t.cc.R*fw,
 		G: t.ca.G*fu + t.cb.G*fv + t.cc.G*fw,

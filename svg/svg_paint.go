@@ -73,13 +73,13 @@ func (e *encoder) resolvePaint(paint gfxgo.Paint) (string, float32, error) {
 func (e *encoder) defineLinearGradient(g *gfxgo.GradientSpec) string {
 	var body bytes.Buffer
 	body.WriteString(`" gradientUnits="userSpaceOnUse" x1="`)
-	body.WriteString(e.fmtNum(g.Start.X))
+	e.writeNum(&body, g.Start.X)
 	body.WriteString(`" y1="`)
-	body.WriteString(e.fmtNum(g.Start.Y))
+	e.writeNum(&body, g.Start.Y)
 	body.WriteString(`" x2="`)
-	body.WriteString(e.fmtNum(g.End.X))
+	e.writeNum(&body, g.End.X)
 	body.WriteString(`" y2="`)
-	body.WriteString(e.fmtNum(g.End.Y))
+	e.writeNum(&body, g.End.Y)
 	body.WriteByte('"')
 	e.writeSpreadAttr(&body, g.Spread)
 	e.writeGradientTransformAttr(&body, g.Matrix)
@@ -95,19 +95,19 @@ func (e *encoder) defineLinearGradient(g *gfxgo.GradientSpec) string {
 func (e *encoder) defineRadialGradient(g *gfxgo.GradientSpec) string {
 	var body bytes.Buffer
 	body.WriteString(`" gradientUnits="userSpaceOnUse" cx="`)
-	body.WriteString(e.fmtNum(g.End.X))
+	e.writeNum(&body, g.End.X)
 	body.WriteString(`" cy="`)
-	body.WriteString(e.fmtNum(g.End.Y))
+	e.writeNum(&body, g.End.Y)
 	body.WriteString(`" r="`)
-	body.WriteString(e.fmtNum(g.R1))
+	e.writeNum(&body, g.R1)
 	body.WriteString(`" fx="`)
-	body.WriteString(e.fmtNum(g.Start.X))
+	e.writeNum(&body, g.Start.X)
 	body.WriteString(`" fy="`)
-	body.WriteString(e.fmtNum(g.Start.Y))
+	e.writeNum(&body, g.Start.Y)
 	body.WriteByte('"')
 	if g.R0 > 0 {
 		body.WriteString(` fr="`)
-		body.WriteString(e.fmtNum(g.R0))
+		e.writeNum(&body, g.R0)
 		body.WriteByte('"')
 	}
 	e.writeSpreadAttr(&body, g.Spread)
@@ -151,22 +151,22 @@ func (e *encoder) definePattern(pat *gfxgo.PatternSpec) (string, error) {
 			return "", err
 		}
 		inner.WriteString(`<image width="`)
-		inner.WriteString(e.fmtNum(bounds.Width()))
+		e.writeNum(&inner, bounds.Width())
 		inner.WriteString(`" height="`)
-		inner.WriteString(e.fmtNum(bounds.Height()))
+		e.writeNum(&inner, bounds.Height())
 		inner.WriteString(`" preserveAspectRatio="none" href="`)
 		inner.WriteString(html.EscapeString(href))
 		inner.WriteString(`"/>`)
 	}
 	var body bytes.Buffer
 	body.WriteString(`" patternUnits="userSpaceOnUse" x="`)
-	body.WriteString(e.fmtNum(bounds.Min.X))
+	e.writeNum(&body, bounds.Min.X)
 	body.WriteString(`" y="`)
-	body.WriteString(e.fmtNum(bounds.Min.Y))
+	e.writeNum(&body, bounds.Min.Y)
 	body.WriteString(`" width="`)
-	body.WriteString(e.fmtNum(w))
+	e.writeNum(&body, w)
 	body.WriteString(`" height="`)
-	body.WriteString(e.fmtNum(h))
+	e.writeNum(&body, h)
 	body.WriteByte('"')
 	if !pat.Matrix.IsZero() && !pat.Matrix.IsIdentity() {
 		body.WriteString(` patternTransform="`)
@@ -214,13 +214,13 @@ func (e *encoder) defineImagePattern(img *gfxgo.ImagePaintSpec) (string, error) 
 // 入参: path 裁剪路径, rule 填充规则, matrix 变换矩阵
 // 返回: string 定义ID
 func (e *encoder) defineClipPath(path gfxgo.Path, rule gfxgo.FillRule, matrix gfxgo.Matrix) string {
-	d := e.encodePathData(path)
-	if d == "" {
+	d := e.encodePathBytes(path)
+	if len(d) == 0 {
 		return ""
 	}
 	var body bytes.Buffer
 	body.WriteString(`"><path d="`)
-	body.WriteString(d)
+	body.Write(d)
 	body.WriteByte('"')
 	if rule == gfxgo.FillEvenOdd {
 		body.WriteString(` clip-rule="evenodd"`)
@@ -252,13 +252,13 @@ func (e *encoder) defineSoftMask(mask *gfxgo.SoftMask, matrix gfxgo.Matrix) (str
 			bounds = gfxgo.RectXYWH(0, 0, float64(mask.Surface.Width), float64(mask.Surface.Height))
 		}
 		inner.WriteString(`<image x="`)
-		inner.WriteString(e.fmtNum(bounds.Min.X))
+		e.writeNum(&inner, bounds.Min.X)
 		inner.WriteString(`" y="`)
-		inner.WriteString(e.fmtNum(bounds.Min.Y))
+		e.writeNum(&inner, bounds.Min.Y)
 		inner.WriteString(`" width="`)
-		inner.WriteString(e.fmtNum(bounds.Width()))
+		e.writeNum(&inner, bounds.Width())
 		inner.WriteString(`" height="`)
-		inner.WriteString(e.fmtNum(bounds.Height()))
+		e.writeNum(&inner, bounds.Height())
 		inner.WriteString(`" preserveAspectRatio="none" href="`)
 		inner.WriteString(html.EscapeString(href))
 		inner.WriteString(`"/>`)
@@ -307,13 +307,13 @@ func (e *encoder) writeStops(buf *bytes.Buffer, stops []gfxgo.ColorStop) {
 	for _, st := range stops {
 		hex, a := formatHexColor(st.Color)
 		buf.WriteString(`<stop offset="`)
-		buf.WriteString(e.fmtNum(st.Offset))
+		e.writeNum(buf, st.Offset)
 		buf.WriteString(`" stop-color="`)
 		buf.WriteString(hex)
 		buf.WriteByte('"')
 		if a < 1-1e-4 {
 			buf.WriteString(` stop-opacity="`)
-			buf.WriteString(e.fmtNum(float64(a)))
+			e.writeNum(buf, float64(a))
 			buf.WriteByte('"')
 		}
 		buf.WriteString(`/>`)
