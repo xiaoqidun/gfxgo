@@ -1237,7 +1237,7 @@ func drawTransformedMask(b *budget, cmd *compiledOp, target *Surface, origin ima
 			}
 			u := (lp.X - cmd.dstRect.Min.X) * sxToPix
 			v := (lp.Y - cmd.dstRect.Min.Y) * syToPix
-			pm := sampleSurfacePremul(mask, u, v, cmd.filter, SpreadNone, 1, 1)
+			pm := sampleSurfacePremul(mask, u, v, cmd.filter, SpreadPad, 1, 1)
 			mAlpha := clampByte(float64(pm.A) * float64(cov))
 			if mAlpha == 0 {
 				continue

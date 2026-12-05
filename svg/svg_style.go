@@ -1,0 +1,503 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package svg
+
+import (
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/xiaoqidun/gfxgo"
+)
+
+// cssSimpleSelector 表示单个复合简单CSS选择器（标签、ID与类集合）
+type cssSimpleSelector struct {
+	tag     string
+	id      string
+	classes []string
+}
+
+// cssSelector 表示支持后代组合的CSS选择器链及其权重特异性
+type cssSelector struct {
+	parts []cssSimpleSelector
+	spec  int
+}
+
+// cssRule 表示解析后的单条CSS样式规则
+type cssRule struct {
+	selectors []cssSelector
+	decls     map[string]string
+	order     int
+}
+
+// parseLength 解析带SVG物理或相对单位的长度数值并转换为逻辑像素
+// 入参: raw 长度文本, ref 百分比参考尺寸, fontSize em/ex字号参考值, dpi 每英寸像素数
+// 返回: float64 换算后长度, bool 是否解析成功
+func parseLength(raw string, ref, fontSize, dpi float64) (float64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if dpi <= 0 {
+		dpi = 96
+	}
+	if fontSize <= 0 {
+		fontSize = 16
+	}
+	scale := 1.0
+	switch {
+	case strings.HasSuffix(s, "%"):
+		s = strings.TrimSuffix(s, "%")
+		scale = ref / 100.0
+	case strings.HasSuffix(s, "px"):
+		s = strings.TrimSuffix(s, "px")
+	case strings.HasSuffix(s, "pt"):
+		s = strings.TrimSuffix(s, "pt")
+		scale = dpi / 72.0
+	case strings.HasSuffix(s, "pc"):
+		s = strings.TrimSuffix(s, "pc")
+		scale = dpi / 6.0
+	case strings.HasSuffix(s, "in"):
+		s = strings.TrimSuffix(s, "in")
+		scale = dpi
+	case strings.HasSuffix(s, "cm"):
+		s = strings.TrimSuffix(s, "cm")
+		scale = dpi / 2.54
+	case strings.HasSuffix(s, "mm"):
+		s = strings.TrimSuffix(s, "mm")
+		scale = dpi / 25.4
+	case strings.HasSuffix(s, "em"):
+		s = strings.TrimSuffix(s, "em")
+		scale = fontSize
+	case strings.HasSuffix(s, "ex"):
+		s = strings.TrimSuffix(s, "ex")
+		scale = fontSize * 0.5
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v * scale, true
+}
+
+// parseOpacity 解析透明度数值（支持浮点与百分比）并钳位至[0,1]
+// 入参: raw 透明度文本
+// 返回: float32 归一化透明度, bool 是否解析成功
+func parseOpacity(raw string) (float32, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 1, false
+	}
+	div := 1.0
+	if strings.HasSuffix(s, "%") {
+		s = strings.TrimSuffix(s, "%")
+		div = 100.0
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 1, false
+	}
+	return float32(min(max(v/div, 0), 1)), true
+}
+
+// parseNumberList 按SVG词法扫描浮点数列表（兼容空格、逗号与紧邻负号/小数点）
+// 入参: raw 数值串
+// 返回: []float64 解析得到的浮点数切片
+func parseNumberList(raw string) []float64 {
+	var out []float64
+	n := len(raw)
+	i := 0
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == ',') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		if raw[i] == '+' || raw[i] == '-' {
+			i++
+		}
+		digits := false
+		for i < n && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+			digits = true
+		}
+		if i < n && raw[i] == '.' {
+			i++
+			for i < n && raw[i] >= '0' && raw[i] <= '9' {
+				i++
+				digits = true
+			}
+		}
+		if !digits {
+			i++
+			continue
+		}
+		if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+			expPos := i
+			i++
+			if i < n && (raw[i] == '+' || raw[i] == '-') {
+				i++
+			}
+			expDigits := false
+			for i < n && raw[i] >= '0' && raw[i] <= '9' {
+				i++
+				expDigits = true
+			}
+			if !expDigits {
+				i = expPos
+			}
+		}
+		if v, err := strconv.ParseFloat(raw[start:i], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// parseViewBox 解析SVG viewBox四元组(minX minY width height)
+// 入参: raw viewBox属性文本
+// 返回: gfxgo.Rect 视口矩形, bool 是否合法有效
+func parseViewBox(raw string) (gfxgo.Rect, bool) {
+	nums := parseNumberList(raw)
+	if len(nums) != 4 || nums[2] <= 0 || nums[3] <= 0 {
+		return gfxgo.Rect{}, false
+	}
+	return gfxgo.RectXYWH(nums[0], nums[1], nums[2], nums[3]), true
+}
+
+// computeViewBoxMatrix 按SVG viewBox与preserveAspectRatio规则计算源到目标矩形的映射矩阵
+// 入参: vb 源视口矩形, dst 目标矩形, par preserveAspectRatio属性值
+// 返回: gfxgo.Matrix 映射变换矩阵
+func computeViewBoxMatrix(vb, dst gfxgo.Rect, par string) gfxgo.Matrix {
+	if vb.Empty() || dst.Empty() {
+		return gfxgo.Identity()
+	}
+	sx := dst.Width() / vb.Width()
+	sy := dst.Height() / vb.Height()
+	align := "xMidYMid"
+	meetOrSlice := "meet"
+	fields := strings.Fields(par)
+	if len(fields) > 0 && fields[0] == "defer" {
+		fields = fields[1:]
+	}
+	if len(fields) > 0 {
+		align = fields[0]
+	}
+	if len(fields) > 1 {
+		meetOrSlice = fields[1]
+	}
+	if align == "none" {
+		return gfxgo.Translate(dst.Min.X, dst.Min.Y).Mul(gfxgo.Scale(sx, sy)).Mul(gfxgo.Translate(-vb.Min.X, -vb.Min.Y))
+	}
+	scale := min(sx, sy)
+	if meetOrSlice == "slice" {
+		scale = max(sx, sy)
+	}
+	tx := dst.Min.X - vb.Min.X*scale
+	ty := dst.Min.Y - vb.Min.Y*scale
+	extraX := dst.Width() - vb.Width()*scale
+	extraY := dst.Height() - vb.Height()*scale
+	switch {
+	case strings.HasPrefix(align, "xMid"):
+		tx += extraX * 0.5
+	case strings.HasPrefix(align, "xMax"):
+		tx += extraX
+	}
+	switch {
+	case strings.HasSuffix(align, "YMid"):
+		ty += extraY * 0.5
+	case strings.HasSuffix(align, "YMax"):
+		ty += extraY
+	}
+	return gfxgo.Translate(tx, ty).Mul(gfxgo.Scale(scale, scale))
+}
+
+// parseTransform 解析SVG transform属性中的全部变换函数并按序累乘
+// 入参: raw transform属性文本
+// 返回: gfxgo.Matrix 组合仿射矩阵
+func parseTransform(raw string) gfxgo.Matrix {
+	m := gfxgo.Identity()
+	s := raw
+	for {
+		open := strings.IndexByte(s, '(')
+		if open < 0 {
+			break
+		}
+		closeIdx := strings.IndexByte(s[open+1:], ')')
+		if closeIdx < 0 {
+			break
+		}
+		name := strings.TrimSpace(s[:open])
+		if sep := strings.LastIndexAny(name, " \t\r\n,"); sep >= 0 {
+			name = name[sep+1:]
+		}
+		args := parseNumberList(s[open+1 : open+1+closeIdx])
+		s = s[open+1+closeIdx+1:]
+		switch strings.ToLower(name) {
+		case "matrix":
+			if len(args) == 6 {
+				m = m.Mul(gfxgo.Affine(args[0], args[1], args[2], args[3], args[4], args[5]))
+			}
+		case "translate":
+			if len(args) == 1 {
+				m = m.Mul(gfxgo.Translate(args[0], 0))
+			} else if len(args) >= 2 {
+				m = m.Mul(gfxgo.Translate(args[0], args[1]))
+			}
+		case "scale":
+			if len(args) == 1 {
+				m = m.Mul(gfxgo.Scale(args[0], args[0]))
+			} else if len(args) >= 2 {
+				m = m.Mul(gfxgo.Scale(args[0], args[1]))
+			}
+		case "rotate":
+			if len(args) == 1 {
+				m = m.Mul(gfxgo.Rotate(args[0] * math.Pi / 180.0))
+			} else if len(args) >= 3 {
+				rad := args[0] * math.Pi / 180.0
+				m = m.Mul(gfxgo.Translate(args[1], args[2])).Mul(gfxgo.Rotate(rad)).Mul(gfxgo.Translate(-args[1], -args[2]))
+			}
+		case "skewx":
+			if len(args) >= 1 {
+				m = m.Mul(gfxgo.Skew(math.Tan(args[0]*math.Pi/180.0), 0))
+			}
+		case "skewy":
+			if len(args) >= 1 {
+				m = m.Mul(gfxgo.Skew(0, math.Tan(args[0]*math.Pi/180.0)))
+			}
+		}
+	}
+	return m
+}
+
+// parseInlineStyle 解析内联CSS style声明串为小写属性键值对
+// 入参: raw style属性文本
+// 返回: map[string]string 属性映射
+func parseInlineStyle(raw string) map[string]string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	out := make(map[string]string)
+	for decl := range strings.SplitSeq(raw, ";") {
+		colon := strings.IndexByte(decl, ':')
+		if colon < 0 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(decl[:colon]))
+		v := strings.TrimSpace(decl[colon+1:])
+		if idx := strings.Index(strings.ToLower(v), "!important"); idx >= 0 {
+			v = strings.TrimSpace(v[:idx])
+		}
+		if k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// parseCSSBlock 解析<style>块内的基础CSS规则（支持标签、类、ID、后代组合与逗号分组）
+// 入参: text 样式表文本, startOrder 起始规则序号
+// 返回: []cssRule 解析得到的CSS规则列表
+func parseCSSBlock(text string, startOrder int) []cssRule {
+	clean := stripCSSComments(text)
+	var rules []cssRule
+	order := startOrder
+	i := 0
+	n := len(clean)
+	for i < n {
+		for i < n && (clean[i] == ' ' || clean[i] == '\t' || clean[i] == '\n' || clean[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if clean[i] == '@' {
+			i = skipAtRule(clean, i)
+			continue
+		}
+		open := strings.IndexByte(clean[i:], '{')
+		if open < 0 {
+			break
+		}
+		selText := strings.TrimSpace(clean[i : i+open])
+		i += open + 1
+		closeIdx := strings.IndexByte(clean[i:], '}')
+		if closeIdx < 0 {
+			break
+		}
+		body := clean[i : i+closeIdx]
+		i += closeIdx + 1
+		decls := parseInlineStyle(body)
+		if len(decls) == 0 || selText == "" {
+			continue
+		}
+		var sels []cssSelector
+		for part := range strings.SplitSeq(selText, ",") {
+			if sel, ok := parseCSSSelector(part); ok {
+				sels = append(sels, sel)
+			}
+		}
+		if len(sels) > 0 {
+			order++
+			rules = append(rules, cssRule{selectors: sels, decls: decls, order: order})
+		}
+	}
+	return rules
+}
+
+// stripCSSComments 移除CSS文本中的块注释
+// 入参: s 原始CSS文本
+// 返回: string 去除注释后的文本
+func stripCSSComments(s string) string {
+	if !strings.Contains(s, "/*") {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for len(s) > 0 {
+		start := strings.Index(s, "/*")
+		if start < 0 {
+			sb.WriteString(s)
+			break
+		}
+		sb.WriteString(s[:start])
+		end := strings.Index(s[start+2:], "*/")
+		if end < 0 {
+			break
+		}
+		s = s[start+2+end+2:]
+	}
+	return sb.String()
+}
+
+// skipAtRule 跳过CSS中以@开头的规则或嵌套块
+// 入参: s CSS文本, pos @起始偏移
+// 返回: int 跳过后的位置
+func skipAtRule(s string, pos int) int {
+	n := len(s)
+	depth := 0
+	for pos < n {
+		switch s[pos] {
+		case ';':
+			if depth == 0 {
+				return pos + 1
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth <= 0 {
+				return pos + 1
+			}
+		}
+		pos++
+	}
+	return n
+}
+
+// parseCSSSelector 解析单个支持后代组合的CSS选择器并计算特异性权重
+// 入参: raw 单个选择器文本
+// 返回: cssSelector 选择器结构, bool 是否合法
+func parseCSSSelector(raw string) (cssSelector, bool) {
+	tokens := strings.Fields(raw)
+	if len(tokens) == 0 {
+		return cssSelector{}, false
+	}
+	var sel cssSelector
+	for _, tok := range tokens {
+		if tok == ">" || tok == "+" || tok == "~" || strings.ContainsAny(tok, ":[") {
+			return cssSelector{}, false
+		}
+		var simp cssSimpleSelector
+		i := 0
+		for i < len(tok) {
+			switch tok[i] {
+			case '#':
+				i++
+				start := i
+				for i < len(tok) && tok[i] != '#' && tok[i] != '.' {
+					i++
+				}
+				simp.id = tok[start:i]
+				sel.spec += 10000
+			case '.':
+				i++
+				start := i
+				for i < len(tok) && tok[i] != '#' && tok[i] != '.' {
+					i++
+				}
+				if i > start {
+					simp.classes = append(simp.classes, tok[start:i])
+					sel.spec += 100
+				}
+			default:
+				start := i
+				for i < len(tok) && tok[i] != '#' && tok[i] != '.' {
+					i++
+				}
+				tag := strings.ToLower(tok[start:i])
+				if tag != "*" {
+					simp.tag = tag
+					sel.spec++
+				}
+			}
+		}
+		sel.parts = append(sel.parts, simp)
+	}
+	return sel, len(sel.parts) > 0
+}
+
+// matchCSSSelector 判断选择器链是否匹配以当前节点结尾的祖先节点路径
+// 入参: sel 选择器, chain 从根到当前节点的路径
+// 返回: bool 是否匹配
+func matchCSSSelector(sel cssSelector, chain []*svgNode) bool {
+	if len(sel.parts) == 0 || len(chain) == 0 {
+		return false
+	}
+	if !matchSimpleSelector(sel.parts[len(sel.parts)-1], chain[len(chain)-1]) {
+		return false
+	}
+	pi := len(sel.parts) - 2
+	for ci := len(chain) - 2; ci >= 0 && pi >= 0; ci-- {
+		if matchSimpleSelector(sel.parts[pi], chain[ci]) {
+			pi--
+		}
+	}
+	return pi < 0
+}
+
+// matchSimpleSelector 判断单个复合简单选择器是否匹配目标SVG节点
+// 入参: simp 简单选择器, node 目标节点
+// 返回: bool 是否匹配
+func matchSimpleSelector(simp cssSimpleSelector, node *svgNode) bool {
+	if simp.tag != "" && node.tag != simp.tag {
+		return false
+	}
+	if simp.id != "" && node.id != simp.id {
+		return false
+	}
+	for _, cls := range simp.classes {
+		if !slices.Contains(node.classes, cls) {
+			return false
+		}
+	}
+	return true
+}

@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"fmt"
 	"html"
 	"image/png"
 	"io"
@@ -50,8 +49,8 @@ type PathMergeOptions struct {
 	MaxBytes  int
 }
 
-// Options 配置SVG 2矢量导出尺寸、单位、精度、路径合并、元数据与资源外置钩子
-type Options struct {
+// EncodeOptions 配置SVG 2矢量导出尺寸、单位、精度、路径合并、元数据与资源外置钩子
+type EncodeOptions struct {
 	Width     float64
 	Height    float64
 	Unit      string
@@ -59,6 +58,44 @@ type Options struct {
 	PathMerge PathMergeOptions
 	Metadata  string
 	ImageHref func(surface *gfxgo.Surface) (string, error)
+}
+
+// TextSpan 描述SVG文本元素解析后的位置、排版样式与原始文本内容
+type TextSpan struct {
+	X          float64
+	Y          float64
+	Text       string
+	FontFamily string
+	FontSize   float64
+	FontWeight string
+	FontStyle  string
+	Anchor     string
+}
+
+// FilterDef 描述SVG滤镜定义节点的标识、属性与原始内部XML片段
+type FilterDef struct {
+	ID     string
+	Attrs  map[string]string
+	RawXML []byte
+}
+
+// ForeignObject 描述SVG外部对象元素的边界、属性与原始内部XML片段
+type ForeignObject struct {
+	Bounds gfxgo.Rect
+	Attrs  map[string]string
+	RawXML []byte
+}
+
+// DecodeOptions 配置SVG解析与场景构建的物理分辨率、默认视口、继承色与可选扩展回调
+type DecodeOptions struct {
+	DPI                  float64
+	DefaultWidth         float64
+	DefaultHeight        float64
+	CurrentColor         *gfxgo.Color
+	ResolveImage         func(ctx context.Context, href string) (*gfxgo.Surface, error)
+	ResolveText          func(ctx context.Context, span TextSpan) (gfxgo.Path, error)
+	ResolveFilter        func(ctx context.Context, def FilterDef) (gfxgo.Filter, error)
+	ResolveForeignObject func(ctx context.Context, obj ForeignObject) (*gfxgo.Scene, error)
 }
 
 // defRegistry 维护文档级defs缓冲与内容去重索引，供嵌套底纹与蒙版共享
@@ -71,7 +108,7 @@ type defRegistry struct {
 // encoder 实现gfxgo.Target Interface，单遍构建SVG 2 defs定义区与正文图元流
 type encoder struct {
 	ctx           context.Context
-	opts          Options
+	opts          EncodeOptions
 	prec          int
 	merge         PathMergeOptions
 	defs          *defRegistry
@@ -89,7 +126,7 @@ type encoder struct {
 // Encode 将不可变gfxgo.Scene序列化为紧凑SVG 2矢量文档
 // 入参: ctx 取消Context, scene 源场景, w 输出流, opts 导出选项
 // 返回: error 导出或取消错误
-func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts Options) error {
+func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts EncodeOptions) error {
 	if w == nil {
 		return gfxgo.ErrInvalid
 	}
@@ -149,6 +186,24 @@ func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts Options) 
 	_, _ = bw.Write(enc.body.Bytes())
 	_, _ = bw.WriteString(`</svg>`)
 	return bw.Flush()
+}
+
+// Parse 解析SVG文档流为可复用的不可变Document对象，供多次不同配置构建场景
+// 入参: ctx 取消Context, r SVG输入流, opts 解析选项
+// 返回: *Document 已解析SVG文档, error 解析或取消错误
+func Parse(ctx context.Context, r io.Reader, opts DecodeOptions) (*Document, error) {
+	return parseSVGDocument(ctx, r, opts)
+}
+
+// Decode 一步完成SVG文档解析并求值生成不可变gfxgo.Scene
+// 入参: ctx 取消Context, r SVG输入流, opts 解码选项
+// 返回: *gfxgo.Scene 场景对象, error 解析或取消错误
+func Decode(ctx context.Context, r io.Reader, opts DecodeOptions) (*gfxgo.Scene, error) {
+	doc, err := parseSVGDocument(ctx, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	return doc.BuildScene(ctx, opts)
 }
 
 // Fill 输出矢量路径填充元素，开启合并模式时自动合并连续同色不透明非零路径
@@ -357,7 +412,7 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 		return err
 	}
 	var maskBody bytes.Buffer
-	maskBody.WriteString(`"><image x="`)
+	maskBody.WriteString(`" style="mask-type:alpha"><image x="`)
 	maskBody.WriteString(e.fmtNum(dst.Min.X))
 	maskBody.WriteString(`" y="`)
 	maskBody.WriteString(e.fmtNum(dst.Min.Y))
@@ -660,15 +715,4 @@ func svgBlendName(mode gfxgo.BlendMode) string {
 	default:
 		return ""
 	}
-}
-
-// formatHexColor 将非预乘Color编码为紧凑十六进制字符串（可简写时采用#rgb）与透明度
-// 入参: c 浮点颜色
-// 返回: string 十六进制颜色, float32 透明度
-func formatHexColor(c gfxgo.Color) (string, float32) {
-	n := c.ToNRGBA8()
-	if n.R>>4 == n.R&0xf && n.G>>4 == n.G&0xf && n.B>>4 == n.B&0xf {
-		return fmt.Sprintf("#%x%x%x", n.R&0xf, n.G&0xf, n.B&0xf), float32(n.A) / 255.0
-	}
-	return fmt.Sprintf("#%02x%02x%02x", n.R, n.G, n.B), float32(n.A) / 255.0
 }
