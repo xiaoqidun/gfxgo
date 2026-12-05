@@ -1,0 +1,926 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gfxgo
+
+import (
+	"fmt"
+	"iter"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// Verb 表示二维矢量路径指令类型
+type Verb uint8
+
+// 路径指令枚举
+const (
+	VerbMove Verb = iota
+	VerbLine
+	VerbQuad
+	VerbCubic
+	VerbConic
+	VerbClose
+)
+
+// Segment 表示单条解码后的路径段，按Verb解释P0/P1/P2及Weight
+type Segment struct {
+	Verb       Verb
+	P0, P1, P2 Point
+	Weight     float64
+}
+
+// pathData 保存不可变SoA扁平路径存储，零拷贝并发只读且带稳定资源标识
+type pathData struct {
+	id      uint64
+	verbs   []Verb
+	points  []Point
+	weights []float64
+	bounds  Rect
+}
+
+// Path 表示不可变二维矢量路径，支持并发只读共享与后端顶点缓存
+type Path struct {
+	data *pathData
+}
+
+// PathBuilder 提供低分配可变路径构造器，Build生成不可变Path
+type PathBuilder struct {
+	verbs   []Verb
+	points  []Point
+	weights []float64
+	cur     Point
+	start   Point
+	hasCur  bool
+}
+
+// ID 返回路径稳定资源标识，空路径返回0
+// 返回: uint64 唯一标识
+func (p Path) ID() uint64 {
+	if p.data == nil {
+		return 0
+	}
+	return p.data.id
+}
+
+// Empty 判断路径是否不含任何指令
+// 返回: bool 是否为空
+func (p Path) Empty() bool {
+	return p.data == nil || len(p.data.verbs) == 0
+}
+
+// Len 返回路径指令条数
+// 返回: int 指令数量
+func (p Path) Len() int {
+	if p.data == nil {
+		return 0
+	}
+	return len(p.data.verbs)
+}
+
+// Bounds 返回预计算的精确曲线包围盒
+// 返回: Rect 紧密包围盒
+func (p Path) Bounds() Rect {
+	if p.data == nil {
+		return Rect{}
+	}
+	return p.data.bounds
+}
+
+// Segments 使用Go原生iter.Seq零分配遍历全部路径段
+// 返回: iter.Seq[Segment] 路径段迭代器
+func (p Path) Segments() iter.Seq[Segment] {
+	return func(yield func(Segment) bool) {
+		if p.data == nil {
+			return
+		}
+		pi, wi := 0, 0
+		pts := p.data.points
+		ws := p.data.weights
+		for _, v := range p.data.verbs {
+			var seg Segment
+			seg.Verb = v
+			switch v {
+			case VerbMove, VerbLine:
+				seg.P0 = pts[pi]
+				pi++
+			case VerbQuad:
+				seg.P0, seg.P1 = pts[pi], pts[pi+1]
+				pi += 2
+			case VerbCubic:
+				seg.P0, seg.P1, seg.P2 = pts[pi], pts[pi+1], pts[pi+2]
+				pi += 3
+			case VerbConic:
+				seg.P0, seg.P1 = pts[pi], pts[pi+1]
+				seg.Weight = ws[wi]
+				pi += 2
+				wi++
+			}
+			if !yield(seg) {
+				return
+			}
+		}
+	}
+}
+
+// Transform 返回经仿射或透视矩阵变换后的新不可变路径
+// 入参: m 变换矩阵
+// 返回: Path 变换后的路径
+func (p Path) Transform(m Matrix) Path {
+	if p.Empty() || m.IsIdentity() || m.IsZero() {
+		return p
+	}
+	if !m.IsAffine() {
+		p = p.Flatten(DefaultTolerance)
+	}
+	d := p.data
+	pts := make([]Point, len(d.points))
+	for i, pt := range d.points {
+		pts[i] = m.TransformPoint(pt)
+	}
+	verbs := make([]Verb, len(d.verbs))
+	copy(verbs, d.verbs)
+	var weights []float64
+	if len(d.weights) > 0 {
+		weights = make([]float64, len(d.weights))
+		copy(weights, d.weights)
+	}
+	out := &pathData{id: allocResourceID(), verbs: verbs, points: pts, weights: weights}
+	out.bounds = computePathBounds(out)
+	return Path{data: out}
+}
+
+// Flatten 按弦高容差将路径内全部曲线离散为折线路径
+// 入参: tol 弦高容差
+// 返回: Path 折线路径
+func (p Path) Flatten(tol float64) Path {
+	if p.Empty() {
+		return p
+	}
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	var b PathBuilder
+	var cur, start Point
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case VerbMove:
+			b.MoveTo(seg.P0)
+			cur, start = seg.P0, seg.P0
+		case VerbLine:
+			b.LineTo(seg.P0)
+			cur = seg.P0
+		case VerbQuad:
+			FlattenQuad(cur, seg.P0, seg.P1, tol, b.LineTo)
+			cur = seg.P1
+		case VerbCubic:
+			FlattenCubic(cur, seg.P0, seg.P1, seg.P2, tol, b.LineTo)
+			cur = seg.P2
+		case VerbConic:
+			FlattenConic(cur, seg.P0, seg.P1, seg.Weight, tol, b.LineTo)
+			cur = seg.P1
+		case VerbClose:
+			b.Close()
+			cur = start
+		}
+	}
+	return b.Build()
+}
+
+// ToCurves 将路径中的有理二次弧转换为误差受控的三次贝塞尔段，供不支持Conic的格式消费
+// 入参: tol 逼近容差
+// 返回: Path 仅含直线与标准贝塞尔的路径
+func (p Path) ToCurves(tol float64) Path {
+	if p.Empty() || len(p.data.weights) == 0 {
+		return p
+	}
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	var b PathBuilder
+	var cur, start Point
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case VerbMove:
+			b.MoveTo(seg.P0)
+			cur, start = seg.P0, seg.P0
+		case VerbLine:
+			b.LineTo(seg.P0)
+			cur = seg.P0
+		case VerbQuad:
+			b.QuadTo(seg.P0, seg.P1)
+			cur = seg.P1
+		case VerbCubic:
+			b.CubicTo(seg.P0, seg.P1, seg.P2)
+			cur = seg.P2
+		case VerbConic:
+			ConicToCubics(cur, seg.P0, seg.P1, seg.Weight, tol, b.CubicTo)
+			cur = seg.P1
+		case VerbClose:
+			b.Close()
+			cur = start
+		}
+	}
+	return b.Build()
+}
+
+// Contains 按指定填充规则判断目标点是否位于路径内部
+// 入参: pt 查询点, rule 填充规则
+// 返回: bool 是否在路径内部
+func (p Path) Contains(pt Point, rule FillRule) bool {
+	if p.Empty() || !p.Bounds().Contains(pt) {
+		return false
+	}
+	winding := 0
+	var cur, start Point
+	hasOpen := false
+	addEdge := func(a, b Point) {
+		if a.Y == b.Y {
+			return
+		}
+		if a.Y <= pt.Y {
+			if b.Y > pt.Y && (b.X-a.X)*(pt.Y-a.Y)-(pt.X-a.X)*(b.Y-a.Y) > 0 {
+				winding++
+			}
+		} else if b.Y <= pt.Y && (b.X-a.X)*(pt.Y-a.Y)-(pt.X-a.X)*(b.Y-a.Y) < 0 {
+			winding--
+		}
+	}
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case VerbMove:
+			if hasOpen && cur != start {
+				addEdge(cur, start)
+			}
+			cur, start, hasOpen = seg.P0, seg.P0, true
+		case VerbLine:
+			addEdge(cur, seg.P0)
+			cur = seg.P0
+		case VerbQuad:
+			prev := cur
+			FlattenQuad(cur, seg.P0, seg.P1, DefaultTolerance, func(next Point) {
+				addEdge(prev, next)
+				prev = next
+			})
+			cur = seg.P1
+		case VerbCubic:
+			prev := cur
+			FlattenCubic(cur, seg.P0, seg.P1, seg.P2, DefaultTolerance, func(next Point) {
+				addEdge(prev, next)
+				prev = next
+			})
+			cur = seg.P2
+		case VerbConic:
+			prev := cur
+			FlattenConic(cur, seg.P0, seg.P1, seg.Weight, DefaultTolerance, func(next Point) {
+				addEdge(prev, next)
+				prev = next
+			})
+			cur = seg.P1
+		case VerbClose:
+			if hasOpen && cur != start {
+				addEdge(cur, start)
+			}
+			cur, hasOpen = start, false
+		}
+	}
+	if hasOpen && cur != start {
+		addEdge(cur, start)
+	}
+	if rule == FillEvenOdd {
+		return (winding & 1) != 0
+	}
+	return winding != 0
+}
+
+// ToSVG 将路径编码为紧凑SVG d属性字符串，Conic自动转为高精度三次曲线
+// 入参: precision 小数精度位数（<=0使用3）
+// 返回: string SVG路径字符串
+func (p Path) ToSVG(precision int) string {
+	if p.Empty() {
+		return ""
+	}
+	if precision <= 0 {
+		precision = 3
+	}
+	curves := p.ToCurves(math.Pow(10, -float64(precision)) * 0.5)
+	var sb strings.Builder
+	sb.Grow(curves.Len() * 14)
+	writeNum := func(v float64) {
+		if math.Abs(v) < 1e-12 {
+			v = 0
+		}
+		s := strconv.FormatFloat(v, 'f', precision, 64)
+		if strings.ContainsRune(s, '.') {
+			s = strings.TrimRight(s, "0")
+			s = strings.TrimRight(s, ".")
+		}
+		if s == "-0" {
+			s = "0"
+		}
+		sb.WriteString(s)
+	}
+	writePt := func(pt Point) {
+		writeNum(pt.X)
+		sb.WriteByte(' ')
+		writeNum(pt.Y)
+	}
+	for seg := range curves.Segments() {
+		if sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+		switch seg.Verb {
+		case VerbMove:
+			sb.WriteByte('M')
+			writePt(seg.P0)
+		case VerbLine:
+			sb.WriteByte('L')
+			writePt(seg.P0)
+		case VerbQuad:
+			sb.WriteByte('Q')
+			writePt(seg.P0)
+			sb.WriteByte(' ')
+			writePt(seg.P1)
+		case VerbCubic:
+			sb.WriteByte('C')
+			writePt(seg.P0)
+			sb.WriteByte(' ')
+			writePt(seg.P1)
+			sb.WriteByte(' ')
+			writePt(seg.P2)
+		case VerbClose:
+			sb.WriteByte('Z')
+		}
+	}
+	return sb.String()
+}
+
+// Reset 清空构造器状态并复用底层缓冲容量
+func (b *PathBuilder) Reset() {
+	b.verbs = b.verbs[:0]
+	b.points = b.points[:0]
+	b.weights = b.weights[:0]
+	b.cur = Point{}
+	b.start = Point{}
+	b.hasCur = false
+}
+
+// MoveTo 开启新的子路径
+// 入参: p 起始坐标
+func (b *PathBuilder) MoveTo(p Point) {
+	if !p.Finite() {
+		return
+	}
+	b.verbs = append(b.verbs, VerbMove)
+	b.points = append(b.points, p)
+	b.cur, b.start, b.hasCur = p, p, true
+}
+
+// LineTo 绘制直线到目标点
+// 入参: p 终点坐标
+func (b *PathBuilder) LineTo(p Point) {
+	if !p.Finite() {
+		return
+	}
+	if !b.hasCur {
+		b.MoveTo(p)
+		return
+	}
+	b.verbs = append(b.verbs, VerbLine)
+	b.points = append(b.points, p)
+	b.cur = p
+}
+
+// QuadTo 绘制二次贝塞尔曲线
+// 入参: ctrl 控制点, end 终点
+func (b *PathBuilder) QuadTo(ctrl, end Point) {
+	if !ctrl.Finite() || !end.Finite() {
+		return
+	}
+	if !b.hasCur {
+		b.MoveTo(Point{})
+	}
+	b.verbs = append(b.verbs, VerbQuad)
+	b.points = append(b.points, ctrl, end)
+	b.cur = end
+}
+
+// CubicTo 绘制三次贝塞尔曲线
+// 入参: c1 控制点1, c2 控制点2, end 终点
+func (b *PathBuilder) CubicTo(c1, c2, end Point) {
+	if !c1.Finite() || !c2.Finite() || !end.Finite() {
+		return
+	}
+	if !b.hasCur {
+		b.MoveTo(Point{})
+	}
+	b.verbs = append(b.verbs, VerbCubic)
+	b.points = append(b.points, c1, c2, end)
+	b.cur = end
+}
+
+// ConicTo 绘制有理二次弧（Conic）
+// 入参: ctrl 控制点, end 终点, weight 控制点权重
+func (b *PathBuilder) ConicTo(ctrl, end Point, weight float64) {
+	if !ctrl.Finite() || !end.Finite() || weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+		return
+	}
+	if !b.hasCur {
+		b.MoveTo(Point{})
+	}
+	if math.Abs(weight-1) <= 1e-9 {
+		b.QuadTo(ctrl, end)
+		return
+	}
+	b.verbs = append(b.verbs, VerbConic)
+	b.points = append(b.points, ctrl, end)
+	b.weights = append(b.weights, weight)
+	b.cur = end
+}
+
+// ArcTo 按端点参数添加精确椭圆弧段
+// 入参: rx X半径, ry Y半径, xAxisRotDeg 旋转角度（度）, largeArc 大弧标志, sweep 顺时针标志, end 终点
+func (b *PathBuilder) ArcTo(rx, ry, xAxisRotDeg float64, largeArc, sweep bool, end Point) {
+	if !end.Finite() {
+		return
+	}
+	if !b.hasCur {
+		b.MoveTo(end)
+		return
+	}
+	if !ArcToConics(b.cur, rx, ry, xAxisRotDeg, largeArc, sweep, end, b.ConicTo) {
+		if b.cur.Dist(end) > DefaultEpsilon {
+			b.LineTo(end)
+		}
+	}
+}
+
+// Close 闭合当前子路径
+func (b *PathBuilder) Close() {
+	if !b.hasCur {
+		return
+	}
+	b.verbs = append(b.verbs, VerbClose)
+	b.cur = b.start
+}
+
+// AddRect 追加轴对齐闭合矩形子路径
+// 入参: r 矩形区域
+func (b *PathBuilder) AddRect(r Rect) {
+	if r.Empty() {
+		return
+	}
+	b.MoveTo(r.Min)
+	b.LineTo(Point{X: r.Max.X, Y: r.Min.Y})
+	b.LineTo(r.Max)
+	b.LineTo(Point{X: r.Min.X, Y: r.Max.Y})
+	b.Close()
+}
+
+// AddRoundRect 追加带圆角半径的闭合矩形子路径
+// 入参: r 矩形区域, rx 水平圆角半径, ry 垂直圆角半径
+func (b *PathBuilder) AddRoundRect(r Rect, rx, ry float64) {
+	if r.Empty() {
+		return
+	}
+	rx = min(max(rx, 0), r.Width()*0.5)
+	ry = min(max(ry, 0), r.Height()*0.5)
+	if rx <= DefaultEpsilon || ry <= DefaultEpsilon {
+		b.AddRect(r)
+		return
+	}
+	w := math.Sqrt2 * 0.5
+	b.MoveTo(Point{X: r.Min.X + rx, Y: r.Min.Y})
+	b.LineTo(Point{X: r.Max.X - rx, Y: r.Min.Y})
+	b.ConicTo(Point{X: r.Max.X, Y: r.Min.Y}, Point{X: r.Max.X, Y: r.Min.Y + ry}, w)
+	b.LineTo(Point{X: r.Max.X, Y: r.Max.Y - ry})
+	b.ConicTo(Point{X: r.Max.X, Y: r.Max.Y}, Point{X: r.Max.X - rx, Y: r.Max.Y}, w)
+	b.LineTo(Point{X: r.Min.X + rx, Y: r.Max.Y})
+	b.ConicTo(Point{X: r.Min.X, Y: r.Max.Y}, Point{X: r.Min.X, Y: r.Max.Y - ry}, w)
+	b.LineTo(Point{X: r.Min.X, Y: r.Min.Y + ry})
+	b.ConicTo(Point{X: r.Min.X, Y: r.Min.Y}, Point{X: r.Min.X + rx, Y: r.Min.Y}, w)
+	b.Close()
+}
+
+// AddCircle 追加由四段精确有理二次弧构成的闭合正圆
+// 入参: center 圆心, radius 半径
+func (b *PathBuilder) AddCircle(center Point, radius float64) {
+	b.AddEllipse(center, radius, radius)
+}
+
+// AddEllipse 追加由四段精确有理二次弧构成的闭合椭圆
+// 入参: center 中心, rx X半径, ry Y半径
+func (b *PathBuilder) AddEllipse(center Point, rx, ry float64) {
+	if !center.Finite() || rx <= DefaultEpsilon || ry <= DefaultEpsilon {
+		return
+	}
+	w := math.Sqrt2 * 0.5
+	b.MoveTo(Point{X: center.X + rx, Y: center.Y})
+	b.ConicTo(Point{X: center.X + rx, Y: center.Y + ry}, Point{X: center.X, Y: center.Y + ry}, w)
+	b.ConicTo(Point{X: center.X - rx, Y: center.Y + ry}, Point{X: center.X - rx, Y: center.Y}, w)
+	b.ConicTo(Point{X: center.X - rx, Y: center.Y - ry}, Point{X: center.X, Y: center.Y - ry}, w)
+	b.ConicTo(Point{X: center.X + rx, Y: center.Y - ry}, Point{X: center.X + rx, Y: center.Y}, w)
+	b.Close()
+}
+
+// AddPath 追加已有路径的全部指令（可选附带矩阵变换）
+// 入参: p 待追加路径, m 变换矩阵（零值或单位矩阵无变换）
+func (b *PathBuilder) AddPath(p Path, m Matrix) {
+	if p.Empty() {
+		return
+	}
+	if !m.IsZero() && !m.IsIdentity() {
+		p = p.Transform(m)
+	}
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case VerbMove:
+			b.MoveTo(seg.P0)
+		case VerbLine:
+			b.LineTo(seg.P0)
+		case VerbQuad:
+			b.QuadTo(seg.P0, seg.P1)
+		case VerbCubic:
+			b.CubicTo(seg.P0, seg.P1, seg.P2)
+		case VerbConic:
+			b.ConicTo(seg.P0, seg.P1, seg.Weight)
+		case VerbClose:
+			b.Close()
+		}
+	}
+}
+
+// Build 冻结当前构造结果并返回不可变Path，不修改构造器已有缓冲以便继续复用
+// 返回: Path 不可变路径
+func (b *PathBuilder) Build() Path {
+	if len(b.verbs) == 0 {
+		return Path{}
+	}
+	verbs := make([]Verb, len(b.verbs))
+	copy(verbs, b.verbs)
+	points := make([]Point, len(b.points))
+	copy(points, b.points)
+	var weights []float64
+	if len(b.weights) > 0 {
+		weights = make([]float64, len(b.weights))
+		copy(weights, b.weights)
+	}
+	d := &pathData{
+		id:      allocResourceID(),
+		verbs:   verbs,
+		points:  points,
+		weights: weights,
+	}
+	d.bounds = computePathBounds(d)
+	return Path{data: d}
+}
+
+// computePathBounds 计算不可变路径的精确曲线包围盒
+// 入参: d 路径数据
+// 返回: Rect 紧密包围盒
+func computePathBounds(d *pathData) Rect {
+	var r Rect
+	hasBounds := false
+	addRect := func(sub Rect) {
+		if !hasBounds {
+			r, hasBounds = sub, true
+			return
+		}
+		r = r.Union(sub)
+	}
+	addPoint := func(pt Point) {
+		if !hasBounds {
+			r, hasBounds = Rect{Min: pt, Max: pt}, true
+			return
+		}
+		r = r.UnionPoint(pt)
+	}
+	var cur, start Point
+	pi, wi := 0, 0
+	for _, v := range d.verbs {
+		switch v {
+		case VerbMove:
+			cur = d.points[pi]
+			start = cur
+			pi++
+			addPoint(cur)
+		case VerbLine:
+			next := d.points[pi]
+			pi++
+			addPoint(next)
+			cur = next
+		case VerbQuad:
+			p1, p2 := d.points[pi], d.points[pi+1]
+			pi += 2
+			addRect(QuadBounds(cur, p1, p2))
+			cur = p2
+		case VerbCubic:
+			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
+			pi += 3
+			addRect(CubicBounds(cur, p1, p2, p3))
+			cur = p3
+		case VerbConic:
+			p1, p2 := d.points[pi], d.points[pi+1]
+			w := d.weights[wi]
+			pi += 2
+			wi++
+			addRect(ConicBounds(cur, p1, p2, w))
+			cur = p2
+		case VerbClose:
+			cur = start
+		}
+	}
+	return r
+}
+
+// ParseSVGPath 解析标准SVG 1.1/2路径d属性字符串为不可变Path
+// 入参: d SVG路径文本
+// 返回: Path 解析结果, error 语法错误
+func ParseSVGPath(d string) (Path, error) {
+	var b PathBuilder
+	p := svgPathParser{s: d}
+	var cmd byte
+	var cur, start, lastCtrl Point
+	var prevCmd byte
+	for {
+		p.skipSpace()
+		if p.pos >= len(p.s) {
+			break
+		}
+		ch := p.s[p.pos]
+		if isASCIIAlpha(ch) {
+			cmd = ch
+			p.pos++
+		} else if cmd == 0 {
+			return Path{}, fmt.Errorf("%w: unexpected SVG path token %q", ErrInvalid, ch)
+		} else if cmd == 'M' {
+			cmd = 'L'
+		} else if cmd == 'm' {
+			cmd = 'l'
+		}
+		rel := cmd >= 'a' && cmd <= 'z'
+		upper := cmd
+		if rel {
+			upper -= 32
+		}
+		switch upper {
+		case 'M':
+			x, y, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			pt := Point{X: x, Y: y}
+			if rel && b.hasCur {
+				pt = cur.Add(pt)
+			}
+			b.MoveTo(pt)
+			cur, start, lastCtrl = pt, pt, pt
+		case 'L':
+			x, y, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			pt := Point{X: x, Y: y}
+			if rel {
+				pt = cur.Add(pt)
+			}
+			b.LineTo(pt)
+			cur, lastCtrl = pt, pt
+		case 'H':
+			x, err := p.readFloat()
+			if err != nil {
+				return Path{}, err
+			}
+			if rel {
+				x += cur.X
+			}
+			pt := Point{X: x, Y: cur.Y}
+			b.LineTo(pt)
+			cur, lastCtrl = pt, pt
+		case 'V':
+			y, err := p.readFloat()
+			if err != nil {
+				return Path{}, err
+			}
+			if rel {
+				y += cur.Y
+			}
+			pt := Point{X: cur.X, Y: y}
+			b.LineTo(pt)
+			cur, lastCtrl = pt, pt
+		case 'Q':
+			x1, y1, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			x2, y2, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			c1, end := Point{X: x1, Y: y1}, Point{X: x2, Y: y2}
+			if rel {
+				c1, end = cur.Add(c1), cur.Add(end)
+			}
+			b.QuadTo(c1, end)
+			cur, lastCtrl = end, c1
+		case 'T':
+			x, y, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			c1 := cur
+			if prevCmd == 'Q' || prevCmd == 'q' || prevCmd == 'T' || prevCmd == 't' {
+				c1 = cur.Scale(2).Sub(lastCtrl)
+			}
+			end := Point{X: x, Y: y}
+			if rel {
+				end = cur.Add(end)
+			}
+			b.QuadTo(c1, end)
+			cur, lastCtrl = end, c1
+		case 'C':
+			x1, y1, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			x2, y2, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			x3, y3, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			c1, c2, end := Point{X: x1, Y: y1}, Point{X: x2, Y: y2}, Point{X: x3, Y: y3}
+			if rel {
+				c1, c2, end = cur.Add(c1), cur.Add(c2), cur.Add(end)
+			}
+			b.CubicTo(c1, c2, end)
+			cur, lastCtrl = end, c2
+		case 'S':
+			x2, y2, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			x3, y3, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			c1 := cur
+			if prevCmd == 'C' || prevCmd == 'c' || prevCmd == 'S' || prevCmd == 's' {
+				c1 = cur.Scale(2).Sub(lastCtrl)
+			}
+			c2, end := Point{X: x2, Y: y2}, Point{X: x3, Y: y3}
+			if rel {
+				c2, end = cur.Add(c2), cur.Add(end)
+			}
+			b.CubicTo(c1, c2, end)
+			cur, lastCtrl = end, c2
+		case 'A':
+			rx, ry, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			rot, err := p.readFloat()
+			if err != nil {
+				return Path{}, err
+			}
+			large, err := p.readFlag()
+			if err != nil {
+				return Path{}, err
+			}
+			sweep, err := p.readFlag()
+			if err != nil {
+				return Path{}, err
+			}
+			x, y, err := p.readPair()
+			if err != nil {
+				return Path{}, err
+			}
+			end := Point{X: x, Y: y}
+			if rel {
+				end = cur.Add(end)
+			}
+			b.ArcTo(rx, ry, rot, large, sweep, end)
+			cur, lastCtrl = end, end
+		case 'Z':
+			b.Close()
+			cur, lastCtrl = start, start
+		default:
+			return Path{}, fmt.Errorf("%w: unsupported SVG path command %q", ErrInvalid, cmd)
+		}
+		prevCmd = cmd
+	}
+	return b.Build(), nil
+}
+
+// svgPathParser 实现符合SVG语法的零分配数字与标志词法扫描器
+type svgPathParser struct {
+	s   string
+	pos int
+}
+
+// skipSpace 跳过空白与逗号分隔符
+func (p *svgPathParser) skipSpace() {
+	for p.pos < len(p.s) {
+		c := p.s[p.pos]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' {
+			p.pos++
+			continue
+		}
+		break
+	}
+}
+
+// readFlag 读取SVG弧命令的单字符0/1标志位
+// 返回: bool 标志值, error 语法错误
+func (p *svgPathParser) readFlag() (bool, error) {
+	p.skipSpace()
+	if p.pos >= len(p.s) {
+		return false, ErrInvalid
+	}
+	c := p.s[p.pos]
+	if c != '0' && c != '1' {
+		return false, ErrInvalid
+	}
+	p.pos++
+	return c == '1', nil
+}
+
+// readPair 读取一对SVG浮点坐标
+// 返回: float64 x, float64 y, error 语法错误
+func (p *svgPathParser) readPair() (float64, float64, error) {
+	x, err := p.readFloat()
+	if err != nil {
+		return 0, 0, err
+	}
+	y, err := p.readFloat()
+	if err != nil {
+		return 0, 0, err
+	}
+	return x, y, nil
+}
+
+// readFloat 按SVG数字词法读取紧邻拼接的浮点数
+// 返回: float64 数值, error 语法错误
+func (p *svgPathParser) readFloat() (float64, error) {
+	p.skipSpace()
+	start := p.pos
+	if p.pos < len(p.s) && (p.s[p.pos] == '+' || p.s[p.pos] == '-') {
+		p.pos++
+	}
+	digits := false
+	for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+		p.pos++
+		digits = true
+	}
+	if p.pos < len(p.s) && p.s[p.pos] == '.' {
+		p.pos++
+		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			p.pos++
+			digits = true
+		}
+	}
+	if !digits {
+		return 0, ErrInvalid
+	}
+	if p.pos < len(p.s) && (p.s[p.pos] == 'e' || p.s[p.pos] == 'E') {
+		expPos := p.pos
+		p.pos++
+		if p.pos < len(p.s) && (p.s[p.pos] == '+' || p.s[p.pos] == '-') {
+			p.pos++
+		}
+		expDigits := false
+		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			p.pos++
+			expDigits = true
+		}
+		if !expDigits {
+			p.pos = expPos
+		}
+	}
+	v, err := strconv.ParseFloat(p.s[start:p.pos], 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, ErrInvalid
+	}
+	return v, nil
+}
+
+// isASCIIAlpha 判断字节是否为ASCII英文字母
+// 入参: c 待检字节
+// 返回: bool 是否字母
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}

@@ -1,0 +1,357 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gfxgo
+
+import "math"
+
+// EvalQuad 计算二次贝塞尔曲线在参数t处的坐标
+// 入参: p0 起点, p1 控制点, p2 终点, t 参数[0,1]
+// 返回: Point 曲线点
+func EvalQuad(p0, p1, p2 Point, t float64) Point {
+	u := 1 - t
+	return Point{
+		X: u*u*p0.X + 2*u*t*p1.X + t*t*p2.X,
+		Y: u*u*p0.Y + 2*u*t*p1.Y + t*t*p2.Y,
+	}
+}
+
+// EvalCubic 计算三次贝塞尔曲线在参数t处的坐标
+// 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, t 参数[0,1]
+// 返回: Point 曲线点
+func EvalCubic(p0, p1, p2, p3 Point, t float64) Point {
+	u := 1 - t
+	uu, tt := u*u, t*t
+	return Point{
+		X: uu*u*p0.X + 3*uu*t*p1.X + 3*u*tt*p2.X + tt*t*p3.X,
+		Y: uu*u*p0.Y + 3*uu*t*p1.Y + 3*u*tt*p2.Y + tt*t*p3.Y,
+	}
+}
+
+// EvalConic 计算有理二次贝塞尔曲线（Conic）在参数t处的坐标
+// 入参: p0 起点, p1 控制点, p2 终点, w 控制点权重, t 参数[0,1]
+// 返回: Point 曲线点
+func EvalConic(p0, p1, p2 Point, w, t float64) Point {
+	u := 1 - t
+	uu, twoUTw, tt := u*u, 2*u*t*w, t*t
+	den := uu + twoUTw + tt
+	if math.Abs(den) <= 1e-18 {
+		return p0.Lerp(p2, t)
+	}
+	return Point{
+		X: (uu*p0.X + twoUTw*p1.X + tt*p2.X) / den,
+		Y: (uu*p0.Y + twoUTw*p1.Y + tt*p2.Y) / den,
+	}
+}
+
+// QuadBounds 计算二次贝塞尔曲线的精确紧密包围盒
+// 入参: p0 起点, p1 控制点, p2 终点
+// 返回: Rect 紧密包围盒
+func QuadBounds(p0, p1, p2 Point) Rect {
+	r := Rect{Min: p0, Max: p0}.UnionPoint(p2)
+	if den := p0.X - 2*p1.X + p2.X; math.Abs(den) > 1e-15 {
+		if t := (p0.X - p1.X) / den; t > 0 && t < 1 {
+			r = r.UnionPoint(EvalQuad(p0, p1, p2, t))
+		}
+	}
+	if den := p0.Y - 2*p1.Y + p2.Y; math.Abs(den) > 1e-15 {
+		if t := (p0.Y - p1.Y) / den; t > 0 && t < 1 {
+			r = r.UnionPoint(EvalQuad(p0, p1, p2, t))
+		}
+	}
+	return r
+}
+
+// CubicBounds 计算三次贝塞尔曲线的精确紧密包围盒
+// 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点
+// 返回: Rect 紧密包围盒
+func CubicBounds(p0, p1, p2, p3 Point) Rect {
+	r := Rect{Min: p0, Max: p0}.UnionPoint(p3)
+	for _, t := range cubicExtrema(p0.X, p1.X, p2.X, p3.X) {
+		r = r.UnionPoint(EvalCubic(p0, p1, p2, p3, t))
+	}
+	for _, t := range cubicExtrema(p0.Y, p1.Y, p2.Y, p3.Y) {
+		r = r.UnionPoint(EvalCubic(p0, p1, p2, p3, t))
+	}
+	return r
+}
+
+// cubicExtrema 求解一维三次贝塞尔导数在开区间(0,1)内的极值点参数
+// 入参: v0 起点值, v1 控制点1值, v2 控制点2值, v3 终点值
+// 返回: []float64 有效极值参数
+func cubicExtrema(v0, v1, v2, v3 float64) []float64 {
+	a := -v0 + 3*v1 - 3*v2 + v3
+	b := 2 * (v0 - 2*v1 + v2)
+	c := v1 - v0
+	var roots [2]float64
+	n := 0
+	if math.Abs(a) <= 1e-15 {
+		if math.Abs(b) > 1e-15 {
+			if t := -c / b; t > 0 && t < 1 {
+				roots[n] = t
+				n++
+			}
+		}
+		return roots[:n]
+	}
+	disc := b*b - 4*a*c
+	if disc < 0 {
+		return nil
+	}
+	sq := math.Sqrt(disc)
+	if t := (-b - sq) / (2 * a); t > 0 && t < 1 {
+		roots[n] = t
+		n++
+	}
+	if t := (-b + sq) / (2 * a); t > 0 && t < 1 {
+		roots[n] = t
+		n++
+	}
+	return roots[:n]
+}
+
+// ConicBounds 计算有理二次曲线的精确紧密包围盒
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重
+// 返回: Rect 紧密包围盒
+func ConicBounds(p0, p1, p2 Point, w float64) Rect {
+	r := Rect{Min: p0, Max: p0}.UnionPoint(p2)
+	if w <= 0 {
+		return r
+	}
+	r = r.UnionPoint(EvalConic(p0, p1, p2, w, 0.5))
+	for _, fn := range [2]func(Point) float64{func(p Point) float64 { return p.X }, func(p Point) float64 { return p.Y }} {
+		x0, x1, x2 := fn(p0), fn(p1), fn(p2)
+		c0 := w * (x1 - x0)
+		c1 := x2 - x0
+		c2 := w * (x2 - x1)
+		pa := c0 - c1 + c2
+		pb := c1 - 2*c0
+		pc := c0
+		if math.Abs(pa) <= 1e-15 {
+			if math.Abs(pb) > 1e-15 {
+				if t := -pc / pb; t > 0 && t < 1 {
+					r = r.UnionPoint(EvalConic(p0, p1, p2, w, t))
+				}
+			}
+		} else if disc := pb*pb - 4*pa*pc; disc >= 0 {
+			sq := math.Sqrt(disc)
+			if t := (-pb - sq) / (2 * pa); t > 0 && t < 1 {
+				r = r.UnionPoint(EvalConic(p0, p1, p2, w, t))
+			}
+			if t := (-pb + sq) / (2 * pa); t > 0 && t < 1 {
+				r = r.UnionPoint(EvalConic(p0, p1, p2, w, t))
+			}
+		}
+	}
+	return r
+}
+
+// FlattenQuad 使用二阶差分弦高估算公式零分配将二次贝塞尔细分为折线点流
+// 入参: p0 起点, p1 控制点, p2 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
+func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	dx := p0.X - 2*p1.X + p2.X
+	dy := p0.Y - 2*p1.Y + p2.Y
+	err := 0.25 * math.Hypot(dx, dy)
+	n := 1
+	if err > tol {
+		n = int(math.Ceil(math.Sqrt(err / tol)))
+		if n > 2048 {
+			n = 2048
+		}
+	}
+	if n <= 1 {
+		emit(p2)
+		return
+	}
+	inv := 1.0 / float64(n)
+	for i := 1; i < n; i++ {
+		emit(EvalQuad(p0, p1, p2, float64(i)*inv))
+	}
+	emit(p2)
+}
+
+// FlattenCubic 使用Wang估算公式零分配将三次贝塞尔细分为折线点流
+// 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
+func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	d1x := p0.X - 2*p1.X + p2.X
+	d1y := p0.Y - 2*p1.Y + p2.Y
+	d2x := p1.X - 2*p2.X + p3.X
+	d2y := p1.Y - 2*p2.Y + p3.Y
+	err := 0.75 * max(math.Hypot(d1x, d1y), math.Hypot(d2x, d2y))
+	n := 1
+	if err > tol {
+		n = int(math.Ceil(math.Sqrt(err / tol)))
+		if n > 2048 {
+			n = 2048
+		}
+	}
+	if n <= 1 {
+		emit(p3)
+		return
+	}
+	inv := 1.0 / float64(n)
+	for i := 1; i < n; i++ {
+		emit(EvalCubic(p0, p1, p2, p3, float64(i)*inv))
+	}
+	emit(p3)
+}
+
+// FlattenConic 将有理二次曲线按误差容限自适应细分为折线点流
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 弦高容差, emit 顶点输出回调（不含起点）
+func FlattenConic(p0, p1, p2 Point, w, tol float64, emit func(Point)) {
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	if math.Abs(w-1) <= 1e-9 {
+		FlattenQuad(p0, p1, p2, tol, emit)
+		return
+	}
+	flattenConicRec(p0, p1, p2, w, tol, 0, emit)
+}
+
+// flattenConicRec 递归细分有理二次曲线直至中点弦高满足容差
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 当前深度, emit 回调
+func flattenConicRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point)) {
+	mid := EvalConic(p0, p1, p2, w, 0.5)
+	chordMid := p0.Lerp(p2, 0.5)
+	if depth >= 10 || mid.Dist(chordMid) <= tol {
+		emit(p2)
+		return
+	}
+	wNext := math.Sqrt(0.5 * (1 + w))
+	inv := 1.0 / (1 + w)
+	c1 := Point{X: (p0.X + w*p1.X) * inv, Y: (p0.Y + w*p1.Y) * inv}
+	c2 := Point{X: (w*p1.X + p2.X) * inv, Y: (w*p1.Y + p2.Y) * inv}
+	flattenConicRec(p0, c1, mid, wNext, tol, depth+1, emit)
+	flattenConicRec(mid, c2, p2, wNext, tol, depth+1, emit)
+}
+
+// ConicToCubics 将有理二次曲线转换为误差受控的三次贝塞尔段列表
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, emit 三次段输出回调(c1,c2,end)
+func ConicToCubics(p0, p1, p2 Point, w, tol float64, emit func(Point, Point, Point)) {
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	conicToCubicsRec(p0, p1, p2, w, tol, 0, emit)
+}
+
+// conicToCubicsRec 递归转换有理二次曲线为高精度三次贝塞尔段
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 深度, emit 回调
+func conicToCubicsRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point, Point, Point)) {
+	k := 4.0 * w / (3.0 * (1.0 + w))
+	c1 := p0.Lerp(p1, k)
+	c2 := p2.Lerp(p1, k)
+	if depth >= 6 || EvalConic(p0, p1, p2, w, 0.5).Dist(EvalCubic(p0, c1, c2, p2, 0.5)) <= tol {
+		emit(c1, c2, p2)
+		return
+	}
+	mid := EvalConic(p0, p1, p2, w, 0.5)
+	wNext := math.Sqrt(0.5 * (1 + w))
+	inv := 1.0 / (1 + w)
+	q1 := Point{X: (p0.X + w*p1.X) * inv, Y: (p0.Y + w*p1.Y) * inv}
+	q2 := Point{X: (w*p1.X + p2.X) * inv, Y: (w*p1.Y + p2.Y) * inv}
+	conicToCubicsRec(p0, q1, mid, wNext, tol, depth+1, emit)
+	conicToCubicsRec(mid, q2, p2, wNext, tol, depth+1, emit)
+}
+
+// ArcToConics 将端点参数化椭圆弧精确分解为最多4段有理二次弧（每段<=90度）
+// 入参: start 起点, rx X半径, ry Y半径, xAxisRotDeg 旋转角度（度）, largeArc 大弧标志, sweep 顺时针标志, end 终点, emit 回调(ctrl,end,weight)
+// 返回: bool 是否产出弧段（退化为直线时返回false）
+func ArcToConics(start Point, rx, ry, xAxisRotDeg float64, largeArc, sweep bool, end Point, emit func(Point, Point, float64)) bool {
+	if start.Dist(end) <= DefaultEpsilon {
+		return false
+	}
+	rx, ry = math.Abs(rx), math.Abs(ry)
+	if rx <= DefaultEpsilon || ry <= DefaultEpsilon {
+		return false
+	}
+	phi := xAxisRotDeg * math.Pi / 180.0
+	sinPhi, cosPhi := math.Sincos(phi)
+	dx2 := 0.5 * (start.X - end.X)
+	dy2 := 0.5 * (start.Y - end.Y)
+	x1p := cosPhi*dx2 + sinPhi*dy2
+	y1p := -sinPhi*dx2 + cosPhi*dy2
+	rxSq, rySq := rx*rx, ry*ry
+	x1pSq, y1pSq := x1p*x1p, y1p*y1p
+	lambda := x1pSq/rxSq + y1pSq/rySq
+	if lambda > 1 {
+		s := math.Sqrt(lambda)
+		rx *= s
+		ry *= s
+		rxSq, rySq = rx*rx, ry*ry
+	}
+	num := max(rxSq*rySq-rxSq*y1pSq-rySq*x1pSq, 0)
+	den := rxSq*y1pSq + rySq*x1pSq
+	coef := 0.0
+	if den > 1e-18 {
+		coef = math.Sqrt(num / den)
+	}
+	if largeArc == sweep {
+		coef = -coef
+	}
+	cxp := coef * (rx * y1p / ry)
+	cyp := coef * (-ry * x1p / rx)
+	cx := cosPhi*cxp - sinPhi*cyp + 0.5*(start.X+end.X)
+	cy := sinPhi*cxp + cosPhi*cyp + 0.5*(start.Y+end.Y)
+	ux, uy := (x1p-cxp)/rx, (y1p-cyp)/ry
+	vx, vy := (-x1p-cxp)/rx, (-y1p-cyp)/ry
+	theta1 := vectorAngle(1, 0, ux, uy)
+	dTheta := vectorAngle(ux, uy, vx, vy)
+	if !sweep && dTheta > 0 {
+		dTheta -= 2 * math.Pi
+	} else if sweep && dTheta < 0 {
+		dTheta += 2 * math.Pi
+	}
+	segs := max(int(math.Ceil(math.Abs(dTheta)/(0.5*math.Pi))), 1)
+	step := dTheta / float64(segs)
+	halfStep := 0.5 * step
+	w := math.Cos(halfStep)
+	invCos := 1.0 / w
+	for i := range segs {
+		a0 := theta1 + float64(i)*step
+		a1 := a0 + step
+		am := a0 + halfStep
+		p1 := ellipsePoint(cx, cy, rx, ry, cosPhi, sinPhi, am, invCos)
+		p2 := end
+		if i < segs-1 {
+			p2 = ellipsePoint(cx, cy, rx, ry, cosPhi, sinPhi, a1, 1)
+		}
+		emit(p1, p2, w)
+	}
+	return true
+}
+
+// ellipsePoint 按参数角与径向倍率计算旋转椭圆上的点或切线交点
+// 入参: cx 圆心X, cy 圆心Y, rx X半径, ry Y半径, cosPhi 旋转余弦, sinPhi 旋转正弦, angle 角度, radialScale 径向倍率
+// 返回: Point 坐标点
+func ellipsePoint(cx, cy, rx, ry, cosPhi, sinPhi, angle, radialScale float64) Point {
+	s, c := math.Sincos(angle)
+	ex, ey := rx*c*radialScale, ry*s*radialScale
+	return Point{X: cx + cosPhi*ex - sinPhi*ey, Y: cy + sinPhi*ex + cosPhi*ey}
+}
+
+// vectorAngle 计算两二维向量之间的有向夹角（弧度）
+// 入参: ux 向量1X, uy 向量1Y, vx 向量2X, vy 向量2Y
+// 返回: float64 有向夹角弧度
+func vectorAngle(ux, uy, vx, vy float64) float64 {
+	dot := ux*vx + uy*vy
+	cross := ux*vy - uy*vx
+	return math.Atan2(cross, dot)
+}
