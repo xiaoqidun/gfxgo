@@ -50,30 +50,28 @@ const (
 
 // StrokeStyle 描述高精度矢量描边样式，支持独立起止与虚线线帽及非缩放细线
 type StrokeStyle struct {
-	Width         float64
-	MiterLimit    float64
-	MiterLimitSet bool
-	Cap           LineCap
-	StartCap      LineCap
-	EndCap        LineCap
-	DashCap       LineCap
-	HasStartCap   bool
-	HasEndCap     bool
-	HasDashCap    bool
-	Join          LineJoin
-	Align         StrokeAlign
-	Hairline      bool
-	DashOffset    float64
-	Dashes        []float64
-	Tolerance     float64
+	Width      float64
+	MiterLimit *float64
+	Cap        LineCap
+	StartCap   *LineCap
+	EndCap     *LineCap
+	DashCap    *LineCap
+	Join       LineJoin
+	Align      StrokeAlign
+	Hairline   bool
+	DashOffset float64
+	Dashes     []float64
+	Tolerance  float64
 }
 
-// flatSubpath 保存离散后的单条子路径顶点序列、切向方向、绘制标记及闭合状态
+// flatSubpath 保存离散后的单条子路径顶点序列、切向方向、绘制标记、端帽归属及闭合状态
 type flatSubpath struct {
-	points []Point
-	dir    Point
-	closed bool
-	drawn  bool
+	points    []Point
+	dir       Point
+	closed    bool
+	drawn     bool
+	fromStart bool
+	toEnd     bool
 }
 
 // DashPath 按虚线序列与起始偏移将路径切分为离散实线段路径，奇数长度虚线自动重复一遍
@@ -158,19 +156,25 @@ func StrokePath(path Path, style StrokeStyle) (Path, error) {
 	miter := style.effectiveMiterLimit()
 	startCap := style.effectiveStartCap()
 	endCap := style.effectiveEndCap()
-	if hasDash {
-		startCap = style.effectiveDashCap()
-		endCap = style.effectiveDashCap()
-	}
+	dashCap := style.effectiveDashCap()
 	var out PathBuilder
 	for _, sp := range subpaths {
 		pts := compactPolyline(sp.points, sp.closed)
 		if len(pts) == 0 {
 			continue
 		}
+		sc, ec := startCap, endCap
+		if hasDash {
+			if !sp.fromStart {
+				sc = dashCap
+			}
+			if !sp.toEnd {
+				ec = dashCap
+			}
+		}
 		if len(pts) == 1 {
 			if sp.drawn {
-				emitDegenerateCap(&out, pts[0], sp.dir, sp.closed, halfW, startCap, endCap)
+				emitDegenerateCap(&out, pts[0], sp.dir, sp.closed, halfW, sc, ec)
 			}
 			continue
 		}
@@ -178,31 +182,28 @@ func StrokePath(path Path, style StrokeStyle) (Path, error) {
 			strokeClosedPolyline(&out, pts, halfW, miter, style.Join, tol)
 			continue
 		}
-		strokeOpenPolyline(&out, pts, halfW, miter, startCap, endCap, style.Join, tol)
+		strokeOpenPolyline(&out, pts, halfW, miter, sc, ec, style.Join, tol)
 	}
 	return out.Build(), nil
 }
 
-// effectiveMiterLimit 返回有效斜接上限（未显式设置或<=0时默认4）
+// effectiveMiterLimit 返回有效斜接上限（未指定时默认4，非正值返回0）
 // 返回: float64 有效斜接比值
 func (s StrokeStyle) effectiveMiterLimit() float64 {
-	if s.MiterLimitSet {
-		if s.MiterLimit <= 0 {
-			return 0
-		}
-		return s.MiterLimit
-	}
-	if s.MiterLimit <= 0 {
+	if s.MiterLimit == nil {
 		return 4
 	}
-	return s.MiterLimit
+	if *s.MiterLimit <= 0 || math.IsNaN(*s.MiterLimit) || math.IsInf(*s.MiterLimit, 0) {
+		return 0
+	}
+	return *s.MiterLimit
 }
 
 // effectiveStartCap 返回起点线帽样式
 // 返回: LineCap 起点线帽
 func (s StrokeStyle) effectiveStartCap() LineCap {
-	if s.HasStartCap {
-		return s.StartCap
+	if s.StartCap != nil {
+		return *s.StartCap
 	}
 	return s.Cap
 }
@@ -210,8 +211,8 @@ func (s StrokeStyle) effectiveStartCap() LineCap {
 // effectiveEndCap 返回终点线帽样式
 // 返回: LineCap 终点线帽
 func (s StrokeStyle) effectiveEndCap() LineCap {
-	if s.HasEndCap {
-		return s.EndCap
+	if s.EndCap != nil {
+		return *s.EndCap
 	}
 	return s.Cap
 }
@@ -219,15 +220,15 @@ func (s StrokeStyle) effectiveEndCap() LineCap {
 // effectiveDashCap 返回虚线断点线帽样式
 // 返回: LineCap 虚线线帽
 func (s StrokeStyle) effectiveDashCap() LineCap {
-	if s.HasDashCap {
-		return s.DashCap
+	if s.DashCap != nil {
+		return *s.DashCap
 	}
 	return s.Cap
 }
 
 // dashSubpaths 对离散子路径执行精确虚线切分，支持零长点画段与闭合接缝连续合并
 // 入参: subpaths 离散子路径列表, offset 起始偏移（允许负值）, pattern 规范化偶数长虚线数组
-// 返回: []flatSubpath 切分后的子路径列表, error 长度溢出或细分超限错误
+// 返回: []flatSubpath 切分后的子路径列表, error 坐标非法错误
 func dashSubpaths(subpaths []flatSubpath, offset float64, pattern []float64) ([]flatSubpath, error) {
 	period := 0.0
 	for _, v := range pattern {
@@ -257,7 +258,7 @@ func dashSubpaths(subpaths []flatSubpath, offset float64, pattern []float64) ([]
 		}
 		if len(pts) == 1 || (len(pts) == 2 && pts[0].Dist(pts[1]) <= DefaultEpsilon) {
 			if sp.drawn && idx%2 == 0 {
-				out = append(out, flatSubpath{points: []Point{pts[0]}, closed: sp.closed, drawn: true})
+				out = append(out, flatSubpath{points: []Point{pts[0]}, closed: sp.closed, drawn: true, fromStart: !sp.closed, toEnd: !sp.closed})
 			}
 			continue
 		}
@@ -268,13 +269,14 @@ func dashSubpaths(subpaths []flatSubpath, offset float64, pattern []float64) ([]
 		var spOut []flatSubpath
 		var run []Point
 		var runDir Point
-		flush := func() {
+		runFromStart := false
+		flush := func(toEnd bool) {
 			if len(run) > 0 {
-				spOut = append(spOut, flatSubpath{points: run, dir: runDir, drawn: true})
+				spOut = append(spOut, flatSubpath{points: run, dir: runDir, drawn: true, fromStart: runFromStart, toEnd: toEnd})
 				run = nil
+				runFromStart = false
 			}
 		}
-		steps := 0
 		for i := 0; i+1 < len(pts); i++ {
 			a, b := pts[i], pts[i+1]
 			segLen := a.Dist(b)
@@ -287,31 +289,29 @@ func dashSubpaths(subpaths []flatSubpath, offset float64, pattern []float64) ([]
 			segDir := Point{X: (b.X - a.X) / segLen, Y: (b.Y - a.Y) / segLen}
 			for pos := 0.0; ; {
 				for dashLeft <= 0 {
-					steps++
-					if steps > 1<<18 {
-						return nil, ErrLimit
-					}
 					if pattern[idx] == 0 && idx%2 == 0 && len(run) == 0 {
-						spOut = append(spOut, flatSubpath{points: []Point{a.Lerp(b, pos/segLen)}, dir: segDir, drawn: true})
+						atStart := !sp.closed && i == 0 && pos <= DefaultEpsilon
+						atEnd := !sp.closed && i+2 == len(pts) && pos >= segLen-DefaultEpsilon
+						spOut = append(spOut, flatSubpath{points: []Point{a.Lerp(b, pos/segLen)}, dir: segDir, drawn: true, fromStart: atStart, toEnd: atEnd})
 					}
 					idx = (idx + 1) % len(pattern)
 					dashLeft = pattern[idx]
 					if idx%2 == 1 && dashLeft > 0 {
-						flush()
+						flush(!sp.closed && i+2 == len(pts) && pos >= segLen-DefaultEpsilon)
 					}
 				}
 				if pos >= segLen-DefaultEpsilon {
 					break
 				}
 				step := min(dashLeft, segLen-pos)
-				if pos+step == pos || steps > 1<<18 {
-					return nil, ErrLimit
+				if pos+step == pos {
+					break
 				}
-				steps++
 				if idx%2 == 0 {
 					if len(run) == 0 {
 						run = append(run, a.Lerp(b, pos/segLen))
 						runDir = segDir
+						runFromStart = !sp.closed && i == 0 && pos <= DefaultEpsilon
 					}
 					endPt := a.Lerp(b, (pos+step)/segLen)
 					if endPt.Dist(run[len(run)-1]) > DefaultEpsilon {
@@ -322,7 +322,7 @@ func dashSubpaths(subpaths []flatSubpath, offset float64, pattern []float64) ([]
 				dashLeft -= step
 			}
 		}
-		flush()
+		flush(!sp.closed)
 		if sp.closed && len(spOut) > 0 {
 			first, last := &spOut[0], &spOut[len(spOut)-1]
 			if first.points[0].Dist(pts[0]) <= DefaultEpsilon && last.points[len(last.points)-1].Dist(pts[0]) <= DefaultEpsilon {
@@ -520,7 +520,7 @@ func appendStrokeJoin(left, right *[]Point, pivot, d0, d1, n0, n1 Point, halfW, 
 			return
 		}
 		if join == JoinRound {
-			appendArcPoints(left, pivot, n0, n1, halfW, true, tol)
+			appendArcPoints(left, pivot, n0, n1, halfW, false, tol)
 			*right = append(*right, r0, pivot, r1)
 			return
 		}
@@ -591,7 +591,7 @@ func emitLineCap(out *PathBuilder, pivot, dir, from, to Point, halfW float64, ca
 		n0 := from.Sub(pivot).Norm()
 		n1 := to.Sub(pivot).Norm()
 		var pts []Point
-		appendArcPoints(&pts, pivot, n0, n1, halfW, true, tol)
+		appendArcPoints(&pts, pivot, n0, n1, halfW, false, tol)
 		for _, pt := range pts {
 			out.LineTo(pt)
 		}

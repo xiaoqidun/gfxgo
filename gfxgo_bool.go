@@ -547,6 +547,18 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 			kept = append(kept, directedEdge{u: e.v, v: e.u, a: e.b, b: e.a, angle: math.Atan2(e.a.Y-e.b.Y, e.a.X-e.b.X)})
 		}
 	}
+	slices.SortFunc(kept, func(x, y directedEdge) int {
+		if c := cmp.Compare(x.u.x, y.u.x); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.u.y, y.u.y); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.v.x, y.v.x); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.v.y, y.v.y)
+	})
 	return stitchDirectedEdges(kept)
 }
 

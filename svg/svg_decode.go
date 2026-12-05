@@ -24,13 +24,13 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// Document 表示解析后的只读SVG文档树与视口元数据，支持按不同选项重复构建场景
+// Document 表示解析后的只读不可变SVG文档树与视口元数据，支持并发按不同选项重复构建场景
 type Document struct {
-	Width               float64
-	Height              float64
-	ViewBox             gfxgo.Rect
-	HasViewBox          bool
-	PreserveAspectRatio string
+	width               float64
+	height              float64
+	viewBox             gfxgo.Rect
+	hasViewBox          bool
+	preserveAspectRatio string
 	root                *svgNode
 	defs                map[string]*svgNode
 	rules               []cssRule
@@ -49,6 +49,42 @@ type svgNode struct {
 	text     string
 	rawXML   []byte
 	children []*svgNode
+}
+
+// Width 返回文档解析后的逻辑视口宽度（单位为逻辑像素）
+// 返回: float64 逻辑视口宽度
+func (d *Document) Width() float64 {
+	if d == nil {
+		return 0
+	}
+	return d.width
+}
+
+// Height 返回文档解析后的逻辑视口高度（单位为逻辑像素）
+// 返回: float64 逻辑视口高度
+func (d *Document) Height() float64 {
+	if d == nil {
+		return 0
+	}
+	return d.height
+}
+
+// ViewBox 返回根SVG声明的viewBox视口矩形及是否存在标志
+// 返回: gfxgo.Rect viewBox矩形, bool 是否显式声明
+func (d *Document) ViewBox() (gfxgo.Rect, bool) {
+	if d == nil {
+		return gfxgo.Rect{}, false
+	}
+	return d.viewBox, d.hasViewBox
+}
+
+// PreserveAspectRatio 返回根SVG声明的preserveAspectRatio属性值
+// 返回: string 纵横比对齐配置
+func (d *Document) PreserveAspectRatio() string {
+	if d == nil {
+		return ""
+	}
+	return d.preserveAspectRatio
 }
 
 // parseSVGDocument 流式解析SVG XML文档为只读Document对象并索引全部id定义与样式规则
@@ -190,36 +226,36 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 func (d *Document) resolveRootViewport() {
 	root := d.root
 	if vb, ok := parseViewBox(root.attrs["viewbox"]); ok {
-		d.ViewBox = vb
-		d.HasViewBox = true
+		d.viewBox = vb
+		d.hasViewBox = true
 	}
-	d.PreserveAspectRatio = strings.TrimSpace(root.attrs["preserveaspectratio"])
+	d.preserveAspectRatio = strings.TrimSpace(root.attrs["preserveaspectratio"])
 	wRaw := strings.TrimSpace(root.attrs["width"])
 	hRaw := strings.TrimSpace(root.attrs["height"])
 	w, hasW := parseViewportLength(wRaw, d.defaultW, d.dpi)
 	h, hasH := parseViewportLength(hRaw, d.defaultH, d.dpi)
 	switch {
 	case hasW && hasH:
-		d.Width, d.Height = w, h
-	case hasW && d.HasViewBox:
-		d.Width = w
-		d.Height = w * d.ViewBox.Height() / d.ViewBox.Width()
-	case hasH && d.HasViewBox:
-		d.Height = h
-		d.Width = h * d.ViewBox.Width() / d.ViewBox.Height()
-	case d.HasViewBox:
-		d.Width = d.ViewBox.Width()
-		d.Height = d.ViewBox.Height()
+		d.width, d.height = w, h
+	case hasW && d.hasViewBox:
+		d.width = w
+		d.height = w * d.viewBox.Height() / d.viewBox.Width()
+	case hasH && d.hasViewBox:
+		d.height = h
+		d.width = h * d.viewBox.Width() / d.viewBox.Height()
+	case d.hasViewBox:
+		d.width = d.viewBox.Width()
+		d.height = d.viewBox.Height()
 	default:
 		if hasW {
-			d.Width = w
+			d.width = w
 		} else {
-			d.Width = d.defaultW
+			d.width = d.defaultW
 		}
 		if hasH {
-			d.Height = h
+			d.height = h
 		} else {
-			d.Height = d.defaultH
+			d.height = d.defaultH
 		}
 	}
 }

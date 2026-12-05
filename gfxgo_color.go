@@ -112,12 +112,6 @@ func Rec2020() ColorSpace {
 	return ColorSpace{Primaries: PrimariesRec2020, Transfer: TransferSRGB}
 }
 
-// ScRGB 返回无界线性扩展范围scRGB色彩空间
-// 返回: ColorSpace scRGB色彩空间
-func ScRGB() ColorSpace {
-	return ColorSpace{Primaries: PrimariesSRGB, Transfer: TransferLinear}
-}
-
 // PQColorSpace 返回BT.2100 PQ HDR色彩空间
 // 返回: ColorSpace PQ HDR色彩空间
 func PQColorSpace() ColorSpace {
@@ -259,19 +253,22 @@ func (c Color) Lerp(other Color, t float32) Color {
 	}
 }
 
-// LerpOklab 在Oklab感知均匀色彩空间内插值到目标颜色（CSS Color 4）
+// LerpOklab 按CSS Color 4规范在预乘Alpha的Oklab感知均匀空间内插值到目标颜色
 // 入参: other 目标颜色, t 插值因子
 // 返回: Color 感知均匀插值颜色
 func (c Color) LerpOklab(other Color, t float32) Color {
-	l1, a1, b1 := linearSRGBToOklab(srgbToLinear(float64(c.R)), srgbToLinear(float64(c.G)), srgbToLinear(float64(c.B)))
-	l2, a2, b2 := linearSRGBToOklab(srgbToLinear(float64(other.R)), srgbToLinear(float64(other.G)), srgbToLinear(float64(other.B)))
 	ft := float64(t)
 	fu := 1 - ft
-	alpha := float64(c.A)*fu + float64(other.A)*ft
+	w1 := float64(clampUnit32(c.A)) * fu
+	w2 := float64(clampUnit32(other.A)) * ft
+	alpha := w1 + w2
 	if alpha <= 1e-7 {
 		return Transparent
 	}
-	r, g, b := oklabToLinearSRGB(l1*fu+l2*ft, a1*fu+a2*ft, b1*fu+b2*ft)
+	l1, a1, b1 := linearSRGBToOklab(srgbToLinear(float64(c.R)), srgbToLinear(float64(c.G)), srgbToLinear(float64(c.B)))
+	l2, a2, b2 := linearSRGBToOklab(srgbToLinear(float64(other.R)), srgbToLinear(float64(other.G)), srgbToLinear(float64(other.B)))
+	inv := 1 / alpha
+	r, g, b := oklabToLinearSRGB((l1*w1+l2*w2)*inv, (a1*w1+a2*w2)*inv, (b1*w1+b2*w2)*inv)
 	return Color{
 		R: float32(linearToSRGB(r)),
 		G: float32(linearToSRGB(g)),
@@ -353,6 +350,9 @@ func decodeTransfer(cs ColorSpace, v float64) float64 {
 	case TransferLinear:
 		return v
 	case TransferGamma:
+		if cs.Gamma <= 0 || math.IsNaN(cs.Gamma) || math.IsInf(cs.Gamma, 0) {
+			return srgbToLinear(v)
+		}
 		if v < 0 {
 			return -math.Pow(-v, cs.Gamma)
 		}
@@ -374,6 +374,9 @@ func encodeTransfer(cs ColorSpace, v float64) float64 {
 	case TransferLinear:
 		return v
 	case TransferGamma:
+		if cs.Gamma <= 0 || math.IsNaN(cs.Gamma) || math.IsInf(cs.Gamma, 0) {
+			return linearToSRGB(v)
+		}
 		inv := 1.0 / cs.Gamma
 		if v < 0 {
 			return -math.Pow(-v, inv)

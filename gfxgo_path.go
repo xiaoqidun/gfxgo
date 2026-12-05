@@ -149,7 +149,7 @@ func (p Path) Transform(m Matrix) Path {
 		return p
 	}
 	if !m.IsAffine() {
-		p = p.Flatten(DefaultTolerance)
+		p = p.Flatten(DefaultTolerance / max(m.MaxScale(), 1))
 	}
 	d := p.data
 	pts := make([]Point, len(d.points))

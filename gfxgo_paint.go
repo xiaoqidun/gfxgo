@@ -225,8 +225,8 @@ func SweepGradient(center Point, startAngle, endAngle float64, stops []ColorStop
 			EndAngle:    endAngle,
 			Stops:       cloneSortedStops(stops),
 			Spread:      spread,
-			ExtendStart: true,
-			ExtendEnd:   true,
+			ExtendStart: spread != SpreadNone,
+			ExtendEnd:   spread != SpreadNone,
 			Matrix:      Identity(),
 		},
 	}
@@ -238,7 +238,7 @@ func SweepGradient(center Point, startAngle, endAngle float64, stops []ColorStop
 func MeshGradient(triangles []MeshTriangle, bg *Color) Paint {
 	cp := make([]MeshTriangle, len(triangles))
 	copy(cp, triangles)
-	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Triangles: cp, Background: bg, Matrix: Identity()}}
+	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Triangles: cp, Background: cloneColorPtr(bg), Matrix: Identity()}}
 }
 
 // CoonsPatch 由12个边界三次贝塞尔控制点与四角颜色构造双三次Coons曲面片
@@ -272,7 +272,16 @@ func CoonsPatch(p00, p10, p20, p30, p31, p32, p33, p23, p13, p03, p02, p01 Point
 func MeshPatchGradient(patches []MeshPatch, bg *Color) Paint {
 	cp := make([]MeshPatch, len(patches))
 	copy(cp, patches)
-	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Patches: cp, Background: bg, Matrix: Identity()}}
+	return Paint{Kind: PaintMesh, Mesh: &MeshSpec{Patches: cp, Background: cloneColorPtr(bg), Matrix: Identity()}}
+}
+
+// PatternPaint 构造平铺矢量或位图底纹着色器
+// 入参: spec 底纹参数配置
+// 返回: Paint 底纹着色器
+func PatternPaint(spec PatternSpec) Paint {
+	cp := spec
+	cp.Matrix = normalizeMatrix(cp.Matrix)
+	return Paint{Kind: PaintPattern, Pattern: &cp}
 }
 
 // ImagePaint 构造图像着色器
@@ -302,6 +311,17 @@ func ShaderPaint(sample func(pt Point) Color, m Matrix) Paint {
 			Matrix: normalizeMatrix(m),
 		},
 	}
+}
+
+// cloneColorPtr 复制可选颜色指针防止外部修改影响不可变着色器
+// 入参: c 可选颜色指针
+// 返回: *Color 独立颜色副本
+func cloneColorPtr(c *Color) *Color {
+	if c == nil {
+		return nil
+	}
+	v := *c
+	return &v
 }
 
 // cloneSortedStops 复制并按Offset升序排列色标切片
@@ -486,13 +506,7 @@ func evalGradientColor(g *GradientSpec, t float64) Color {
 	f := float32((t - s0.Offset) / span)
 	switch g.Interp {
 	case GradientInterpPremul:
-		p0, p1 := s0.Color.Premul(), s1.Color.Premul()
-		pm := p0.Lerp(p1, f)
-		if pm.A <= 1e-6 {
-			return Transparent
-		}
-		invA := 1 / pm.A
-		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A}
+		return s0.Color.Lerp(s1.Color, f)
 	case GradientInterpOklab:
 		return s0.Color.LerpOklab(s1.Color, f)
 	case GradientInterpLinear:
@@ -500,7 +514,13 @@ func evalGradientColor(g *GradientSpec, t float64) Color {
 		l1 := SRGB().ToLinear(s1.Color)
 		return SRGB().FromLinear(l0.Lerp(l1, f))
 	default:
-		return s0.Color.Lerp(s1.Color, f)
+		u := 1 - f
+		return Color{
+			R: s0.Color.R*u + s1.Color.R*f,
+			G: s0.Color.G*u + s1.Color.G*f,
+			B: s0.Color.B*u + s1.Color.B*f,
+			A: s0.Color.A*u + s1.Color.A*f,
+		}
 	}
 }
 
@@ -796,14 +816,4 @@ func bilerpPatchColor(cols [2][2]Color, u, v float64) Color {
 	bottom := cols[0][0].Lerp(cols[1][0], fu)
 	top := cols[0][1].Lerp(cols[1][1], fu)
 	return bottom.Lerp(top, fv)
-}
-
-// sampleMeshAt 在网格局部坐标处执行重心插值采样
-// 入参: m 网格渐变参数, pt 局部坐标
-// 返回: Color 采样颜色, bool 是否命中网格或背景
-func sampleMeshAt(m *MeshSpec, pt Point) (Color, bool) {
-	if m == nil {
-		return Transparent, false
-	}
-	return buildMeshBVH(m, m.Tolerance).sample(pt)
 }

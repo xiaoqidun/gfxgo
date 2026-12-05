@@ -69,7 +69,7 @@ type TextSpan struct {
 	FontSize   float64
 	FontWeight string
 	FontStyle  string
-	Anchor     string
+	TextAnchor string
 }
 
 // FilterDef 描述SVG滤镜定义节点的标识、属性与原始内部XML片段
@@ -162,6 +162,12 @@ func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts EncodeOpt
 			return err
 		}
 		enc.flushPendingFill()
+		for enc.layerDepth > 0 {
+			_ = enc.PopLayer()
+		}
+		for len(enc.tagStack) > 0 {
+			_ = enc.PopTag()
+		}
 	}
 	bw := bufio.NewWriterSize(w, 32<<10)
 	_, _ = bw.WriteString(`<svg xmlns="http://www.w3.org/2000/svg" width="`)
@@ -291,7 +297,7 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 	if path.Empty() {
 		return nil
 	}
-	if style.Align != gfxgo.AlignCenter || style.HasStartCap || style.HasEndCap || style.HasDashCap {
+	if style.Align != gfxgo.AlignCenter || style.StartCap != nil || style.EndCap != nil || style.DashCap != nil {
 		outlined, err := gfxgo.StrokePath(path, style)
 		if err != nil {
 			return err
@@ -338,9 +344,9 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 	case gfxgo.JoinArcs:
 		e.body.WriteString(` stroke-linejoin="arcs"`)
 	}
-	if style.MiterLimit > 0 && math.Abs(style.MiterLimit-4) > 1e-4 {
+	if style.MiterLimit != nil && *style.MiterLimit > 0 && math.Abs(*style.MiterLimit-4) > 1e-4 {
 		e.body.WriteString(` stroke-miterlimit="`)
-		e.body.WriteString(e.fmtNum(style.MiterLimit))
+		e.body.WriteString(e.fmtNum(*style.MiterLimit))
 		e.body.WriteByte('"')
 	}
 	if len(style.Dashes) > 0 {
@@ -490,9 +496,9 @@ func (e *encoder) PushLayer(spec gfxgo.LayerSpec, matrix gfxgo.Matrix) error {
 			e.body.WriteString(`)"`)
 		}
 	}
-	if spec.HasOpacity && spec.Opacity < 1-1e-4 {
+	if spec.Opacity != nil && *spec.Opacity < 1-1e-4 {
 		e.body.WriteString(` opacity="`)
-		e.body.WriteString(e.fmtNum(float64(spec.Opacity)))
+		e.body.WriteString(e.fmtNum(float64(*spec.Opacity)))
 		e.body.WriteByte('"')
 	}
 	if blend := svgBlendName(spec.Blend); blend != "" {

@@ -17,6 +17,7 @@ package gfxgo
 import (
 	"context"
 	"image"
+	"math"
 )
 
 // MaskMode 定义柔边蒙版通道提取方式（支持Alpha与亮度通道）
@@ -48,8 +49,7 @@ type Filter interface {
 type LayerSpec struct {
 	Clip           Path
 	ClipRule       FillRule
-	Opacity        float32
-	HasOpacity     bool
+	Opacity        *float32
 	Blend          BlendMode
 	Isolated       bool
 	Knockout       bool
@@ -76,13 +76,13 @@ type shapeTracker struct {
 	shape  []float32
 }
 
-// effectiveOpacity 返回归一化后的图层透明度（未显式设置时为1）
+// effectiveOpacity 返回归一化后的图层透明度（未指定时为1）
 // 返回: float32 有效透明度[0,1]
 func (l LayerSpec) effectiveOpacity() float32 {
-	if !l.HasOpacity && l.Opacity == 0 {
+	if l.Opacity == nil {
 		return 1
 	}
-	return clampUnit32(l.Opacity)
+	return clampUnit32(*l.Opacity)
 }
 
 // needsOffscreen 判断图层是否必须分配离屏隔离表面进行合成
@@ -102,31 +102,68 @@ func (t *shapeTracker) record(x, y int, shape float32) {
 	t.shape[idx] = cur + shape - cur*shape
 }
 
-// renderSoftMask 将SoftMask配置的矢量Scene或位图Surface光栅化到当前瓦片区域
+// renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至当前瓦片区域
 // 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, tileRect 瓦片矩形, opts 渲染选项
-// 返回: *Surface 与瓦片同尺寸的蒙版表面, error 预算或渲染错误
-func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectangle, opts RenderOptions) (*Surface, error) {
-	if mask.Surface != nil && mask.Scene == nil {
-		return mask.Surface, nil
+// 返回: *Surface 与瓦片同尺寸的蒙版表面, int64 记账内存字节数, error 预算或渲染错误
+func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectangle, opts RenderOptions) (*Surface, int64, error) {
+	if mask == nil || (mask.Scene == nil && mask.Surface == nil) {
+		return nil, 0, nil
 	}
-	if mask.Scene == nil {
-		return nil, nil
+	w, h := tileRect.Dx(), tileRect.Dy()
+	memBytes := int64(w) * int64(h) * 4
+	if err := b.addMemory(memBytes); err != nil {
+		return nil, 0, err
 	}
-	if err := b.addMemory(int64(tileRect.Dx()) * int64(tileRect.Dy()) * 4); err != nil {
-		return nil, err
-	}
-	surf, err := NewSurface(tileRect.Dx(), tileRect.Dy(), PixelRGBA8Premul, opts.ColorSpace)
+	surf, err := NewSurface(w, h, PixelRGBA8Premul, opts.ColorSpace)
 	if err != nil {
-		return nil, err
+		b.releaseMemory(memBytes)
+		return nil, 0, err
 	}
 	if mask.Backdrop.A > 0 {
 		surf.Clear(mask.Backdrop)
 	}
-	m := Translate(-float64(tileRect.Min.X), -float64(tileRect.Min.Y)).Mul(mat.Mul(normalizeMatrix(mask.Matrix)))
-	if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: opts.ColorSpace, Workers: 1, Limits: b.limits}); err != nil {
-		return nil, err
+	if mask.Scene != nil {
+		m := Translate(-float64(tileRect.Min.X), -float64(tileRect.Min.Y)).Mul(mat.Mul(normalizeMatrix(mask.Matrix)))
+		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: opts.ColorSpace, Workers: 1, Limits: b.limits}); err != nil {
+			b.releaseMemory(memBytes)
+			return nil, 0, err
+		}
+		return surf, memBytes, nil
 	}
-	return surf, nil
+	src := mask.Surface
+	if !src.valid() {
+		return surf, memBytes, nil
+	}
+	bounds := mask.Bounds
+	if bounds.Empty() {
+		bounds = RectXYWH(0, 0, float64(src.Width), float64(src.Height))
+	}
+	totalMat := mat.Mul(normalizeMatrix(mask.Matrix))
+	inv, ok := totalMat.Invert()
+	if !ok {
+		return surf, memBytes, nil
+	}
+	sxToPix := float64(src.Width) / bounds.Width()
+	syToPix := float64(src.Height) / bounds.Height()
+	scaleX := math.Hypot(inv[0], inv[3]) * sxToPix
+	scaleY := math.Hypot(inv[1], inv[4]) * syToPix
+	for y := tileRect.Min.Y; y < tileRect.Max.Y; y++ {
+		dy := y - tileRect.Min.Y
+		for x := tileRect.Min.X; x < tileRect.Max.X; x++ {
+			lp := inv.TransformPoint(Point{X: float64(x) + 0.5, Y: float64(y) + 0.5})
+			if lp.X < bounds.Min.X || lp.X > bounds.Max.X || lp.Y < bounds.Min.Y || lp.Y > bounds.Max.Y {
+				continue
+			}
+			u := (lp.X - bounds.Min.X) * sxToPix
+			v := (lp.Y - bounds.Min.Y) * syToPix
+			pm := sampleSurfacePremul(src, u, v, FilterBilinear, SpreadPad, scaleX, scaleY)
+			if pm.A <= 1e-6 {
+				continue
+			}
+			writeBlendedPremulPixel(surf, x-tileRect.Min.X, dy, pm, 255, BlendNormal)
+		}
+	}
+	return surf, memBytes, nil
 }
 
 // applyBackdropFilter 截取父表面背景区域执行背景滤镜并按图层裁剪与蒙版写回父表面
@@ -134,9 +171,11 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 // 返回: error 内存限额或滤镜错误
 func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image.Point, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskSpec *SoftMask, clipMask []byte) error {
 	w, h := offRect.Dx(), offRect.Dy()
-	if err := b.addMemory(int64(w) * int64(h) * int64(dst.Format.BytesPerPixel(dst.Channels))); err != nil {
+	memBytes := int64(w) * int64(h) * int64(dst.Format.BytesPerPixel())
+	if err := b.addMemory(memBytes); err != nil {
 		return err
 	}
+	defer b.releaseMemory(memBytes)
 	backdrop, err := NewSurface(w, h, dst.Format, dst.Space)
 	if err != nil {
 		return err
@@ -304,11 +343,7 @@ func writeKnockoutPremulPixel(ks *knockoutState, target *Surface, dstX, dstY int
 	r := pm
 	if !ks.isolated && ks.backdrop != nil {
 		b0 := ks.backdrop.PixelPremulAt(dstX, dstY)
-		if !target.Space.IsSRGB() {
-			r = premulSpaceToSRGB(BlendPremul(premulSRGBToSpace(pm, target.Space), premulSRGBToSpace(b0, target.Space), mode), target.Space)
-		} else {
-			r = BlendPremul(pm, b0, mode)
-		}
+		r = blendPremulInSpace(pm, b0, target.Space, mode)
 	}
 	prev := target.PixelPremulAt(dstX, dstY)
 	inv := 1 - shape

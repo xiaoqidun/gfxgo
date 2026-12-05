@@ -121,13 +121,13 @@ func (d *Document) BuildScene(ctx context.Context, opts DecodeOptions) (*gfxgo.S
 	if strings.EqualFold(rootStyle.display, "none") {
 		return rec.Finish(), nil
 	}
-	vpW, vpH := d.Width, d.Height
-	if d.HasViewBox {
-		vpW, vpH = d.ViewBox.Width(), d.ViewBox.Height()
+	vpW, vpH := d.width, d.height
+	if d.hasViewBox {
+		vpW, vpH = d.viewBox.Width(), d.viewBox.Height()
 	}
 	hasRootTransform := false
-	if d.HasViewBox && d.Width > 0 && d.Height > 0 {
-		m := computeViewBoxMatrix(d.ViewBox, gfxgo.RectXYWH(0, 0, d.Width, d.Height), d.PreserveAspectRatio)
+	if d.hasViewBox && d.width > 0 && d.height > 0 {
+		m := computeViewBoxMatrix(d.viewBox, gfxgo.RectXYWH(0, 0, d.width, d.height), d.preserveAspectRatio)
 		if !m.IsIdentity() {
 			rec.Save()
 			rec.Concat(m)
@@ -382,8 +382,7 @@ func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computed
 	var layerSpec gfxgo.LayerSpec
 	needLayer := false
 	if st.opacity < 1-1e-4 {
-		layerSpec.Opacity = st.opacity
-		layerSpec.HasOpacity = true
+		layerSpec.Opacity = new(st.opacity)
 		layerSpec.Isolated = true
 		needLayer = true
 	}
@@ -684,7 +683,7 @@ func (e *evaluator) evalText(rec *gfxgo.Recorder, node *svgNode, st computedStyl
 		FontSize:   st.fontSize,
 		FontWeight: st.fontWeight,
 		FontStyle:  st.fontStyle,
-		Anchor:     st.textAnchor,
+		TextAnchor: st.textAnchor,
 	}
 	p, err := e.opts.ResolveText(e.ctx, span)
 	if err != nil || p.Empty() {
@@ -861,7 +860,7 @@ func (e *evaluator) drawShape(rec *gfxgo.Recorder, path gfxgo.Path, st computedS
 			Width:      width,
 			Cap:        st.strokeCap,
 			Join:       st.strokeJoin,
-			MiterLimit: st.strokeMiterLimit,
+			MiterLimit: new(st.strokeMiterLimit),
 			Hairline:   strings.Contains(st.vectorEffect, "non-scaling-stroke"),
 		}
 		if dash := strings.TrimSpace(st.strokeDashArray); dash != "" && !strings.EqualFold(dash, "none") {
@@ -1227,7 +1226,7 @@ func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxg
 	}
 	subRec := gfxgo.NewRecorder()
 	if opacity < 1-1e-4 {
-		subRec.PushLayer(gfxgo.LayerSpec{Opacity: opacity, HasOpacity: true, Isolated: true})
+		subRec.PushLayer(gfxgo.LayerSpec{Opacity: new(opacity), Isolated: true})
 	}
 	childW, childH := pw, ph
 	if vbRaw, ok := chainAttr(chain, "viewbox"); ok {
@@ -1257,17 +1256,14 @@ func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxg
 	if px != 0 || py != 0 {
 		mat = mat.Mul(gfxgo.Translate(px, py))
 	}
-	return gfxgo.Paint{
-		Kind: gfxgo.PaintPattern,
-		Pattern: &gfxgo.PatternSpec{
-			Scene:  subRec.Finish(),
-			Bounds: gfxgo.RectXYWH(0, 0, pw, ph),
-			XStep:  pw,
-			YStep:  ph,
-			Matrix: mat,
-			Filter: gfxgo.FilterBilinear,
-		},
-	}, true, nil
+	return gfxgo.PatternPaint(gfxgo.PatternSpec{
+		Scene:  subRec.Finish(),
+		Bounds: gfxgo.RectXYWH(0, 0, pw, ph),
+		XStep:  pw,
+		YStep:  ph,
+		Matrix: mat,
+		Filter: gfxgo.FilterBilinear,
+	}), true, nil
 }
 
 // resolveClipPath 解析<clipPath>定义及其嵌套裁剪为合并后的gfxgo.Path与裁剪规则

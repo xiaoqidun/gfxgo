@@ -33,7 +33,6 @@ const (
 	PixelAlpha8
 	PixelGray8
 	PixelGray16
-	PixelDeviceN16
 )
 
 // Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深及image.Image零拷贝互操作
@@ -48,10 +47,20 @@ type Surface struct {
 	Data     []byte
 }
 
-// BytesPerPixel 返回指定像素格式与通道数对应的单像素字节数
-// 入参: channels 设备通道数（仅PixelDeviceN16使用）
+// Channels 返回像素格式对应的颜色或掩码通道数
+// 返回: int 通道数
+func (f PixelFormat) Channels() int {
+	switch f {
+	case PixelAlpha8, PixelGray8, PixelGray16:
+		return 1
+	default:
+		return 4
+	}
+}
+
+// BytesPerPixel 返回像素格式对应的单像素字节数
 // 返回: int 单像素字节数
-func (f PixelFormat) BytesPerPixel(channels int) int {
+func (f PixelFormat) BytesPerPixel() int {
 	switch f {
 	case PixelRGBA8Premul, PixelBGRA8Premul:
 		return 4
@@ -63,11 +72,6 @@ func (f PixelFormat) BytesPerPixel(channels int) int {
 		return 1
 	case PixelGray16:
 		return 2
-	case PixelDeviceN16:
-		if channels < 1 {
-			return 2
-		}
-		return channels * 2
 	default:
 		return 4
 	}
@@ -77,31 +81,27 @@ func (f PixelFormat) BytesPerPixel(channels int) int {
 // 入参: w 宽度, h 高度, format 像素格式, space 色彩空间
 // 返回: *Surface 像素表面, error 参数错误
 func NewSurface(w, h int, format PixelFormat, space ColorSpace) (*Surface, error) {
-	return NewDeviceSurface(w, h, 4, format, space)
-}
-
-// NewDeviceSurface 分配支持自定义通道数的像素表面（含DeviceN16设备色输出）
-// 入参: w 宽度, h 高度, channels 通道数, format 像素格式, space 色彩空间
-// 返回: *Surface 像素表面, error 参数错误
-func NewDeviceSurface(w, h, channels int, format PixelFormat, space ColorSpace) (*Surface, error) {
 	if w <= 0 || h <= 0 {
 		return nil, ErrInvalid
 	}
-	bpp := format.BytesPerPixel(channels)
-	stride := w * bpp
-	total := int64(stride) * int64(h)
-	if total <= 0 || total > int64(math.MaxInt32) {
-		return nil, ErrLimit
+	bpp := format.BytesPerPixel()
+	if int64(w) > int64(math.MaxInt)/int64(bpp) {
+		return nil, ErrInvalid
 	}
+	stride := w * bpp
+	if int64(h) > int64(math.MaxInt)/int64(stride) {
+		return nil, ErrInvalid
+	}
+	total := stride * h
 	return &Surface{
 		ID:       allocResourceID(),
 		Width:    w,
 		Height:   h,
 		Stride:   stride,
-		Channels: channels,
+		Channels: format.Channels(),
 		Format:   format,
 		Space:    space,
-		Data:     make([]byte, int(total)),
+		Data:     make([]byte, total),
 	}, nil
 }
 
@@ -114,10 +114,17 @@ func SurfaceFromRGBA(img *image.RGBA, space ColorSpace) (*Surface, error) {
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
+	if w <= 0 || h <= 0 || img.Stride < w*4 {
 		return nil, ErrInvalid
 	}
 	offset := img.PixOffset(b.Min.X, b.Min.Y)
+	if offset < 0 || offset > len(img.Pix) {
+		return nil, ErrInvalid
+	}
+	need := int64(h-1)*int64(img.Stride) + int64(w)*4
+	if int64(len(img.Pix)-offset) < need {
+		return nil, ErrInvalid
+	}
 	return &Surface{
 		ID:       allocResourceID(),
 		Width:    w,
@@ -238,8 +245,9 @@ func (s *Surface) Clear(c Color) {
 		return
 	}
 	if c.A <= 0 {
+		rowBytes := s.Width * s.Format.BytesPerPixel()
 		for y := range s.Height {
-			row := s.Data[y*s.Stride : y*s.Stride+s.Width*s.Format.BytesPerPixel(s.Channels)]
+			row := s.Data[y*s.Stride : y*s.Stride+rowBytes]
 			clear(row)
 		}
 		return
@@ -295,6 +303,26 @@ func (s *Surface) Clear(c Color) {
 			for x := range row {
 				row[x] = a
 			}
+		}
+	case PixelGray8:
+		pm := c.Premul()
+		g := clampByte((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 255.0)
+		for y := range s.Height {
+			row := s.Data[y*s.Stride : y*s.Stride+s.Width]
+			for x := range row {
+				row[x] = g
+			}
+		}
+	case PixelGray16:
+		pm := c.Premul()
+		g := clampUint16((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 65535.0)
+		rowBytes := s.Width * 2
+		first := s.Data[:rowBytes]
+		for i := 0; i < rowBytes; i += 2 {
+			binary.LittleEndian.PutUint16(first[i:], g)
+		}
+		for y := 1; y < s.Height; y++ {
+			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
 		}
 	}
 }
@@ -430,6 +458,11 @@ func (s *Surface) SetPixelPremul(x, y int, c Color) {
 		binary.LittleEndian.PutUint32(s.Data[o+12:], math.Float32bits(c.A))
 	case PixelAlpha8:
 		s.Data[y*s.Stride+x] = clampByte(float64(c.A) * 255.0)
+	case PixelGray8:
+		s.Data[y*s.Stride+x] = clampByte((0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)) * 255.0)
+	case PixelGray16:
+		o := y*s.Stride + x*2
+		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16((0.2126*float64(c.R)+0.7152*float64(c.G)+0.0722*float64(c.B))*65535.0))
 	}
 }
 
@@ -448,4 +481,19 @@ func (s *Surface) RGBA8At(x, y int) color.RGBA {
 		B: clampByte(float64(px.B) * 255.0),
 		A: clampByte(float64(px.A) * 255.0),
 	}
+}
+
+// valid 检查像素表面尺寸、行跨度与底层字节缓冲长度是否一致
+// 返回: bool 是否合法可用
+func (s *Surface) valid() bool {
+	if s == nil || s.Width <= 0 || s.Height <= 0 {
+		return false
+	}
+	bpp := s.Format.BytesPerPixel()
+	rowBytes := int64(s.Width) * int64(bpp)
+	if int64(s.Stride) < rowBytes {
+		return false
+	}
+	need := int64(s.Height-1)*int64(s.Stride) + rowBytes
+	return int64(len(s.Data)) >= need
 }

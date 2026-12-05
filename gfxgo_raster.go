@@ -116,9 +116,13 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 	if tol <= 0 {
 		tol = 0.25
 	}
-	var cur, start Point
+	var cur, start, srcCur, srcStart Point
 	hasOpen := false
 	isAffine := m.IsAffine()
+	invTol := tol
+	if !isAffine {
+		invTol = tol / max(m.MaxScale(), 1e-6)
+	}
 	for seg := range path.Segments() {
 		switch seg.Verb {
 		case VerbMove:
@@ -126,14 +130,14 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 				r.addLine(cur, start)
 			}
 			pt := m.TransformPoint(seg.P0)
-			cur, start, hasOpen = pt, pt, true
+			cur, start, srcCur, srcStart, hasOpen = pt, pt, seg.P0, seg.P0, true
 		case VerbLine:
 			pt := m.TransformPoint(seg.P0)
 			if !hasOpen {
-				cur, start, hasOpen = pt, pt, true
+				cur, start, srcCur, srcStart, hasOpen = pt, pt, seg.P0, seg.P0, true
 			} else {
 				r.addLine(cur, pt)
-				cur = pt
+				cur, srcCur = pt, seg.P0
 			}
 		case VerbQuad:
 			if isAffine {
@@ -143,42 +147,57 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 					r.addLine(prev, next)
 					prev = next
 				})
-				cur = p2
+				cur, srcCur = p2, seg.P1
 			} else {
-				invTol := tol / max(m.MaxScale(), 1e-6)
 				prev := cur
-				srcStart := seg.P0
-				if inv, ok := m.Invert(); ok {
-					srcStart = inv.TransformPoint(cur)
-				}
-				FlattenQuad(srcStart, seg.P0, seg.P1, invTol, func(next Point) {
+				FlattenQuad(srcCur, seg.P0, seg.P1, invTol, func(next Point) {
 					tp := m.TransformPoint(next)
 					r.addLine(prev, tp)
 					prev = tp
 				})
-				cur = prev
+				cur, srcCur = prev, seg.P1
 			}
 		case VerbCubic:
-			p1, p2, p3 := m.TransformPoint(seg.P0), m.TransformPoint(seg.P1), m.TransformPoint(seg.P2)
-			prev := cur
-			FlattenCubic(cur, p1, p2, p3, tol, func(next Point) {
-				r.addLine(prev, next)
-				prev = next
-			})
-			cur = p3
+			if isAffine {
+				p1, p2, p3 := m.TransformPoint(seg.P0), m.TransformPoint(seg.P1), m.TransformPoint(seg.P2)
+				prev := cur
+				FlattenCubic(cur, p1, p2, p3, tol, func(next Point) {
+					r.addLine(prev, next)
+					prev = next
+				})
+				cur, srcCur = p3, seg.P2
+			} else {
+				prev := cur
+				FlattenCubic(srcCur, seg.P0, seg.P1, seg.P2, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					r.addLine(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, seg.P2
+			}
 		case VerbConic:
-			p1, p2 := m.TransformPoint(seg.P0), m.TransformPoint(seg.P1)
-			prev := cur
-			FlattenConic(cur, p1, p2, seg.Weight, tol, func(next Point) {
-				r.addLine(prev, next)
-				prev = next
-			})
-			cur = p2
+			if isAffine {
+				p1, p2 := m.TransformPoint(seg.P0), m.TransformPoint(seg.P1)
+				prev := cur
+				FlattenConic(cur, p1, p2, seg.Weight, tol, func(next Point) {
+					r.addLine(prev, next)
+					prev = next
+				})
+				cur, srcCur = p2, seg.P1
+			} else {
+				prev := cur
+				FlattenConic(srcCur, seg.P0, seg.P1, seg.Weight, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					r.addLine(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, seg.P1
+			}
 		case VerbClose:
 			if hasOpen && cur != start {
 				r.addLine(cur, start)
 			}
-			cur, hasOpen = start, false
+			cur, srcCur, hasOpen = start, srcStart, false
 		}
 	}
 	if hasOpen && cur != start {

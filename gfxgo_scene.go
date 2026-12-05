@@ -14,7 +14,11 @@
 
 package gfxgo
 
-import "context"
+import (
+	"context"
+	"maps"
+	"slices"
+)
 
 // sceneOp 定义SoA紧凑场景指令集操作码
 type sceneOp uint8
@@ -112,27 +116,29 @@ type Scene struct {
 	layerCmds []layerCmd
 }
 
-// Recorder 录制二维绘图命令并冻结为不可变Scene，支持变换栈与图层栈
+// Recorder 录制二维绘图命令并冻结为不可变Scene，零值可用且支持变换栈与图层栈
 type Recorder struct {
-	matStack  []Matrix
-	curMat    Matrix
-	ops       []sceneOp
-	opIndex   []int
-	matrices  []Matrix
-	paths     []Path
-	paints    []Paint
-	strokes   []StrokeStyle
-	surfaces  []*Surface
-	layers    []LayerSpec
-	tags      []Tag
-	subScenes []*Scene
-	fills     []fillCmd
-	strokeOps []strokeCmd
-	images    []imageCmd
-	subCmds   []subSceneCmd
-	layerCmds []layerCmd
-	bounds    Rect
-	hasBounds bool
+	matStack   []Matrix
+	curMat     Matrix
+	layerDepth int
+	tagDepth   int
+	ops        []sceneOp
+	opIndex    []int
+	matrices   []Matrix
+	paths      []Path
+	paints     []Paint
+	strokes    []StrokeStyle
+	surfaces   []*Surface
+	layers     []LayerSpec
+	tags       []Tag
+	subScenes  []*Scene
+	fills      []fillCmd
+	strokeOps  []strokeCmd
+	images     []imageCmd
+	subCmds    []subSceneCmd
+	layerCmds  []layerCmd
+	bounds     Rect
+	hasBounds  bool
 }
 
 // NewRecorder 创建单位矩阵初始化的场景录制器
@@ -143,7 +149,7 @@ func NewRecorder() *Recorder {
 
 // Save 保存当前变换矩阵到栈顶
 func (r *Recorder) Save() {
-	r.matStack = append(r.matStack, r.curMat)
+	r.matStack = append(r.matStack, r.curMatrix())
 }
 
 // Restore 从栈顶恢复先前保存的变换矩阵
@@ -165,13 +171,13 @@ func (r *Recorder) SetMatrix(m Matrix) {
 // Concat 右乘附加变换矩阵到当前矩阵
 // 入参: m 附加矩阵
 func (r *Recorder) Concat(m Matrix) {
-	r.curMat = r.curMat.Mul(normalizeMatrix(m))
+	r.curMat = r.curMatrix().Mul(normalizeMatrix(m))
 }
 
 // Matrix 返回当前生效变换矩阵
 // 返回: Matrix 当前矩阵
 func (r *Recorder) Matrix() Matrix {
-	return r.curMat
+	return r.curMatrix()
 }
 
 // Fill 录制一条矢量路径填充指令
@@ -180,14 +186,15 @@ func (r *Recorder) Fill(path Path, rule FillRule, paint Paint) {
 	if path.Empty() {
 		return
 	}
-	mi := r.addMatrix(r.curMat)
+	cur := r.curMatrix()
+	mi := r.addMatrix(cur)
 	pi := r.addPath(path)
 	pni := r.addPaint(paint)
 	idx := len(r.fills)
 	r.fills = append(r.fills, fillCmd{pathIdx: pi, paintIdx: pni, matIdx: mi, rule: rule})
 	r.ops = append(r.ops, opFill)
 	r.opIndex = append(r.opIndex, idx)
-	r.unionBounds(path.Bounds().Transform(r.curMat))
+	r.unionBounds(path.Bounds().Transform(cur))
 }
 
 // Stroke 录制一条矢量路径描边指令
@@ -196,17 +203,19 @@ func (r *Recorder) Stroke(path Path, style StrokeStyle, paint Paint) {
 	if path.Empty() {
 		return
 	}
-	mi := r.addMatrix(r.curMat)
+	cur := r.curMatrix()
+	cloned := cloneStrokeStyle(style)
+	mi := r.addMatrix(cur)
 	pi := r.addPath(path)
 	si := len(r.strokes)
-	r.strokes = append(r.strokes, style)
+	r.strokes = append(r.strokes, cloned)
 	pni := r.addPaint(paint)
 	idx := len(r.strokeOps)
 	r.strokeOps = append(r.strokeOps, strokeCmd{pathIdx: pi, strokeIdx: si, paintIdx: pni, matIdx: mi})
 	r.ops = append(r.ops, opStroke)
 	r.opIndex = append(r.opIndex, idx)
-	pad := max(style.Width, 1) * max(style.effectiveMiterLimit(), 1)
-	r.unionBounds(path.Bounds().Expand(pad, pad).Transform(r.curMat))
+	pad := max(cloned.Width, 1) * max(cloned.effectiveMiterLimit(), 1)
+	r.unionBounds(path.Bounds().Expand(pad, pad).Transform(cur))
 }
 
 // DrawImage 录制一条像素表面绘制指令
@@ -215,14 +224,15 @@ func (r *Recorder) DrawImage(surface *Surface, dst Rect, filter FilterMode, opac
 	if surface == nil || dst.Empty() || opacity <= 0 {
 		return
 	}
-	mi := r.addMatrix(r.curMat)
+	cur := r.curMatrix()
+	mi := r.addMatrix(cur)
 	si := len(r.surfaces)
 	r.surfaces = append(r.surfaces, surface)
 	idx := len(r.images)
 	r.images = append(r.images, imageCmd{surfIdx: si, paintIdx: -1, matIdx: mi, dst: dst, filter: filter, opacity: clampUnit32(opacity)})
 	r.ops = append(r.ops, opDrawImage)
 	r.opIndex = append(r.opIndex, idx)
-	r.unionBounds(dst.Transform(r.curMat))
+	r.unionBounds(dst.Transform(cur))
 }
 
 // DrawMask 录制一条Alpha掩码染色绘制指令
@@ -231,7 +241,8 @@ func (r *Recorder) DrawMask(mask *Surface, dst Rect, paint Paint) {
 	if mask == nil || dst.Empty() {
 		return
 	}
-	mi := r.addMatrix(r.curMat)
+	cur := r.curMatrix()
+	mi := r.addMatrix(cur)
 	si := len(r.surfaces)
 	r.surfaces = append(r.surfaces, mask)
 	pni := r.addPaint(paint)
@@ -239,7 +250,7 @@ func (r *Recorder) DrawMask(mask *Surface, dst Rect, paint Paint) {
 	r.images = append(r.images, imageCmd{surfIdx: si, paintIdx: pni, matIdx: mi, dst: dst, filter: FilterBilinear, opacity: 1})
 	r.ops = append(r.ops, opDrawMask)
 	r.opIndex = append(r.opIndex, idx)
-	r.unionBounds(dst.Transform(r.curMat))
+	r.unionBounds(dst.Transform(cur))
 }
 
 // DrawScene 录制一条嵌套子Scene复用指令
@@ -248,7 +259,7 @@ func (r *Recorder) DrawScene(sub *Scene, transform Matrix, opacity float32) {
 	if sub == nil || sub.Empty() || opacity <= 0 {
 		return
 	}
-	m := r.curMat.Mul(normalizeMatrix(transform))
+	m := r.curMatrix().Mul(normalizeMatrix(transform))
 	mi := r.addMatrix(m)
 	si := len(r.subScenes)
 	r.subScenes = append(r.subScenes, sub)
@@ -264,23 +275,28 @@ func (r *Recorder) DrawScene(sub *Scene, transform Matrix, opacity float32) {
 // PushLayer 开启新的合成图层（裁剪、透明组、混合模式、软蒙版与滤镜）
 // 入参: spec 图层配置
 func (r *Recorder) PushLayer(spec LayerSpec) {
-	mi := r.addMatrix(r.curMat)
+	mi := r.addMatrix(r.curMatrix())
 	li := len(r.layers)
-	r.layers = append(r.layers, spec)
+	r.layers = append(r.layers, cloneLayerSpec(spec))
 	idx := len(r.layerCmds)
 	r.layerCmds = append(r.layerCmds, layerCmd{layerIdx: li, matIdx: mi})
 	r.ops = append(r.ops, opPushLayer)
 	r.opIndex = append(r.opIndex, idx)
+	r.layerDepth++
 }
 
 // PushClip 便捷开启仅包含矢量路径裁剪的轻量图层
 // 入参: path 裁剪路径, rule 填充规则
 func (r *Recorder) PushClip(path Path, rule FillRule) {
-	r.PushLayer(LayerSpec{Clip: path, ClipRule: rule, Opacity: 1, HasOpacity: true})
+	r.PushLayer(LayerSpec{Clip: path, ClipRule: rule})
 }
 
 // PopLayer 关闭当前合成图层并合入父层
 func (r *Recorder) PopLayer() {
+	if r.layerDepth <= 0 {
+		return
+	}
+	r.layerDepth--
 	r.ops = append(r.ops, opPopLayer)
 	r.opIndex = append(r.opIndex, 0)
 }
@@ -294,20 +310,31 @@ func (r *Recorder) PopClip() {
 // 入参: tag 标签信息
 func (r *Recorder) PushTag(tag Tag) {
 	idx := len(r.tags)
-	r.tags = append(r.tags, tag)
+	r.tags = append(r.tags, cloneTag(tag))
 	r.ops = append(r.ops, opPushTag)
 	r.opIndex = append(r.opIndex, idx)
+	r.tagDepth++
 }
 
 // PopTag 弹出最近推入的语义标签节点
 func (r *Recorder) PopTag() {
+	if r.tagDepth <= 0 {
+		return
+	}
+	r.tagDepth--
 	r.ops = append(r.ops, opPopTag)
 	r.opIndex = append(r.opIndex, 0)
 }
 
-// Finish 冻结当前录制内容为不可变并发只读Scene
+// Finish 自动闭合未配对的层与标签并冻结当前录制内容为不可变并发只读Scene
 // 返回: *Scene 不可变场景
 func (r *Recorder) Finish() *Scene {
+	for r.layerDepth > 0 {
+		r.PopLayer()
+	}
+	for r.tagDepth > 0 {
+		r.PopTag()
+	}
 	s := &Scene{
 		id:        allocResourceID(),
 		bounds:    r.bounds,
@@ -415,6 +442,12 @@ func (s *Scene) Play(ctx context.Context, target Target) error {
 	return nil
 }
 
+// curMatrix 返回归一化后的当前录制变换矩阵，确保零值Recorder安全可用
+// 返回: Matrix 当前矩阵
+func (r *Recorder) curMatrix() Matrix {
+	return normalizeMatrix(r.curMat)
+}
+
 // addMatrix 追加矩阵并返回索引，相邻相同时直接复用
 // 入参: m 矩阵
 // 返回: int 矩阵索引
@@ -434,12 +467,107 @@ func (r *Recorder) addPath(p Path) int {
 	return len(r.paths) - 1
 }
 
-// addPaint 追加着色器并返回索引
+// addPaint 快照复制着色器可变引用后追加并返回索引，保障Scene并发不可变
 // 入参: p 着色器
 // 返回: int 着色器索引
 func (r *Recorder) addPaint(p Paint) int {
-	r.paints = append(r.paints, p)
+	r.paints = append(r.paints, clonePaint(p))
 	return len(r.paints) - 1
+}
+
+// clonePaint 对Paint内嵌指针与切片做独立快照并规范化渐变色标顺序
+// 入参: p 源着色器
+// 返回: Paint 不可变着色器快照
+func clonePaint(p Paint) Paint {
+	switch p.Kind {
+	case PaintLinear, PaintRadial, PaintSweep:
+		if p.Gradient != nil {
+			g := *p.Gradient
+			g.Stops = cloneSortedStops(g.Stops)
+			g.Background = cloneColorPtr(g.Background)
+			g.Matrix = normalizeMatrix(g.Matrix)
+			p.Gradient = &g
+		}
+	case PaintMesh:
+		if p.Mesh != nil {
+			m := *p.Mesh
+			m.Triangles = slices.Clone(m.Triangles)
+			m.Patches = slices.Clone(m.Patches)
+			m.Background = cloneColorPtr(m.Background)
+			m.Matrix = normalizeMatrix(m.Matrix)
+			p.Mesh = &m
+		}
+	case PaintPattern:
+		if p.Pattern != nil {
+			pat := *p.Pattern
+			pat.Matrix = normalizeMatrix(pat.Matrix)
+			p.Pattern = &pat
+		}
+	case PaintImage:
+		if p.Image != nil {
+			img := *p.Image
+			img.Matrix = normalizeMatrix(img.Matrix)
+			p.Image = &img
+		}
+	case PaintShader:
+		if p.Shader != nil {
+			sh := *p.Shader
+			sh.Matrix = normalizeMatrix(sh.Matrix)
+			p.Shader = &sh
+		}
+	}
+	return p
+}
+
+// cloneStrokeStyle 复制描边样式的可变虚线切片与可选指针字段
+// 入参: s 源描边样式
+// 返回: StrokeStyle 独立副本
+func cloneStrokeStyle(s StrokeStyle) StrokeStyle {
+	s.Dashes = slices.Clone(s.Dashes)
+	if s.MiterLimit != nil {
+		v := *s.MiterLimit
+		s.MiterLimit = &v
+	}
+	if s.StartCap != nil {
+		v := *s.StartCap
+		s.StartCap = &v
+	}
+	if s.EndCap != nil {
+		v := *s.EndCap
+		s.EndCap = &v
+	}
+	if s.DashCap != nil {
+		v := *s.DashCap
+		s.DashCap = &v
+	}
+	return s
+}
+
+// cloneLayerSpec 复制图层配置中的可选指针字段防止外部修改污染Scene
+// 入参: spec 源图层配置
+// 返回: LayerSpec 独立副本
+func cloneLayerSpec(spec LayerSpec) LayerSpec {
+	if spec.Opacity != nil {
+		v := *spec.Opacity
+		spec.Opacity = &v
+	}
+	if spec.Bounds != nil {
+		v := *spec.Bounds
+		spec.Bounds = &v
+	}
+	if spec.Mask != nil {
+		m := *spec.Mask
+		spec.Mask = &m
+	}
+	return spec
+}
+
+// cloneTag 复制语义标签的属性映射
+// 入参: tag 源语义标签
+// 返回: Tag 独立副本
+func cloneTag(tag Tag) Tag {
+	tag.Attrs = maps.Clone(tag.Attrs)
+	return tag
 }
 
 // unionBounds 合并图元保守包围盒
