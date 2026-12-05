@@ -117,13 +117,15 @@ func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	}
 	dx := p0.X - 2*p1.X + p2.X
 	dy := p0.Y - 2*p1.Y + p2.Y
-	err := 0.25 * math.Hypot(dx, dy)
-	n := 1
-	if err > tol {
-		n = int(math.Ceil(math.Sqrt(err / tol)))
-		if n > 2048 {
-			n = 2048
-		}
+	dSq := dx*dx + dy*dy
+	thresh := 4 * tol
+	if dSq <= thresh*thresh {
+		emit(p2)
+		return
+	}
+	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		n = 2048
 	}
 	if n <= 1 {
 		emit(p2)
@@ -146,13 +148,15 @@ func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 	d1y := p0.Y - 2*p1.Y + p2.Y
 	d2x := p1.X - 2*p2.X + p3.X
 	d2y := p1.Y - 2*p2.Y + p3.Y
-	err := 0.75 * max(math.Hypot(d1x, d1y), math.Hypot(d2x, d2y))
-	n := 1
-	if err > tol {
-		n = int(math.Ceil(math.Sqrt(err / tol)))
-		if n > 2048 {
-			n = 2048
-		}
+	dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
+	thresh := tol * (4.0 / 3.0)
+	if dSq <= thresh*thresh {
+		emit(p3)
+		return
+	}
+	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		n = 2048
 	}
 	if n <= 1 {
 		emit(p3)
@@ -258,8 +262,9 @@ func ArcToConics(start Point, rx, ry, xAxisRotDeg float64, largeArc, sweep bool,
 // 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 当前深度, emit 回调
 func flattenConicRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point)) {
 	mid := EvalConic(p0, p1, p2, w, 0.5)
-	chordMid := p0.Lerp(p2, 0.5)
-	if depth >= 10 || mid.Dist(chordMid) <= tol {
+	dx := mid.X - 0.5*(p0.X+p2.X)
+	dy := mid.Y - 0.5*(p0.Y+p2.Y)
+	if depth >= 10 || dx*dx+dy*dy <= tol*tol {
 		emit(p2)
 		return
 	}

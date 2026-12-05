@@ -433,7 +433,9 @@ func dashSubpathsInto(subpaths []flatSubpath, flatPts []Point, offset float64, p
 						runFromStart = !sp.closed && i == 0 && pos <= DefaultEpsilon
 					}
 					endPt := a.Lerp(b, (pos+step)*invLen)
-					if endPt.Dist(outPts[len(outPts)-1]) > DefaultEpsilon {
+					prevPt := outPts[len(outPts)-1]
+					ddx, ddy := endPt.X-prevPt.X, endPt.Y-prevPt.Y
+					if ddx*ddx+ddy*ddy > DefaultEpsilon*DefaultEpsilon {
 						outPts = append(outPts, endPt)
 					}
 				}
@@ -560,14 +562,25 @@ func compactPolylineInto(pts []Point, closed bool, dst []Point) []Point {
 	if len(pts) == 0 {
 		return dst[:0]
 	}
+	const epsSq = 1e-18
 	out := dst[:0]
 	for _, p := range pts {
-		if len(out) == 0 || out[len(out)-1].Dist(p) > 1e-9 {
+		if len(out) == 0 {
+			out = append(out, p)
+			continue
+		}
+		prev := out[len(out)-1]
+		dx, dy := p.X-prev.X, p.Y-prev.Y
+		if dx*dx+dy*dy > epsSq {
 			out = append(out, p)
 		}
 	}
-	if closed && len(out) > 1 && out[len(out)-1].Dist(out[0]) <= 1e-9 {
-		out = out[:len(out)-1]
+	if closed && len(out) > 1 {
+		last, first := out[len(out)-1], out[0]
+		dx, dy := last.X-first.X, last.Y-first.Y
+		if dx*dx+dy*dy <= epsSq {
+			out = out[:len(out)-1]
+		}
 	}
 	return out
 }

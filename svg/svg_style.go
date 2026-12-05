@@ -125,7 +125,14 @@ func parseOpacity(raw string) (float32, bool) {
 // 入参: raw 数值串
 // 返回: []float64 解析得到的浮点数切片
 func parseNumberList(raw string) []float64 {
-	var out []float64
+	return parseNumbersInto(nil, raw)
+}
+
+// parseNumbersInto 按SVG词法扫描浮点数列表并追加写入目标缓冲，供固定参数场景零分配复用
+// 入参: dst 目标缓冲切片, raw 数值串
+// 返回: []float64 追加后的浮点数切片
+func parseNumbersInto(dst []float64, raw string) []float64 {
+	out := dst
 	n := len(raw)
 	i := 0
 	for i < n {
@@ -170,7 +177,7 @@ func parseNumberList(raw string) []float64 {
 				i = expPos
 			}
 		}
-		if v, err := strconv.ParseFloat(raw[start:i], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		if v, err := strconv.ParseFloat(raw[start:i], 64); err == nil && v-v == 0 {
 			out = append(out, v)
 		}
 	}
@@ -181,7 +188,8 @@ func parseNumberList(raw string) []float64 {
 // 入参: raw viewBox属性文本
 // 返回: gfxgo.Rect 视口矩形, bool 是否合法有效
 func parseViewBox(raw string) (gfxgo.Rect, bool) {
-	nums := parseNumberList(raw)
+	var buf [4]float64
+	nums := parseNumbersInto(buf[:0], raw)
 	if len(nums) != 4 || nums[2] <= 0 || nums[3] <= 0 {
 		return gfxgo.Rect{}, false
 	}
@@ -254,7 +262,8 @@ func parseTransform(raw string) gfxgo.Matrix {
 		if sep := strings.LastIndexAny(name, " \t\r\n,"); sep >= 0 {
 			name = name[sep+1:]
 		}
-		args := parseNumberList(s[open+1 : open+1+closeIdx])
+		var argBuf [6]float64
+		args := parseNumbersInto(argBuf[:0], s[open+1:open+1+closeIdx])
 		s = s[open+1+closeIdx+1:]
 		switch strings.ToLower(name) {
 		case "matrix":

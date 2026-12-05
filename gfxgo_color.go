@@ -24,13 +24,6 @@ type Color struct {
 	R, G, B, A float32
 }
 
-// 常用预定义颜色变量
-var (
-	Transparent = Color{0, 0, 0, 0}
-	Black       = Color{0, 0, 0, 1}
-	White       = Color{1, 1, 1, 1}
-)
-
 // ColorPrimaries 表示ITU-T H.273(CICP)兼容色域原色定义
 type ColorPrimaries uint8
 
@@ -77,6 +70,13 @@ type ColorSpace struct {
 	Gamma     float64
 	Transform ColorTransform
 }
+
+// 常用预定义颜色变量
+var (
+	Transparent = Color{0, 0, 0, 0}
+	Black       = Color{0, 0, 0, 1}
+	White       = Color{1, 1, 1, 1}
+)
 
 // SRGB 返回标准sRGB色彩空间
 // 返回: ColorSpace sRGB色彩空间

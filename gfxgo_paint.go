@@ -415,25 +415,20 @@ func solveTwoCircleRadial(c0 Point, r0 float64, c1 Point, r1 float64, p Point, e
 		}
 	}
 	best := math.Inf(-1)
-	for _, t := range [2]float64{t0, t1} {
-		if math.IsNaN(t) || math.IsInf(t, 0) || r0+t*dr < -1e-9 {
-			continue
-		}
-		if (t < 0 && !extStart) || (t > 1 && !extEnd) {
-			continue
-		}
-		if t > best {
-			best = t
-		}
+	if t0-t0 == 0 && r0+t0*dr >= -1e-9 && (t0 >= 0 || extStart) && (t0 <= 1 || extEnd) {
+		best = t0
 	}
-	return best, !math.IsInf(best, -1)
+	if t1-t1 == 0 && r0+t1*dr >= -1e-9 && (t1 >= 0 || extStart) && (t1 <= 1 || extEnd) && t1 > best {
+		best = t1
+	}
+	return best, best > math.Inf(-1)
 }
 
 // applySpread 按延展策略与周期将参数t映射回[0,1]，超界且不延展时返回false
 // 入参: t 原始参数, mode 延展模式, period 重复或反射周期（<=0按1处理）, extStart 起点延展, extEnd 终点延展
 // 返回: float64 映射参数, bool 是否有效
 func applySpread(t float64, mode SpreadMode, period float64, extStart, extEnd bool) (float64, bool) {
-	if math.IsNaN(t) || math.IsInf(t, 0) {
+	if t-t != 0 {
 		return 0, false
 	}
 	if (t < 0 && !extStart) || (t > 1 && !extEnd) {

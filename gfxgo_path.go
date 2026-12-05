@@ -696,6 +696,10 @@ func (b *PathBuilder) Build() Path {
 // 返回: Path 解析结果, error 语法错误
 func ParseSVGPath(d string) (Path, error) {
 	var b PathBuilder
+	if n := len(d); n > 0 {
+		est := max(n/12, 8)
+		b.grow(est, est*2)
+	}
 	p := svgPathParser{s: d}
 	var cmd byte
 	var cur, start, lastCtrl Point
@@ -1203,17 +1207,45 @@ func (p *svgPathParser) readPair() (float64, float64, error) {
 func (p *svgPathParser) readFloat() (float64, error) {
 	p.skipSpace()
 	start := p.pos
-	if p.pos < len(p.s) && (p.s[p.pos] == '+' || p.s[p.pos] == '-') {
-		p.pos++
+	neg := false
+	if p.pos < len(p.s) {
+		if p.s[p.pos] == '-' {
+			neg = true
+			p.pos++
+		} else if p.s[p.pos] == '+' {
+			p.pos++
+		}
 	}
+	var mant uint64
+	sigDigits := 0
+	fracDigits := 0
 	digits := false
 	for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+		d := uint64(p.s[p.pos] - '0')
+		if sigDigits < 16 {
+			mant = mant*10 + d
+			if mant != 0 {
+				sigDigits++
+			}
+		} else {
+			sigDigits++
+		}
 		p.pos++
 		digits = true
 	}
 	if p.pos < len(p.s) && p.s[p.pos] == '.' {
 		p.pos++
 		for p.pos < len(p.s) && p.s[p.pos] >= '0' && p.s[p.pos] <= '9' {
+			d := uint64(p.s[p.pos] - '0')
+			if sigDigits < 16 {
+				mant = mant*10 + d
+				if mant != 0 {
+					sigDigits++
+				}
+			} else {
+				sigDigits++
+			}
+			fracDigits++
 			p.pos++
 			digits = true
 		}
@@ -1221,6 +1253,7 @@ func (p *svgPathParser) readFloat() (float64, error) {
 	if !digits {
 		return 0, ErrInvalid
 	}
+	hasExp := false
 	if p.pos < len(p.s) && (p.s[p.pos] == 'e' || p.s[p.pos] == 'E') {
 		expPos := p.pos
 		p.pos++
@@ -1234,10 +1267,23 @@ func (p *svgPathParser) readFloat() (float64, error) {
 		}
 		if !expDigits {
 			p.pos = expPos
+		} else {
+			hasExp = true
 		}
 	}
+	if !hasExp && sigDigits <= 15 && fracDigits <= 9 {
+		v := float64(mant)
+		if fracDigits > 0 {
+			div := [10]float64{1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9}
+			v /= div[fracDigits]
+		}
+		if neg {
+			v = -v
+		}
+		return v, nil
+	}
 	v, err := strconv.ParseFloat(p.s[start:p.pos], 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+	if err != nil || v-v != 0 {
 		return 0, ErrInvalid
 	}
 	return v, nil

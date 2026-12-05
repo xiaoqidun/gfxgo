@@ -1360,6 +1360,10 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 		fastPad := affine && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
 		m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
 		const twoPi = 2 * math.Pi
+		startAng := math.Mod(g.StartAngle, twoPi)
+		if startAng < 0 {
+			startAng += twoPi
+		}
 		ras.sweep(rule, func(y, x0, x1 int, cov uint8) {
 			dy := y - origin.Y
 			row := target.Data[dy*target.Stride:]
@@ -1371,12 +1375,14 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 			if fastPad && opaque && clipMask == nil && cov == 255 {
 				off := (x0 - origin.X) * 4
 				for range x1 - x0 {
-					ang := math.Atan2(ly, lx) - g.StartAngle
+					ang := math.Atan2(ly, lx) - startAng
 					lx += m0
 					ly += m3
-					ang = math.Mod(ang, twoPi)
 					if ang < 0 {
 						ang += twoPi
+						if ang < 0 {
+							ang += twoPi
+						}
 					}
 					idx := int(ang*scaleLUT + 0.5)
 					if idx < 0 {
@@ -1410,10 +1416,12 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 						continue
 					}
 				}
-				ang := math.Atan2(ry, rx) - g.StartAngle
-				ang = math.Mod(ang, twoPi)
+				ang := math.Atan2(ry, rx) - startAng
 				if ang < 0 {
 					ang += twoPi
+					if ang < 0 {
+						ang += twoPi
+					}
 				}
 				mapped, ok := applySpread(ang*invSpan, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd)
 				var px uint32

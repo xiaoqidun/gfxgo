@@ -26,13 +26,6 @@ const (
 	DefaultTolerance = 0.05
 )
 
-// 公共错误定义
-var (
-	ErrInvalid     = errors.New("invalid argument")
-	ErrLimit       = errors.New("resource limit exceeded")
-	ErrUnsupported = errors.New("unsupported operation")
-)
-
 // FillRule 表示路径填充绕数规则
 type FillRule uint8
 
@@ -40,6 +33,13 @@ type FillRule uint8
 const (
 	FillNonZero FillRule = iota
 	FillEvenOdd
+)
+
+// 公共错误定义
+var (
+	ErrInvalid     = errors.New("invalid argument")
+	ErrLimit       = errors.New("resource limit exceeded")
+	ErrUnsupported = errors.New("unsupported operation")
 )
 
 // nextResourceID 为不可变路径、表面与场景分配全局唯一单调标识，供后端缓存复用
