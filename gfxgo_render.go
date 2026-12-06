@@ -410,7 +410,18 @@ func isSingleOpBlendLayer(ops []compiledOp, i int) bool {
 		return false
 	}
 	l := ops[i].layer
-	return l.Blend != BlendNormal && l.Clip.Empty() && l.effectiveOpacity() == 1 && l.Mask == nil && l.Filter == nil && l.BackdropFilter == nil && !l.Knockout && l.Bounds == nil
+	return l.Blend != BlendNormal && blendPreservesZeroSrc(l.Blend) && l.Clip.Empty() && l.effectiveOpacity() == 1 && l.Mask == nil && l.Filter == nil && l.BackdropFilter == nil && !l.Knockout && l.Bounds == nil
+}
+
+// blendPreservesZeroSrc 判断混合模式在源像素全透明时是否恒保持目标像素不变
+// 入参: mode 混合模式
+// 返回: bool 源透明时目标是否保持不变
+func blendPreservesZeroSrc(mode BlendMode) bool {
+	switch mode {
+	case BlendClear, BlendSrc, BlendSrcIn, BlendDstIn, BlendSrcOut, BlendDstAtop:
+		return false
+	}
+	return true
 }
 
 // runStrokeJobs 按并发度展开场景中全部描边任务并回填至各自独占的compiledOp槽位
