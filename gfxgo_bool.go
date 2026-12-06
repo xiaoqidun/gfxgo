@@ -1016,7 +1016,6 @@ func ClipBounds(subject Path, clip Rect, tol float64) (Rect, bool) {
 	sc := acquireStrokeScratch()
 	defer releaseStrokeScratch(sc)
 	flattenSubpathsInto(subject, tol, &sc.subs, &sc.flatPts)
-	var bufA, bufB [64]Point
 	var posBox, negBox Rect
 	hasPos, hasNeg := false, false
 	posArea, negArea := 0.0, 0.0
@@ -1028,21 +1027,37 @@ func ClipBounds(subject Path, clip Rect, tol float64) (Rect, bool) {
 		if len(poly) < 3 {
 			continue
 		}
-		clipped := clipPolyToRect(poly, clip, bufA[:0], bufB[:0])
-		if len(clipped) < 3 {
+		pMinX, pMaxX := poly[0].X, poly[0].X
+		pMinY, pMaxY := poly[0].Y, poly[0].Y
+		for _, pt := range poly[1:] {
+			pMinX, pMaxX = min(pMinX, pt.X), max(pMaxX, pt.X)
+			pMinY, pMaxY = min(pMinY, pt.Y), max(pMaxY, pt.Y)
+		}
+		if pMaxX <= clip.Min.X || pMinX >= clip.Max.X || pMaxY <= clip.Min.Y || pMinY >= clip.Max.Y {
 			continue
+		}
+		var clipped []Point
+		var box Rect
+		if pMinX >= clip.Min.X && pMaxX <= clip.Max.X && pMinY >= clip.Min.Y && pMaxY <= clip.Max.Y {
+			clipped = poly
+			box = Rect{Min: Point{X: pMinX, Y: pMinY}, Max: Point{X: pMaxX, Y: pMaxY}}
+		} else {
+			clipped = clipPolyToRect(poly, clip, &sc.left, &sc.right)
+			if len(clipped) < 3 {
+				continue
+			}
+			minX, maxX := clipped[0].X, clipped[0].X
+			minY, maxY := clipped[0].Y, clipped[0].Y
+			for _, pt := range clipped[1:] {
+				minX, maxX = min(minX, pt.X), max(maxX, pt.X)
+				minY, maxY = min(minY, pt.Y), max(maxY, pt.Y)
+			}
+			box = Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}}
 		}
 		area := signedPolyArea(clipped)
 		if math.Abs(area) <= 1e-12 {
 			continue
 		}
-		minX, maxX := clipped[0].X, clipped[0].X
-		minY, maxY := clipped[0].Y, clipped[0].Y
-		for _, pt := range clipped[1:] {
-			minX, maxX = min(minX, pt.X), max(maxX, pt.X)
-			minY, maxY = min(minY, pt.Y), max(maxY, pt.Y)
-		}
-		box := Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}}
 		if area > 0 {
 			if !hasPos {
 				posBox = box
@@ -1089,64 +1104,96 @@ func ClipBounds(subject Path, clip Rect, tol float64) (Rect, bool) {
 	return out, !out.Empty()
 }
 
-// clipPolyToRect 使用4遍轴对齐Sutherland-Hodgman半平面裁剪多边形并复用调用方缓冲
-// 入参: poly 输入多边形顶点, r 轴对齐裁剪矩形, scratchA, scratchB 乒乓工作切片
+// clipPolyToRect 使用展开的4遍轴对齐Sutherland-Hodgman半平面裁剪多边形并持久化复用工作切片
+// 入参: poly 输入多边形顶点, r 轴对齐裁剪矩形, scratchA, scratchB 乒乓工作切片指针
 // 返回: []Point 裁剪后的顶点序列
-func clipPolyToRect(poly []Point, r Rect, scratchA, scratchB []Point) []Point {
+func clipPolyToRect(poly []Point, r Rect, scratchA, scratchB *[]Point) []Point {
 	in := poly
-	out := scratchA[:0]
-	clipEdge := func(src, dst []Point, inside func(Point) bool, intersect func(Point, Point) Point) []Point {
-		dst = dst[:0]
-		n := len(src)
-		if n == 0 {
-			return dst
-		}
-		prev := src[n-1]
-		prevIn := inside(prev)
-		for _, cur := range src {
-			curIn := inside(cur)
-			if curIn {
-				if !prevIn {
-					dst = append(dst, intersect(prev, cur))
-				}
-				dst = append(dst, cur)
-			} else if prevIn {
-				dst = append(dst, intersect(prev, cur))
+	dst := (*scratchA)[:0]
+	prev := in[len(in)-1]
+	prevIn := prev.X >= r.Min.X
+	for _, cur := range in {
+		curIn := cur.X >= r.Min.X
+		if curIn {
+			if !prevIn {
+				t := (r.Min.X - prev.X) / (cur.X - prev.X)
+				dst = append(dst, Point{X: r.Min.X, Y: prev.Y + t*(cur.Y-prev.Y)})
 			}
-			prev = cur
-			prevIn = curIn
+			dst = append(dst, cur)
+		} else if prevIn {
+			t := (r.Min.X - prev.X) / (cur.X - prev.X)
+			dst = append(dst, Point{X: r.Min.X, Y: prev.Y + t*(cur.Y-prev.Y)})
 		}
-		return dst
+		prev, prevIn = cur, curIn
 	}
-	out = clipEdge(in, out, func(p Point) bool { return p.X >= r.Min.X }, func(a, b Point) Point {
-		t := (r.Min.X - a.X) / (b.X - a.X)
-		return Point{X: r.Min.X, Y: a.Y + t*(b.Y-a.Y)}
-	})
-	if len(out) < 3 {
+	*scratchA = dst
+	if len(dst) < 3 {
 		return nil
 	}
-	in = out
-	out = clipEdge(in, scratchB[:0], func(p Point) bool { return p.X <= r.Max.X }, func(a, b Point) Point {
-		t := (r.Max.X - a.X) / (b.X - a.X)
-		return Point{X: r.Max.X, Y: a.Y + t*(b.Y-a.Y)}
-	})
-	if len(out) < 3 {
+	in = dst
+	dst = (*scratchB)[:0]
+	prev = in[len(in)-1]
+	prevIn = prev.X <= r.Max.X
+	for _, cur := range in {
+		curIn := cur.X <= r.Max.X
+		if curIn {
+			if !prevIn {
+				t := (r.Max.X - prev.X) / (cur.X - prev.X)
+				dst = append(dst, Point{X: r.Max.X, Y: prev.Y + t*(cur.Y-prev.Y)})
+			}
+			dst = append(dst, cur)
+		} else if prevIn {
+			t := (r.Max.X - prev.X) / (cur.X - prev.X)
+			dst = append(dst, Point{X: r.Max.X, Y: prev.Y + t*(cur.Y-prev.Y)})
+		}
+		prev, prevIn = cur, curIn
+	}
+	*scratchB = dst
+	if len(dst) < 3 {
 		return nil
 	}
-	in = out
-	out = clipEdge(in, scratchA[:0], func(p Point) bool { return p.Y >= r.Min.Y }, func(a, b Point) Point {
-		t := (r.Min.Y - a.Y) / (b.Y - a.Y)
-		return Point{X: a.X + t*(b.X-a.X), Y: r.Min.Y}
-	})
-	if len(out) < 3 {
+	in = dst
+	dst = (*scratchA)[:0]
+	prev = in[len(in)-1]
+	prevIn = prev.Y >= r.Min.Y
+	for _, cur := range in {
+		curIn := cur.Y >= r.Min.Y
+		if curIn {
+			if !prevIn {
+				t := (r.Min.Y - prev.Y) / (cur.Y - prev.Y)
+				dst = append(dst, Point{X: prev.X + t*(cur.X-prev.X), Y: r.Min.Y})
+			}
+			dst = append(dst, cur)
+		} else if prevIn {
+			t := (r.Min.Y - prev.Y) / (cur.Y - prev.Y)
+			dst = append(dst, Point{X: prev.X + t*(cur.X-prev.X), Y: r.Min.Y})
+		}
+		prev, prevIn = cur, curIn
+	}
+	*scratchA = dst
+	if len(dst) < 3 {
 		return nil
 	}
-	in = out
-	out = clipEdge(in, scratchB[:0], func(p Point) bool { return p.Y <= r.Max.Y }, func(a, b Point) Point {
-		t := (r.Max.Y - a.Y) / (b.Y - a.Y)
-		return Point{X: a.X + t*(b.X-a.X), Y: r.Max.Y}
-	})
-	return out
+	in = dst
+	dst = (*scratchB)[:0]
+	prev = in[len(in)-1]
+	prevIn = prev.Y <= r.Max.Y
+	for _, cur := range in {
+		curIn := cur.Y <= r.Max.Y
+		if curIn {
+			if !prevIn {
+				t := (r.Max.Y - prev.Y) / (cur.Y - prev.Y)
+				dst = append(dst, Point{X: prev.X + t*(cur.X-prev.X), Y: r.Max.Y})
+			}
+			dst = append(dst, cur)
+		} else if prevIn {
+			t := (r.Max.Y - prev.Y) / (cur.Y - prev.Y)
+			dst = append(dst, Point{X: prev.X + t*(cur.X-prev.X), Y: r.Max.Y})
+		}
+		prev, prevIn = cur, curIn
+	}
+	*scratchB = dst
+	return dst
 }
 
 // signedPolyArea 按首点平移计算多边形2倍有向面积以保持大坐标数值稳定

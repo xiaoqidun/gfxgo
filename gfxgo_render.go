@@ -30,7 +30,7 @@ const tileSize = 128
 // defaultEngine 为包级默认CPU执行引擎
 var defaultEngine Engine = CPUEngine{}
 
-// tileRGBAPool 与 tileAlphaPool 复用瓦片内离屏合成RGBA8与Alpha8临时缓冲，消除透明组大内存与装箱分配
+// tileRGBAPool和tileAlphaPool复用瓦片内离屏合成RGBA8与Alpha8临时缓冲，消除透明组大内存与装箱分配
 var (
 	tileRGBAPool = sync.Pool{
 		New: func() any {

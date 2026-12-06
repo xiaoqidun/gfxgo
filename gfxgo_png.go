@@ -19,7 +19,6 @@ import (
 	"compress/flate"
 	"context"
 	"encoding/binary"
-	"hash/adler32"
 	"hash/crc32"
 	"image"
 	"image/png"
@@ -28,8 +27,13 @@ import (
 	"sync"
 )
 
-// pngAdlerMod 定义Adler-32校验和模数
-const pngAdlerMod = 65521
+// pngAdlerMod定义Adler-32校验和模数、延迟取模块长与编码器缓存上限
+const (
+	pngAdlerMod         = 65521
+	pngAdlerNMax        = 5552
+	pngEncoderMaxBufCap = 16 << 20
+	pngEncoderMaxSlots  = 16
+)
 
 // pngFlatePools 按DEFLATE压缩级别缓存并复用压缩器实例
 var pngFlatePools [10]sync.Pool
@@ -40,11 +44,107 @@ type PNGTextChunk struct {
 	Text    string
 }
 
+// PNGEncoder 并发安全的可复用无损PNG编码器，持久保留条带DEFLATE状态与行缓冲以消除GC抖动
+type PNGEncoder struct {
+	mu    sync.Mutex
+	slots []*pngStripeState
+}
+
+// pngStripeState 保存单个PNG条带编码所需的压缩器、输出与扫描行工作缓冲
+type pngStripeState struct {
+	level   int
+	fw      *flate.Writer
+	buf     bytes.Buffer
+	raw     []byte
+	prev    []byte
+	out     []byte
+	zeroRow []byte
+}
+
 // PNGEncodeOptions 定义无损并行PNG编码参数，CompressionLevel为零时默认采用级别5，Workers非正时按核数自动切分条带
 type PNGEncodeOptions struct {
 	CompressionLevel int
 	Workers          int
 	TextChunks       []PNGTextChunk
+	Encoder          *PNGEncoder
+}
+
+// NewPNGEncoder 创建可跨多页复用的无损PNG编码器实例
+// 返回: *PNGEncoder 编码器实例
+func NewPNGEncoder() *PNGEncoder {
+	return &PNGEncoder{}
+}
+
+// Encode 按标准RFC 1950/1951无损编码PNG图像并复用内部压缩器与行缓冲
+// 入参: w 输出流, img 源图像, opts 编码选项
+// 返回: error 编码或写入错误
+func (e *PNGEncoder) Encode(w io.Writer, img image.Image, opts PNGEncodeOptions) error {
+	return e.EncodeContext(context.Background(), w, img, opts)
+}
+
+// EncodeContext 按标准RFC 1950/1951无损编码PNG图像、响应Context取消并复用内部工作状态
+// 入参: ctx 取消Context, w 输出流, img 源图像, opts 编码选项
+// 返回: error 编码、写入或取消错误
+func (e *PNGEncoder) EncodeContext(ctx context.Context, w io.Writer, img image.Image, opts PNGEncodeOptions) error {
+	opts.Encoder = e
+	return EncodePNGContext(ctx, w, img, opts)
+}
+
+// acquire 从编码器持久空闲槽中借用条带工作状态
+// 入参: level 压缩级别
+// 返回: *pngStripeState 条带状态
+func (e *PNGEncoder) acquire(level int) *pngStripeState {
+	if e != nil {
+		e.mu.Lock()
+		n := len(e.slots)
+		if n > 0 {
+			st := e.slots[n-1]
+			e.slots[n-1] = nil
+			e.slots = e.slots[:n-1]
+			e.mu.Unlock()
+			if st.level != level {
+				st.fw, _ = flate.NewWriter(&st.buf, level)
+				st.level = level
+			} else {
+				st.fw.Reset(&st.buf)
+			}
+			st.buf.Reset()
+			return st
+		}
+		e.mu.Unlock()
+		st := &pngStripeState{level: level}
+		st.fw, _ = flate.NewWriter(&st.buf, level)
+		return st
+	}
+	st := &pngStripeState{level: level}
+	st.fw = acquirePNGFlate(level, &st.buf)
+	return st
+}
+
+// release 将条带工作状态归还编码器或全局池，超大输出缓冲按上限释放
+// 入参: st 条带状态
+func (e *PNGEncoder) release(st *pngStripeState) {
+	if st == nil {
+		return
+	}
+	if e != nil {
+		if st.buf.Cap() > pngEncoderMaxBufCap {
+			st.buf = bytes.Buffer{}
+		} else {
+			st.buf.Reset()
+		}
+		st.fw.Reset(io.Discard)
+		e.mu.Lock()
+		if len(e.slots) < pngEncoderMaxSlots {
+			e.slots = append(e.slots, st)
+		}
+		e.mu.Unlock()
+		return
+	}
+	if st.fw != nil {
+		releasePNGFlate(st.level, st.fw)
+		st.fw = nil
+	}
 }
 
 // EncodePNG 按标准RFC 1950/1951无损编码PNG图像
@@ -122,16 +222,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	if workers > height/64 {
 		workers = max(1, height/64)
 	}
-	opaque := true
-	for y := 0; y < height && opaque; y++ {
-		row := pix[y*stride : y*stride+width*4]
-		for i := 3; i < len(row); i += 4 {
-			if row[i] != 255 {
-				opaque = false
-				break
-			}
-		}
-	}
+	opaque := pngImageOpaque(pix, width, height, stride)
 	bpp := 4
 	colorType := byte(6)
 	if opaque {
@@ -156,62 +247,97 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		}
 	}
 	type stripeResult struct {
-		data   []byte
+		state  *pngStripeState
 		adler  uint32
 		rawLen int64
 		err    error
 	}
+	enc := opts.Encoder
 	rowLen := width * bpp
+	srcRowBytes := width * 4
 	encodeStripe := func(startY, endY int, isLast bool) stripeResult {
-		var buf bytes.Buffer
-		est := (endY - startY) * rowLen / 4
-		if est > 0 {
-			buf.Grow(est)
+		st := enc.acquire(level)
+		est := (endY - startY) * rowLen / 8
+		if est > 0 && st.buf.Cap() < est {
+			st.buf.Grow(est)
 		}
-		fw := acquirePNGFlate(level, &buf)
-		defer releasePNGFlate(level, fw)
-		raw := make([]byte, rowLen)
-		prev := make([]byte, rowLen)
-		out := make([]byte, rowLen+1)
+		if cap(st.raw) < rowLen {
+			st.raw = make([]byte, rowLen)
+		}
+		if cap(st.prev) < rowLen {
+			st.prev = make([]byte, rowLen)
+		}
+		if cap(st.out) < rowLen+1 {
+			st.out = make([]byte, rowLen+1)
+		}
+		if cap(st.zeroRow) < rowLen+1 {
+			st.zeroRow = make([]byte, rowLen+1)
+		}
+		raw := st.raw[:rowLen]
+		prev := st.prev[:rowLen]
+		out := st.out[:rowLen+1]
+		zeroRow := st.zeroRow[:rowLen+1]
+		zeroRow[0] = 2
 		hasPrev := false
+		var prevSrc []byte
 		if startY > 0 {
-			packPNGRow(prev, pix[(startY-1)*stride:(startY-1)*stride+width*4], opaque, premul)
+			prevSrc = pix[(startY-1)*stride : (startY-1)*stride+srcRowBytes]
+			packPNGRow(prev, prevSrc, opaque, premul)
 			hasPrev = true
 		}
-		h := adler32.New()
+		adler := uint32(1)
 		var rawBytes int64
 		for y := startY; y < endY; y++ {
 			if (y-startY)&63 == 0 {
 				if err := ctx.Err(); err != nil {
-					return stripeResult{err: err}
+					return stripeResult{state: st, err: err}
 				}
 			}
-			packPNGRow(raw, pix[y*stride:y*stride+width*4], opaque, premul)
+			curSrc := pix[y*stride : y*stride+srcRowBytes]
+			if hasPrev && bytes.Equal(curSrc, prevSrc) {
+				if _, err := st.fw.Write(zeroRow); err != nil {
+					return stripeResult{state: st, err: err}
+				}
+				adler = pngAdler32UpdateZeroUpRow(adler, rowLen)
+				rawBytes += int64(rowLen + 1)
+				prevSrc = curSrc
+				continue
+			}
+			packPNGRow(raw, curSrc, opaque, premul)
 			var pSlice []byte
 			if hasPrev {
 				pSlice = prev
 			}
 			filterPNGRow(raw, pSlice, out, bpp)
-			copy(prev, raw)
+			raw, prev = prev, raw
+			prevSrc = curSrc
 			hasPrev = true
-			if _, err := fw.Write(out); err != nil {
-				return stripeResult{err: err}
+			if _, err := st.fw.Write(out); err != nil {
+				return stripeResult{state: st, err: err}
 			}
-			_, _ = h.Write(out)
+			adler = pngAdler32Update(adler, out)
 			rawBytes += int64(len(out))
 		}
+		st.raw, st.prev = raw, prev
 		if isLast {
-			if err := fw.Close(); err != nil {
-				return stripeResult{err: err}
+			if err := st.fw.Close(); err != nil {
+				return stripeResult{state: st, err: err}
 			}
 		} else {
-			if err := fw.Flush(); err != nil {
-				return stripeResult{err: err}
+			if err := st.fw.Flush(); err != nil {
+				return stripeResult{state: st, err: err}
 			}
 		}
-		return stripeResult{data: buf.Bytes(), adler: h.Sum32(), rawLen: rawBytes}
+		return stripeResult{state: st, adler: adler, rawLen: rawBytes}
 	}
 	results := make([]stripeResult, workers)
+	defer func() {
+		for i := range results {
+			if results[i].state != nil {
+				enc.release(results[i].state)
+			}
+		}
+	}()
 	if workers == 1 {
 		results[0] = encodeStripe(0, height, true)
 	} else {
@@ -234,7 +360,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		if res.err != nil {
 			return res.err
 		}
-		totalLen += int64(len(res.data))
+		totalLen += int64(res.state.buf.Len())
 		if i == 0 {
 			combinedAdler = res.adler
 		} else {
@@ -255,8 +381,9 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 			return err
 		}
 		for _, res := range results {
-			_, _ = crc.Write(res.data)
-			if _, err := w.Write(res.data); err != nil {
+			data := res.state.buf.Bytes()
+			_, _ = crc.Write(data)
+			if _, err := w.Write(data); err != nil {
 				return err
 			}
 		}
@@ -272,7 +399,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 			return err
 		}
 		for _, res := range results {
-			data := res.data
+			data := res.state.buf.Bytes()
 			for len(data) > 0 {
 				n := min(len(data), maxIDATChunk)
 				if err := writePNGChunk(w, "IDAT", data[:n]); err != nil {
@@ -290,6 +417,78 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	iend := [12]byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
 	_, err := w.Write(iend[:])
 	return err
+}
+
+// pngImageOpaque 按4像素展开快速检查RGBA或NRGBA图像是否全不透明
+// 入参: pix 像素切片, width 宽度, height 高度, stride 行字节跨度
+// 返回: bool 是否所有像素Alpha均为255
+func pngImageOpaque(pix []byte, width, height, stride int) bool {
+	rowBytes := width * 4
+	for y := 0; y < height; y++ {
+		row := pix[y*stride : y*stride+rowBytes]
+		i := 0
+		for ; i+16 <= rowBytes; i += 16 {
+			if row[i+3]&row[i+7]&row[i+11]&row[i+15] != 255 {
+				return false
+			}
+		}
+		for ; i < rowBytes; i += 4 {
+			if row[i+3] != 255 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// pngAdler32Update 按Adler-32延迟取模块增量更新校验和，避免hash.Hash32分配
+// 入参: adler 当前校验和, p 待累加字节切片
+// 返回: uint32 更新后校验和
+func pngAdler32Update(adler uint32, p []byte) uint32 {
+	s1, s2 := adler&0xffff, adler>>16
+	for len(p) > 0 {
+		var q []byte
+		if len(p) > pngAdlerNMax {
+			p, q = p[:pngAdlerNMax], p[pngAdlerNMax:]
+		}
+		for len(p) >= 8 {
+			s1 += uint32(p[0])
+			s2 += s1
+			s1 += uint32(p[1])
+			s2 += s1
+			s1 += uint32(p[2])
+			s2 += s1
+			s1 += uint32(p[3])
+			s2 += s1
+			s1 += uint32(p[4])
+			s2 += s1
+			s1 += uint32(p[5])
+			s2 += s1
+			s1 += uint32(p[6])
+			s2 += s1
+			s1 += uint32(p[7])
+			s2 += s1
+			p = p[8:]
+		}
+		for _, x := range p {
+			s1 += uint32(x)
+			s2 += s1
+		}
+		s1 %= pngAdlerMod
+		s2 %= pngAdlerMod
+		p = q
+	}
+	return s2<<16 | s1
+}
+
+// pngAdler32UpdateZeroUpRow 以O(1)恒等式计算[2, 0, 0, ...]全零Up滤波行的Adler-32增量
+// 入参: adler 当前校验和, zeroCount 滤波行内零字节数
+// 返回: uint32 更新后校验和
+func pngAdler32UpdateZeroUpRow(adler uint32, zeroCount int) uint32 {
+	s1 := (adler&0xffff + 2) % pngAdlerMod
+	s2 := (adler>>16 + s1) % pngAdlerMod
+	s2 = uint32((uint64(s2) + uint64(zeroCount)*uint64(s1)) % pngAdlerMod)
+	return s2<<16 | s1
 }
 
 // pngZlibHeader 返回对应压缩级别且满足RFC 1950校验的2字节zlib头
@@ -399,8 +598,18 @@ func pngAdler32Combine(adler1, adler2 uint32, len2 int64) uint32 {
 // 入参: dst 输出扫描行, src 源4字节像素行, opaque 是否全不透明, premul 源像素是否预乘
 func packPNGRow(dst, src []byte, opaque, premul bool) {
 	if opaque {
-		di := 0
-		for si := 0; si < len(src); si += 4 {
+		n := len(src)
+		di, si := 0, 0
+		for ; si+16 <= n; si += 16 {
+			s := src[si : si+16]
+			d := dst[di : di+12]
+			d[0], d[1], d[2] = s[0], s[1], s[2]
+			d[3], d[4], d[5] = s[4], s[5], s[6]
+			d[6], d[7], d[8] = s[8], s[9], s[10]
+			d[9], d[10], d[11] = s[12], s[13], s[14]
+			di += 12
+		}
+		for ; si < n; si += 4 {
 			dst[di] = src[si]
 			dst[di+1] = src[si+1]
 			dst[di+2] = src[si+2]
@@ -443,16 +652,28 @@ func filterPNGRow(cur, prev, out []byte, bpp int) {
 		clear(out[1 : 1+n])
 		return
 	}
+	dst := out[1 : 1+n]
 	if prev == nil {
 		out[0] = 1
-		copy(out[1:1+bpp], cur[:bpp])
-		for i := bpp; i < n; i++ {
-			out[1+i] = cur[i] - cur[i-bpp]
+		copy(dst[:bpp], cur[:bpp])
+		i := bpp
+		for ; i+8 <= n; i += 8 {
+			dst[i] = cur[i] - cur[i-bpp]
+			dst[i+1] = cur[i+1] - cur[i+1-bpp]
+			dst[i+2] = cur[i+2] - cur[i+2-bpp]
+			dst[i+3] = cur[i+3] - cur[i+3-bpp]
+			dst[i+4] = cur[i+4] - cur[i+4-bpp]
+			dst[i+5] = cur[i+5] - cur[i+5-bpp]
+			dst[i+6] = cur[i+6] - cur[i+6-bpp]
+			dst[i+7] = cur[i+7] - cur[i+7-bpp]
+		}
+		for ; i < n; i++ {
+			dst[i] = cur[i] - cur[i-bpp]
 		}
 		return
 	}
 	var scoreUp, scoreSub int
-	for i := 0; i < n; i += 4 {
+	for i := 0; i < n; i += 8 {
 		dUp := int(int8(cur[i] - prev[i]))
 		if dUp < 0 {
 			dUp = -dUp
@@ -468,14 +689,36 @@ func filterPNGRow(cur, prev, out []byte, bpp int) {
 	}
 	if scoreUp <= scoreSub {
 		out[0] = 2
-		for i := 0; i < n; i++ {
-			out[1+i] = cur[i] - prev[i]
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			dst[i] = cur[i] - prev[i]
+			dst[i+1] = cur[i+1] - prev[i+1]
+			dst[i+2] = cur[i+2] - prev[i+2]
+			dst[i+3] = cur[i+3] - prev[i+3]
+			dst[i+4] = cur[i+4] - prev[i+4]
+			dst[i+5] = cur[i+5] - prev[i+5]
+			dst[i+6] = cur[i+6] - prev[i+6]
+			dst[i+7] = cur[i+7] - prev[i+7]
+		}
+		for ; i < n; i++ {
+			dst[i] = cur[i] - prev[i]
 		}
 		return
 	}
 	out[0] = 1
-	copy(out[1:1+bpp], cur[:bpp])
-	for i := bpp; i < n; i++ {
-		out[1+i] = cur[i] - cur[i-bpp]
+	copy(dst[:bpp], cur[:bpp])
+	i := bpp
+	for ; i+8 <= n; i += 8 {
+		dst[i] = cur[i] - cur[i-bpp]
+		dst[i+1] = cur[i+1] - cur[i+1-bpp]
+		dst[i+2] = cur[i+2] - cur[i+2-bpp]
+		dst[i+3] = cur[i+3] - cur[i+3-bpp]
+		dst[i+4] = cur[i+4] - cur[i+4-bpp]
+		dst[i+5] = cur[i+5] - cur[i+5-bpp]
+		dst[i+6] = cur[i+6] - cur[i+6-bpp]
+		dst[i+7] = cur[i+7] - cur[i+7-bpp]
+	}
+	for ; i < n; i++ {
+		dst[i] = cur[i] - cur[i-bpp]
 	}
 }
