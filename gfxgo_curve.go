@@ -258,15 +258,49 @@ func ArcToConics(start Point, rx, ry, xAxisRotDeg float64, largeArc, sweep bool,
 	return true
 }
 
-// flattenConicRec 递归细分有理二次曲线直至中点弦高满足容差
+// flattenConicRec 平坦化有理二次曲线，常规权重走前向差分快路径，极端权重递归细分直至满足容差
 // 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, depth 当前深度, emit 回调
 func flattenConicRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Point)) {
 	mid := EvalConic(p0, p1, p2, w, 0.5)
 	dx := mid.X - 0.5*(p0.X+p2.X)
 	dy := mid.Y - 0.5*(p0.Y+p2.Y)
-	if depth >= 10 || dx*dx+dy*dy <= tol*tol {
+	d2 := dx*dx + dy*dy
+	if depth >= 10 || d2 <= tol*tol {
 		emit(p2)
 		return
+	}
+	if depth == 0 && w >= 0.5 && w <= 2.0 {
+		scale := max(1.0, max(w, 1.0/w))
+		steps := int(math.Ceil(math.Sqrt(scale * math.Sqrt(d2) / tol)))
+		if steps >= 2 && steps <= 256 {
+			dt := 1.0 / float64(steps)
+			ax := p0.X - 2*w*p1.X + p2.X
+			ay := p0.Y - 2*w*p1.Y + p2.Y
+			bx := 2 * (w*p1.X - p0.X)
+			by := 2 * (w*p1.Y - p0.Y)
+			ad := 2 * (1 - w)
+			bd := 2 * (w - 1)
+			nx, ny, dn := p0.X, p0.Y, 1.0
+			dt2 := dt * dt
+			dnx := bx*dt + ax*dt2
+			dny := by*dt + ay*dt2
+			ddnx := 2 * ax * dt2
+			ddny := 2 * ay * dt2
+			ddn := bd*dt + ad*dt2
+			dddn := 2 * ad * dt2
+			for i := 1; i < steps; i++ {
+				nx += dnx
+				ny += dny
+				dn += ddn
+				dnx += ddnx
+				dny += ddny
+				ddn += dddn
+				inv := 1.0 / dn
+				emit(Point{X: nx * inv, Y: ny * inv})
+			}
+			emit(p2)
+			return
+		}
 	}
 	wNext := math.Sqrt(0.5 * (1 + w))
 	inv := 1.0 / (1 + w)

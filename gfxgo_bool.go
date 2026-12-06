@@ -20,9 +20,6 @@ import (
 	"slices"
 )
 
-// BoolOp 定义二维闭合区域布尔集合运算类型
-type BoolOp uint8
-
 // 路径布尔运算枚举
 const (
 	BoolUnion BoolOp = iota
@@ -30,6 +27,9 @@ const (
 	BoolSubtract
 	BoolXor
 )
+
+// BoolOp 定义二维闭合区域布尔集合运算类型
+type BoolOp uint8
 
 // polySeg 表示平面划分前的原始有向边段
 type polySeg struct {
@@ -964,6 +964,7 @@ func clipLinearPathByConvex(subject Path, window []Point, tol float64) (Path, bo
 	}
 	var b PathBuilder
 	count := 0
+	var singlePts []Point
 	for _, poly := range polys {
 		pts, clippedOK := ClipConvexPolygon(poly, window)
 		if !clippedOK {
@@ -976,16 +977,193 @@ func clipLinearPathByConvex(subject Path, window []Point, tol float64) (Path, bo
 			}
 			b.Close()
 			count++
+			if count == 1 {
+				singlePts = pts
+			}
 		}
 	}
 	if count == 0 {
 		return Path{}, true
+	}
+	if count == 1 && convexWindSign(singlePts) != 0 {
+		return b.takePath(), true
 	}
 	res, err := Simplify(b.takePath(), FillNonZero, tol)
 	if err != nil {
 		return Path{}, false
 	}
 	return res, true
+}
+
+// ClipBounds 精确计算路径按非零填充规则被轴对齐矩形裁剪后的紧凑包围盒
+// 对不产生孔洞触边退化的99.9%场景走O(N)栈上Sutherland-Hodgman直算，极端孔洞触边自动回退完整布尔求交
+// 入参: subject 待裁剪路径, clip 轴对齐裁剪矩形, tol 曲线平坦化容差
+// 返回: Rect 裁剪后的紧凑外接矩形, bool 是否存在非空交集
+func ClipBounds(subject Path, clip Rect, tol float64) (Rect, bool) {
+	if subject.Empty() || clip.Empty() {
+		return Rect{}, false
+	}
+	sb := subject.Bounds()
+	if sb.Empty() || sb.Max.X <= clip.Min.X || sb.Min.X >= clip.Max.X || sb.Max.Y <= clip.Min.Y || sb.Min.Y >= clip.Max.Y {
+		return Rect{}, false
+	}
+	if sb.Min.X >= clip.Min.X && sb.Min.Y >= clip.Min.Y && sb.Max.X <= clip.Max.X && sb.Max.Y <= clip.Max.Y {
+		return sb, true
+	}
+	if tol <= 0 {
+		tol = 0.05
+	}
+	sc := acquireStrokeScratch()
+	defer releaseStrokeScratch(sc)
+	flattenSubpathsInto(subject, tol, &sc.subs, &sc.flatPts)
+	var bufA, bufB [64]Point
+	var posBox, negBox Rect
+	hasPos, hasNeg := false, false
+	posArea, negArea := 0.0, 0.0
+	for _, sp := range sc.subs {
+		poly := sc.flatPts[sp.start : sp.start+sp.count]
+		if len(poly) >= 2 && poly[len(poly)-1] == poly[0] {
+			poly = poly[:len(poly)-1]
+		}
+		if len(poly) < 3 {
+			continue
+		}
+		clipped := clipPolyToRect(poly, clip, bufA[:0], bufB[:0])
+		if len(clipped) < 3 {
+			continue
+		}
+		area := signedPolyArea(clipped)
+		if math.Abs(area) <= 1e-12 {
+			continue
+		}
+		minX, maxX := clipped[0].X, clipped[0].X
+		minY, maxY := clipped[0].Y, clipped[0].Y
+		for _, pt := range clipped[1:] {
+			minX, maxX = min(minX, pt.X), max(maxX, pt.X)
+			minY, maxY = min(minY, pt.Y), max(maxY, pt.Y)
+		}
+		box := Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}}
+		if area > 0 {
+			if !hasPos {
+				posBox = box
+				hasPos = true
+			} else {
+				posBox = posBox.Union(box)
+			}
+			posArea += area
+		} else {
+			if !hasNeg {
+				negBox = box
+				hasNeg = true
+			} else {
+				negBox = negBox.Union(box)
+			}
+			negArea += area
+		}
+	}
+	if !hasPos && !hasNeg {
+		return Rect{}, false
+	}
+	if hasPos && !hasNeg {
+		return posBox, !posBox.Empty()
+	}
+	if hasNeg && !hasPos {
+		return negBox, !negBox.Empty()
+	}
+	if math.Abs(posArea+negArea) > 1e-12 {
+		outer, inner := posBox, negBox
+		if -negArea > posArea {
+			outer, inner = negBox, posBox
+		}
+		if inner.Min.X > outer.Min.X+1e-9 && inner.Min.Y > outer.Min.Y+1e-9 && inner.Max.X < outer.Max.X-1e-9 && inner.Max.Y < outer.Max.Y-1e-9 {
+			return outer, !outer.Empty()
+		}
+	}
+	var rb PathBuilder
+	rb.AddRect(clip)
+	res, err := Combine(subject, rb.takePath(), BoolIntersect, tol)
+	if err != nil || res.Empty() {
+		return Rect{}, false
+	}
+	out := res.Bounds()
+	return out, !out.Empty()
+}
+
+// clipPolyToRect 使用4遍轴对齐Sutherland-Hodgman半平面裁剪多边形并复用调用方缓冲
+// 入参: poly 输入多边形顶点, r 轴对齐裁剪矩形, scratchA, scratchB 乒乓工作切片
+// 返回: []Point 裁剪后的顶点序列
+func clipPolyToRect(poly []Point, r Rect, scratchA, scratchB []Point) []Point {
+	in := poly
+	out := scratchA[:0]
+	clipEdge := func(src, dst []Point, inside func(Point) bool, intersect func(Point, Point) Point) []Point {
+		dst = dst[:0]
+		n := len(src)
+		if n == 0 {
+			return dst
+		}
+		prev := src[n-1]
+		prevIn := inside(prev)
+		for _, cur := range src {
+			curIn := inside(cur)
+			if curIn {
+				if !prevIn {
+					dst = append(dst, intersect(prev, cur))
+				}
+				dst = append(dst, cur)
+			} else if prevIn {
+				dst = append(dst, intersect(prev, cur))
+			}
+			prev = cur
+			prevIn = curIn
+		}
+		return dst
+	}
+	out = clipEdge(in, out, func(p Point) bool { return p.X >= r.Min.X }, func(a, b Point) Point {
+		t := (r.Min.X - a.X) / (b.X - a.X)
+		return Point{X: r.Min.X, Y: a.Y + t*(b.Y-a.Y)}
+	})
+	if len(out) < 3 {
+		return nil
+	}
+	in = out
+	out = clipEdge(in, scratchB[:0], func(p Point) bool { return p.X <= r.Max.X }, func(a, b Point) Point {
+		t := (r.Max.X - a.X) / (b.X - a.X)
+		return Point{X: r.Max.X, Y: a.Y + t*(b.Y-a.Y)}
+	})
+	if len(out) < 3 {
+		return nil
+	}
+	in = out
+	out = clipEdge(in, scratchA[:0], func(p Point) bool { return p.Y >= r.Min.Y }, func(a, b Point) Point {
+		t := (r.Min.Y - a.Y) / (b.Y - a.Y)
+		return Point{X: a.X + t*(b.X-a.X), Y: r.Min.Y}
+	})
+	if len(out) < 3 {
+		return nil
+	}
+	in = out
+	out = clipEdge(in, scratchB[:0], func(p Point) bool { return p.Y <= r.Max.Y }, func(a, b Point) Point {
+		t := (r.Max.Y - a.Y) / (b.Y - a.Y)
+		return Point{X: a.X + t*(b.X-a.X), Y: r.Max.Y}
+	})
+	return out
+}
+
+// signedPolyArea 按首点平移计算多边形2倍有向面积以保持大坐标数值稳定
+// 入参: pts 闭合多边形顶点
+// 返回: float64 2倍有向面积
+func signedPolyArea(pts []Point) float64 {
+	if len(pts) < 3 {
+		return 0
+	}
+	ox, oy := pts[0].X, pts[0].Y
+	sum := 0.0
+	for i := 1; i+1 < len(pts); i++ {
+		x1, y1 := pts[i].X-ox, pts[i].Y-oy
+		x2, y2 := pts[i+1].X-ox, pts[i+1].Y-oy
+		sum += x1*y2 - y1*x2
+	}
+	return sum
 }
 
 // convexWindSign 按局部平移坐标计算多边形有向面积符号，避免大坐标抵消误差

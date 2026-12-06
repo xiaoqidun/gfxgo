@@ -21,9 +21,6 @@ import (
 	"sync"
 )
 
-// FilterMode 定义图像纹理重采样插值模式
-type FilterMode uint8
-
 // 图像重采样模式枚举
 const (
 	FilterAuto FilterMode = iota
@@ -31,6 +28,16 @@ const (
 	FilterBilinear
 	FilterBicubic
 )
+
+// imageTileScratchPool 复用瓦片级图像缩放临时缓冲，消除多核贴图渲染高频堆分配
+var imageTileScratchPool = sync.Pool{
+	New: func() any {
+		return &imageTileScratch{}
+	},
+}
+
+// FilterMode 定义图像纹理重采样插值模式
+type FilterMode uint8
 
 // axisTap 保存可分离一维重采样的单个源像素索引与核权重
 type axisTap struct {
@@ -48,18 +55,54 @@ type axisPlan struct {
 	maxSrc int
 }
 
-// imageTileScratch 复用轴对齐可分离重采样的中间水平缓冲与一维采样计划
+// imageTileScratch 复用轴对齐可分离重采样的环形行缓存与一维采样计划
 type imageTileScratch struct {
-	xPlan axisPlan
-	yPlan axisPlan
-	horiz []Color
+	xPlan     axisPlan
+	yPlan     axisPlan
+	horiz     []Color
+	maskHoriz []float32
+	slotTag   []int
 }
 
-// imageTileScratchPool 复用瓦片级图像缩放临时缓冲，消除多核贴图渲染高频堆分配
-var imageTileScratchPool = sync.Pool{
-	New: func() any {
-		return &imageTileScratch{}
-	},
+// maxSrcSpan 返回采样计划中单个输出像素所需源坐标的最大跨度
+// 返回: int 最大源坐标跨度（至少为1）
+func (p *axisPlan) maxSrcSpan() int {
+	maxSpan := 1
+	for i := range p.dst {
+		off := p.tapOff[i]
+		n := p.tapLen[i]
+		if n <= 1 {
+			continue
+		}
+		lo, hi := p.taps[off].idx, p.taps[off].idx
+		for ti := off + 1; ti < off+n; ti++ {
+			idx := p.taps[ti].idx
+			if idx < lo {
+				lo = idx
+			}
+			if idx > hi {
+				hi = idx
+			}
+		}
+		if span := hi - lo + 1; span > maxSpan {
+			maxSpan = span
+		}
+	}
+	return maxSpan
+}
+
+// prepareRingSlots 为环形缓存准备指定槽位数的标签切片并重置为未命中状态
+// 入参: slots 环形槽位数
+// 返回: []int 已初始化为-1的槽位标签切片
+func (s *imageTileScratch) prepareRingSlots(slots int) []int {
+	if cap(s.slotTag) < slots {
+		s.slotTag = make([]int, slots)
+	}
+	tags := s.slotTag[:slots]
+	for i := range tags {
+		tags[i] = -1
+	}
+	return tags
 }
 
 // sampleSurfacePremul 按指定重采样与延展模式在浮点图像坐标(u,v)处采样预乘颜色
@@ -176,6 +219,29 @@ func sampleBoxAreaPremul(s *Surface, u, v, scaleX, scaleY float64, spread Spread
 	}
 	stepX := max(1, (x1-x0+8)/8)
 	stepY := max(1, (y1-y0+8)/8)
+	if s.Format == PixelRGBA8Premul && spread == SpreadPad {
+		var sr, sg, sb, sa uint32
+		count := 0
+		wMax, hMax := s.Width-1, s.Height-1
+		for y := y0; y <= y1; y += stepY {
+			iy := min(max(y, 0), hMax)
+			row := s.Data[iy*s.Stride:]
+			for x := x0; x <= x1; x += stepX {
+				ix := min(max(x, 0), wMax)
+				off := ix * 4
+				sr += uint32(row[off])
+				sg += uint32(row[off+1])
+				sb += uint32(row[off+2])
+				sa += uint32(row[off+3])
+				count++
+			}
+		}
+		if count == 0 {
+			return Transparent
+		}
+		inv := float32(1.0 / (255.0 * float64(count)))
+		return Color{R: float32(sr) * inv, G: float32(sg) * inv, B: float32(sb) * inv, A: float32(sa) * inv}
+	}
 	var sumR, sumG, sumB, sumA float32
 	count := 0
 	for y := y0; y <= y1; y += stepY {
@@ -374,8 +440,11 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 	}
 	sc := imageTileScratchPool.Get().(*imageTileScratch)
 	defer func() {
-		if cap(sc.horiz) > 1<<17 {
+		if cap(sc.horiz) > 1<<18 {
 			sc.horiz = nil
+		}
+		if cap(sc.maskHoriz) > 1<<19 {
+			sc.maskHoriz = nil
 		}
 		imageTileScratchPool.Put(sc)
 	}()
@@ -402,80 +471,106 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 	yPlan := &sc.yPlan
 	blend := cmd.blend
 	fastSrcRGBA8 := src.Format == PixelRGBA8Premul
+	fastSrcRGBA16 := src.Format == PixelRGBA16Premul
 	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && (src.Space.IsSRGB() || src.Space.IsLinear())
 	opacity := cmd.opacity
 	const inv255 = float32(1.0 / 255.0)
+	const inv65535 = float32(1.0 / 65535.0)
 	tw := tileRect.Dx()
 	clampCubic := !boxArea && filter == FilterBicubic
+	resampleRowNormalized := func(plan *axisPlan, sy int, hRow []Color) {
+		outN := len(plan.dst)
+		if fastSrcRGBA8 {
+			sRow := src.Data[sy*src.Stride:]
+			for i := range outN {
+				off := plan.tapOff[i]
+				end := off + plan.tapLen[i]
+				var r, g, b, a float32
+				for ti := off; ti < end; ti++ {
+					tap := plan.taps[ti]
+					so := tap.idx * 4
+					w := tap.w
+					r += float32(sRow[so]) * w
+					g += float32(sRow[so+1]) * w
+					b += float32(sRow[so+2]) * w
+					a += float32(sRow[so+3]) * w
+				}
+				hRow[i] = Color{R: r * inv255, G: g * inv255, B: b * inv255, A: a * inv255}
+			}
+			return
+		}
+		if fastSrcRGBA16 {
+			sRow := src.Data[sy*src.Stride:]
+			for i := range outN {
+				off := plan.tapOff[i]
+				end := off + plan.tapLen[i]
+				var r, g, b, a float32
+				for ti := off; ti < end; ti++ {
+					tap := plan.taps[ti]
+					so := tap.idx * 8
+					w := tap.w
+					r += float32(binary.LittleEndian.Uint16(sRow[so:])) * w
+					g += float32(binary.LittleEndian.Uint16(sRow[so+2:])) * w
+					b += float32(binary.LittleEndian.Uint16(sRow[so+4:])) * w
+					a += float32(binary.LittleEndian.Uint16(sRow[so+6:])) * w
+				}
+				hRow[i] = Color{R: r * inv65535, G: g * inv65535, B: b * inv65535, A: a * inv65535}
+			}
+			return
+		}
+		for i := range outN {
+			off := plan.tapOff[i]
+			end := off + plan.tapLen[i]
+			var r, g, b, a float32
+			for ti := off; ti < end; ti++ {
+				tap := plan.taps[ti]
+				p := src.PixelPremulAt(tap.idx, sy)
+				w := tap.w
+				r += p.R * w
+				g += p.G * w
+				b += p.B * w
+				a += p.A * w
+			}
+			hRow[i] = Color{R: r, G: g, B: b, A: a}
+		}
+	}
 	if axis90 {
 		outH := len(yPlan.dst)
 		spanY := xPlan.maxSrc - xPlan.minSrc + 1
-		needHoriz := spanY * outH
-		if int64(needHoriz)*16 > 4<<20 {
-			return false
-		}
+		slots := min(spanY, max(xPlan.maxSrcSpan(), 1))
+		needHoriz := slots * outH
 		if cap(sc.horiz) < needHoriz {
 			sc.horiz = make([]Color, needHoriz)
 		}
 		horiz := sc.horiz[:needHoriz]
-		for sy := xPlan.minSrc; sy <= xPlan.maxSrc; sy++ {
-			hRow := horiz[(sy-xPlan.minSrc)*outH:]
-			if fastSrcRGBA8 {
-				sRow := src.Data[sy*src.Stride:]
-				for yi := range outH {
-					off := yPlan.tapOff[yi]
-					end := off + yPlan.tapLen[yi]
-					var r, g, b, a float32
-					for ti := off; ti < end; ti++ {
-						tap := yPlan.taps[ti]
-						so := tap.idx * 4
-						w := tap.w
-						r += float32(sRow[so]) * w
-						g += float32(sRow[so+1]) * w
-						b += float32(sRow[so+2]) * w
-						a += float32(sRow[so+3]) * w
-					}
-					hRow[yi] = Color{R: r * inv255, G: g * inv255, B: b * inv255, A: a * inv255}
-				}
-			} else {
-				for yi := range outH {
-					off := yPlan.tapOff[yi]
-					end := off + yPlan.tapLen[yi]
-					var r, g, b, a float32
-					for ti := off; ti < end; ti++ {
-						tap := yPlan.taps[ti]
-						p := src.PixelPremulAt(tap.idx, sy)
-						w := tap.w
-						r += p.R * w
-						g += p.G * w
-						b += p.B * w
-						a += p.A * w
-					}
-					hRow[yi] = Color{R: r, G: g, B: b, A: a}
+		slotTag := sc.prepareRingSlots(slots)
+		for xi, x := range xPlan.dst {
+			xOff := xPlan.tapOff[xi]
+			xEnd := xOff + xPlan.tapLen[xi]
+			for ti := xOff; ti < xEnd; ti++ {
+				sy := xPlan.taps[ti].idx
+				slot := (sy - xPlan.minSrc) % slots
+				if slotTag[slot] != sy {
+					resampleRowNormalized(yPlan, sy, horiz[slot*outH:(slot+1)*outH])
+					slotTag[slot] = sy
 				}
 			}
-		}
-		for yi, y := range yPlan.dst {
-			dy := y - origin.Y
-			mRow := (y - tileRect.Min.Y) * tw
-			var dRow []byte
-			if fastDstRGBA8 {
-				dRow = target.Data[dy*target.Stride:]
-			}
-			for xi, x := range xPlan.dst {
+			dx := x - origin.X
+			mx := x - tileRect.Min.X
+			for yi, y := range yPlan.dst {
+				dy := y - origin.Y
 				cov := uint8(255)
 				if clipMask != nil {
-					cov = clipMask[mRow+(x-tileRect.Min.X)]
+					cov = clipMask[(y-tileRect.Min.Y)*tw+mx]
 					if cov == 0 {
 						continue
 					}
 				}
-				xOff := xPlan.tapOff[xi]
-				xEnd := xOff + xPlan.tapLen[xi]
 				var pm Color
 				for ti := xOff; ti < xEnd; ti++ {
 					tap := xPlan.taps[ti]
-					p := horiz[(tap.idx-xPlan.minSrc)*outH+yi]
+					slot := (tap.idx - xPlan.minSrc) % slots
+					p := horiz[slot*outH+yi]
 					w := tap.w
 					pm.R += p.R * w
 					pm.G += p.G * w
@@ -495,7 +590,7 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 					pm.A *= opacity
 				}
 				if ks != nil {
-					writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, src.Space, float32(cov)*inv255, blend)
+					writeKnockoutPremulPixel(ks, target, dx, dy, pm, src.Space, float32(cov)*inv255, blend)
 					continue
 				}
 				if pm.A <= 1e-6 && blend == BlendNormal {
@@ -506,50 +601,53 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 					g8 := clampByte(float64(pm.G) * 255.0)
 					b8 := clampByte(float64(pm.B) * 255.0)
 					a8 := clampByte(float64(pm.A) * 255.0)
-					blendPixelRGBA8(dRow[(x-origin.X)*4:], r8, g8, b8, a8, cov, blend)
+					blendPixelRGBA8(target.Data[dy*target.Stride+dx*4:], r8, g8, b8, a8, cov, blend)
 					continue
 				}
-				writeBlendedPremulPixelInSpace(target, x-origin.X, dy, pm, src.Space, cov, blend)
+				writeBlendedPremulPixelInSpace(target, dx, dy, pm, src.Space, cov, blend)
 			}
 		}
 		return true
 	}
 	outW := len(xPlan.dst)
 	spanY := yPlan.maxSrc - yPlan.minSrc + 1
-	needHoriz := spanY * outW
-	if int64(needHoriz)*16 > 4<<20 {
-		return false
-	}
+	slots := min(spanY, max(yPlan.maxSrcSpan(), 1))
+	needHoriz := slots * outW
 	if cap(sc.horiz) < needHoriz {
 		sc.horiz = make([]Color, needHoriz)
 	}
 	horiz := sc.horiz[:needHoriz]
+	slotTag := sc.prepareRingSlots(slots)
 	if fastSrcRGBA8 && fastDstRGBA8 && !boxArea && filter == FilterBilinear && clipMask == nil && opacity == 1 && blend == BlendNormal {
-		for sy := yPlan.minSrc; sy <= yPlan.maxSrc; sy++ {
-			hRow := horiz[(sy-yPlan.minSrc)*outW:]
-			sRow := src.Data[sy*src.Stride:]
-			for xi := range outW {
-				off := xPlan.tapOff[xi]
-				t0 := xPlan.taps[off]
-				t1 := xPlan.taps[off+1]
-				o0, o1 := t0.idx*4, t1.idx*4
-				w0, w1 := t0.w, t1.w
-				hRow[xi] = Color{
-					R: float32(sRow[o0])*w0 + float32(sRow[o1])*w1,
-					G: float32(sRow[o0+1])*w0 + float32(sRow[o1+1])*w1,
-					B: float32(sRow[o0+2])*w0 + float32(sRow[o1+2])*w1,
-					A: float32(sRow[o0+3])*w0 + float32(sRow[o1+3])*w1,
-				}
-			}
-		}
 		for yi, y := range yPlan.dst {
-			dy := y - origin.Y
-			dRow := target.Data[dy*target.Stride:]
 			yOff := yPlan.tapOff[yi]
 			t0 := yPlan.taps[yOff]
 			t1 := yPlan.taps[yOff+1]
-			r0 := horiz[(t0.idx-yPlan.minSrc)*outW:]
-			r1 := horiz[(t1.idx-yPlan.minSrc)*outW:]
+			for _, sy := range [2]int{t0.idx, t1.idx} {
+				slot := (sy - yPlan.minSrc) % slots
+				if slotTag[slot] != sy {
+					hRow := horiz[slot*outW : (slot+1)*outW]
+					sRow := src.Data[sy*src.Stride:]
+					for xi := range outW {
+						off := xPlan.tapOff[xi]
+						xt0 := xPlan.taps[off]
+						xt1 := xPlan.taps[off+1]
+						o0, o1 := xt0.idx*4, xt1.idx*4
+						w0, w1 := xt0.w, xt1.w
+						hRow[xi] = Color{
+							R: float32(sRow[o0])*w0 + float32(sRow[o1])*w1,
+							G: float32(sRow[o0+1])*w0 + float32(sRow[o1+1])*w1,
+							B: float32(sRow[o0+2])*w0 + float32(sRow[o1+2])*w1,
+							A: float32(sRow[o0+3])*w0 + float32(sRow[o1+3])*w1,
+						}
+					}
+					slotTag[slot] = sy
+				}
+			}
+			dy := y - origin.Y
+			dRow := target.Data[dy*target.Stride:]
+			r0 := horiz[((t0.idx-yPlan.minSrc)%slots)*outW:]
+			r1 := horiz[((t1.idx-yPlan.minSrc)%slots)*outW:]
 			w0, w1 := t0.w, t1.w
 			for xi, x := range xPlan.dst {
 				p0, p1 := r0[xi], r1[xi]
@@ -596,48 +694,102 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 		}
 		return true
 	}
-	for sy := yPlan.minSrc; sy <= yPlan.maxSrc; sy++ {
-		hRow := horiz[(sy-yPlan.minSrc)*outW:]
-		if fastSrcRGBA8 {
-			sRow := src.Data[sy*src.Stride:]
-			for xi := range outW {
-				off := xPlan.tapOff[xi]
-				end := off + xPlan.tapLen[xi]
-				var r, g, b, a float32
-				for ti := off; ti < end; ti++ {
-					tap := xPlan.taps[ti]
-					so := tap.idx * 4
-					w := tap.w
-					r += float32(sRow[so]) * w
-					g += float32(sRow[so+1]) * w
-					b += float32(sRow[so+2]) * w
-					a += float32(sRow[so+3]) * w
+	if fastSrcRGBA8 && fastDstRGBA8 && boxArea && clipMask == nil && opacity == 1 && blend == BlendNormal {
+		for yi, y := range yPlan.dst {
+			yOff := yPlan.tapOff[yi]
+			yEnd := yOff + yPlan.tapLen[yi]
+			for ti := yOff; ti < yEnd; ti++ {
+				sy := yPlan.taps[ti].idx
+				slot := (sy - yPlan.minSrc) % slots
+				if slotTag[slot] != sy {
+					hRow := horiz[slot*outW : (slot+1)*outW]
+					sRow := src.Data[sy*src.Stride:]
+					for xi := range outW {
+						off := xPlan.tapOff[xi]
+						end := off + xPlan.tapLen[xi]
+						w := xPlan.taps[off].w
+						var sr, sg, sb, sa uint32
+						for xti := off; xti < end; xti++ {
+							so := xPlan.taps[xti].idx * 4
+							sr += uint32(sRow[so])
+							sg += uint32(sRow[so+1])
+							sb += uint32(sRow[so+2])
+							sa += uint32(sRow[so+3])
+						}
+						hRow[xi] = Color{R: float32(sr) * w, G: float32(sg) * w, B: float32(sb) * w, A: float32(sa) * w}
+					}
+					slotTag[slot] = sy
 				}
-				hRow[xi] = Color{R: r * inv255, G: g * inv255, B: b * inv255, A: a * inv255}
 			}
-		} else {
-			for xi := range outW {
-				off := xPlan.tapOff[xi]
-				end := off + xPlan.tapLen[xi]
+			dy := y - origin.Y
+			dRow := target.Data[dy*target.Stride:]
+			wy := yPlan.taps[yOff].w
+			for xi, x := range xPlan.dst {
 				var r, g, b, a float32
-				for ti := off; ti < end; ti++ {
-					tap := xPlan.taps[ti]
-					p := src.PixelPremulAt(tap.idx, sy)
-					w := tap.w
-					r += p.R * w
-					g += p.G * w
-					b += p.B * w
-					a += p.A * w
+				for ti := yOff; ti < yEnd; ti++ {
+					slot := (yPlan.taps[ti].idx - yPlan.minSrc) % slots
+					p := horiz[slot*outW+xi]
+					r += p.R
+					g += p.G
+					b += p.B
+					a += p.A
 				}
-				hRow[xi] = Color{R: r, G: g, B: b, A: a}
+				af := a * wy
+				if af < 0.5 {
+					continue
+				}
+				a8 := uint32(af + 0.5)
+				if a8 > 255 {
+					a8 = 255
+				}
+				r8 := uint32(r*wy + 0.5)
+				g8 := uint32(g*wy + 0.5)
+				b8 := uint32(b*wy + 0.5)
+				if r8 > 255 {
+					r8 = 255
+				}
+				if g8 > 255 {
+					g8 = 255
+				}
+				if b8 > 255 {
+					b8 = 255
+				}
+				do := (x - origin.X) * 4
+				if a8 == 255 {
+					binary.LittleEndian.PutUint32(dRow[do:], r8|g8<<8|b8<<16|0xFF000000)
+					continue
+				}
+				inv := 255 - a8
+				if r8 <= a8 && g8 <= a8 && b8 <= a8 {
+					d := binary.LittleEndian.Uint32(dRow[do:])
+					rb := (d&0x00FF00FF)*inv + 0x00800080
+					rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+					ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+					ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+					binary.LittleEndian.PutUint32(dRow[do:], ((r8|b8<<16)+rb)|(((g8|a8<<16)+ga)<<8))
+					continue
+				}
+				dRow[do] = uint8(min(255, r8+div255(uint32(dRow[do])*inv)))
+				dRow[do+1] = uint8(min(255, g8+div255(uint32(dRow[do+1])*inv)))
+				dRow[do+2] = uint8(min(255, b8+div255(uint32(dRow[do+2])*inv)))
+				dRow[do+3] = uint8(min(255, a8+div255(uint32(dRow[do+3])*inv)))
 			}
 		}
+		return true
 	}
 	for yi, y := range yPlan.dst {
-		dy := y - origin.Y
-		mRow := (y - tileRect.Min.Y) * tw
 		yOff := yPlan.tapOff[yi]
 		yEnd := yOff + yPlan.tapLen[yi]
+		for ti := yOff; ti < yEnd; ti++ {
+			sy := yPlan.taps[ti].idx
+			slot := (sy - yPlan.minSrc) % slots
+			if slotTag[slot] != sy {
+				resampleRowNormalized(xPlan, sy, horiz[slot*outW:(slot+1)*outW])
+				slotTag[slot] = sy
+			}
+		}
+		dy := y - origin.Y
+		mRow := (y - tileRect.Min.Y) * tw
 		var dRow []byte
 		if fastDstRGBA8 {
 			dRow = target.Data[dy*target.Stride:]
@@ -653,7 +805,8 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 			var pm Color
 			for ti := yOff; ti < yEnd; ti++ {
 				tap := yPlan.taps[ti]
-				p := horiz[(tap.idx-yPlan.minSrc)*outW+xi]
+				slot := (tap.idx - yPlan.minSrc) % slots
+				p := horiz[slot*outW+xi]
 				w := tap.w
 				pm.R += p.R * w
 				pm.G += p.G * w
@@ -742,8 +895,11 @@ func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 	}
 	sc := imageTileScratchPool.Get().(*imageTileScratch)
 	defer func() {
-		if cap(sc.horiz) > 1<<17 {
+		if cap(sc.horiz) > 1<<18 {
 			sc.horiz = nil
+		}
+		if cap(sc.maskHoriz) > 1<<19 {
+			sc.maskHoriz = nil
 		}
 		imageTileScratchPool.Put(sc)
 	}()
@@ -773,46 +929,50 @@ func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 	if axis90 {
 		outH := len(yPlan.dst)
 		spanY := xPlan.maxSrc - xPlan.minSrc + 1
-		need := spanY * outH
-		if int64(need)*16 > 4<<20 {
-			return false
+		slots := min(spanY, max(xPlan.maxSrcSpan(), 1))
+		need := slots * outH
+		if cap(sc.maskHoriz) < need {
+			sc.maskHoriz = make([]float32, need)
 		}
-		if cap(sc.horiz) < need {
-			sc.horiz = make([]Color, need)
-		}
-		horiz := sc.horiz[:need]
-		for sy := xPlan.minSrc; sy <= xPlan.maxSrc; sy++ {
-			hRow := horiz[(sy-xPlan.minSrc)*outH:]
-			sRow := mask.Data[sy*mask.Stride:]
-			for yi := range outH {
-				off := yPlan.tapOff[yi]
-				end := off + yPlan.tapLen[yi]
-				var a float32
-				for ti := off; ti < end; ti++ {
-					tap := yPlan.taps[ti]
-					a += float32(sRow[tap.idx]) * tap.w
+		horiz := sc.maskHoriz[:need]
+		slotTag := sc.prepareRingSlots(slots)
+		for xi, x := range xPlan.dst {
+			xOff := xPlan.tapOff[xi]
+			xEnd := xOff + xPlan.tapLen[xi]
+			for ti := xOff; ti < xEnd; ti++ {
+				sy := xPlan.taps[ti].idx
+				slot := (sy - xPlan.minSrc) % slots
+				if slotTag[slot] != sy {
+					hRow := horiz[slot*outH : (slot+1)*outH]
+					sRow := mask.Data[sy*mask.Stride:]
+					for yi := range outH {
+						off := yPlan.tapOff[yi]
+						end := off + yPlan.tapLen[yi]
+						var a float32
+						for yti := off; yti < end; yti++ {
+							tap := yPlan.taps[yti]
+							a += float32(sRow[tap.idx]) * tap.w
+						}
+						hRow[yi] = a
+					}
+					slotTag[slot] = sy
 				}
-				hRow[yi].A = a
 			}
-		}
-		for yi, y := range yPlan.dst {
-			dy := y - origin.Y
-			dRow := target.Data[dy*target.Stride:]
-			mRow := (y - tileRect.Min.Y) * tw
-			for xi, x := range xPlan.dst {
+			dx := (x - origin.X) * 4
+			mx := x - tileRect.Min.X
+			for yi, y := range yPlan.dst {
 				cov := uint32(255)
 				if clipMask != nil {
-					cov = uint32(clipMask[mRow+(x-tileRect.Min.X)])
+					cov = uint32(clipMask[(y-tileRect.Min.Y)*tw+mx])
 					if cov == 0 {
 						continue
 					}
 				}
-				xOff := xPlan.tapOff[xi]
-				xEnd := xOff + xPlan.tapLen[xi]
 				var af float32
 				for ti := xOff; ti < xEnd; ti++ {
 					tap := xPlan.taps[ti]
-					af += horiz[(tap.idx-xPlan.minSrc)*outH+yi].A * tap.w
+					slot := (tap.idx - xPlan.minSrc) % slots
+					af += horiz[slot*outH+yi] * tap.w
 				}
 				if af < 0.5 {
 					continue
@@ -824,41 +984,46 @@ func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 						continue
 					}
 				}
-				blendPixelRGBA8(dRow[(x-origin.X)*4:], px.R, px.G, px.B, px.A, uint8(m8), blend)
+				dy := y - origin.Y
+				blendPixelRGBA8(target.Data[dy*target.Stride+dx:], px.R, px.G, px.B, px.A, uint8(m8), blend)
 			}
 		}
 		return true
 	}
 	outW := len(xPlan.dst)
 	spanY := yPlan.maxSrc - yPlan.minSrc + 1
-	need := spanY * outW
-	if int64(need)*16 > 4<<20 {
-		return false
+	slots := min(spanY, max(yPlan.maxSrcSpan(), 1))
+	need := slots * outW
+	if cap(sc.maskHoriz) < need {
+		sc.maskHoriz = make([]float32, need)
 	}
-	if cap(sc.horiz) < need {
-		sc.horiz = make([]Color, need)
-	}
-	horiz := sc.horiz[:need]
-	for sy := yPlan.minSrc; sy <= yPlan.maxSrc; sy++ {
-		hRow := horiz[(sy-yPlan.minSrc)*outW:]
-		sRow := mask.Data[sy*mask.Stride:]
-		for xi := range outW {
-			off := xPlan.tapOff[xi]
-			end := off + xPlan.tapLen[xi]
-			var a float32
-			for ti := off; ti < end; ti++ {
-				tap := xPlan.taps[ti]
-				a += float32(sRow[tap.idx]) * tap.w
-			}
-			hRow[xi].A = a
-		}
-	}
+	horiz := sc.maskHoriz[:need]
+	slotTag := sc.prepareRingSlots(slots)
 	for yi, y := range yPlan.dst {
+		yOff := yPlan.tapOff[yi]
+		yEnd := yOff + yPlan.tapLen[yi]
+		for ti := yOff; ti < yEnd; ti++ {
+			sy := yPlan.taps[ti].idx
+			slot := (sy - yPlan.minSrc) % slots
+			if slotTag[slot] != sy {
+				hRow := horiz[slot*outW : (slot+1)*outW]
+				sRow := mask.Data[sy*mask.Stride:]
+				for xi := range outW {
+					off := xPlan.tapOff[xi]
+					end := off + xPlan.tapLen[xi]
+					var a float32
+					for xti := off; xti < end; xti++ {
+						tap := xPlan.taps[xti]
+						a += float32(sRow[tap.idx]) * tap.w
+					}
+					hRow[xi] = a
+				}
+				slotTag[slot] = sy
+			}
+		}
 		dy := y - origin.Y
 		dRow := target.Data[dy*target.Stride:]
 		mRow := (y - tileRect.Min.Y) * tw
-		yOff := yPlan.tapOff[yi]
-		yEnd := yOff + yPlan.tapLen[yi]
 		for xi, x := range xPlan.dst {
 			cov := uint32(255)
 			if clipMask != nil {
@@ -870,7 +1035,8 @@ func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 			var af float32
 			for ti := yOff; ti < yEnd; ti++ {
 				tap := yPlan.taps[ti]
-				af += horiz[(tap.idx-yPlan.minSrc)*outW+xi].A * tap.w
+				slot := (tap.idx - yPlan.minSrc) % slots
+				af += horiz[slot*outW+xi] * tap.w
 			}
 			if af < 0.5 {
 				continue

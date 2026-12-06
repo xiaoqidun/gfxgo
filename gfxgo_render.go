@@ -27,6 +27,23 @@ import (
 // tileSize 定义分块并发渲染的默认瓦片边长（128x128 RGBA8仅占64KB，常驻L2缓存）
 const tileSize = 128
 
+// defaultEngine 为包级默认CPU执行引擎
+var defaultEngine Engine = CPUEngine{}
+
+// tileRGBAPool 与 tileAlphaPool 复用瓦片内离屏合成RGBA8与Alpha8临时缓冲，消除透明组大内存与装箱分配
+var (
+	tileRGBAPool = sync.Pool{
+		New: func() any {
+			return new(tileRGBABuf)
+		},
+	}
+	tileAlphaPool = sync.Pool{
+		New: func() any {
+			return new(tileAlphaBuf)
+		},
+	}
+)
+
 // RenderOptions 配置场景渲染变换、视口区域、背景色、色彩空间、并发度、曲线容差、HDR峰值亮度与资源上限
 type RenderOptions struct {
 	Transform   Matrix
@@ -145,23 +162,6 @@ type tileLayerState struct {
 	prevTracker     *shapeTracker
 	skipped         bool
 }
-
-// defaultEngine 为包级默认CPU执行引擎
-var defaultEngine Engine = CPUEngine{}
-
-// tileRGBAPool 与 tileAlphaPool 复用瓦片内离屏合成RGBA8与Alpha8临时缓冲，消除透明组大内存与装箱分配
-var (
-	tileRGBAPool = sync.Pool{
-		New: func() any {
-			return new(tileRGBABuf)
-		},
-	}
-	tileAlphaPool = sync.Pool{
-		New: func() any {
-			return new(tileAlphaBuf)
-		},
-	}
-)
 
 // Name 返回内置CPU引擎稳定标识
 // 返回: string 引擎标识
@@ -1239,6 +1239,31 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 				return
 			}
 			mRow := (y - tileRect.Min.Y) * tw
+			if clipMask != nil && blend == BlendNormal {
+				x := x0
+				for x < x1 {
+					mc := clipMask[mRow+(x-tileRect.Min.X)]
+					if mc == 0 {
+						x++
+						continue
+					}
+					if mc == 255 {
+						runStart := x
+						x++
+						for x < x1 && clipMask[mRow+(x-tileRect.Min.X)] == 255 {
+							x++
+						}
+						blendSolidSpanRGBA8(row[(runStart-origin.X)*4:], px.R, px.G, px.B, px.A, cov, x-runStart)
+						continue
+					}
+					c := uint8(div255(uint32(cov) * uint32(mc)))
+					if c != 0 {
+						blendPixelRGBA8(row[(x-origin.X)*4:], px.R, px.G, px.B, px.A, c, BlendNormal)
+					}
+					x++
+				}
+				return
+			}
 			for x := x0; x < x1; x++ {
 				c := cov
 				if clipMask != nil {
