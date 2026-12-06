@@ -64,6 +64,14 @@ type directedEdge struct {
 	used  bool
 }
 
+// contourSegs 保存单个闭合子路径的顶点、有向边、包围盒与操作数归属
+type contourSegs struct {
+	pts       []Point
+	segs      []polySeg
+	bounds    Rect
+	fromRight bool
+}
+
 // Simplify 按指定填充规则归整自交或重叠路径为无自交标准定向闭合轮廓
 // 入参: path 源路径, rule 填充规则, tol 离散容差
 // 返回: Path 归整结果, error 错误信息
@@ -74,16 +82,14 @@ func Simplify(path Path, rule FillRule, tol float64) (Path, error) {
 	if tol <= 0 {
 		tol = DefaultTolerance
 	}
-	segs := extractClosedSegments(path, tol)
-	if len(segs) == 0 {
+	if pts, ok := path.ConvexPolygon(); ok {
+		return normalizeConvexLoop(pts), nil
+	}
+	contours := extractClosedContours(path, tol, false)
+	if len(contours) == 0 {
 		return Path{}, nil
 	}
-	return runPlanarBool(segs, nil, func(wL, _ int) bool {
-		if rule == FillEvenOdd {
-			return (wL & 1) != 0
-		}
-		return wL != 0
-	}), nil
+	return simplifyContours(contours, rule), nil
 }
 
 // Combine 对两条闭合路径执行零panic确定性布尔运算（并/交/差/异或）
@@ -187,26 +193,49 @@ func Combine(left, right Path, op BoolOp, tol float64) (Path, error) {
 			}
 		}
 	}
-	leftSegs := extractClosedSegments(left, tol)
-	rightSegs := extractClosedSegments(right, tol)
-	if len(leftSegs) == 0 && len(rightSegs) == 0 {
+	leftContours := extractClosedContours(left, tol, false)
+	rightContours := extractClosedContours(right, tol, true)
+	if len(leftContours) == 0 && len(rightContours) == 0 {
 		return Path{}, nil
 	}
-	return runPlanarBool(leftSegs, rightSegs, func(wL, wR int) bool {
-		inL, inR := wL != 0, wR != 0
-		switch op {
-		case BoolUnion:
-			return inL || inR
-		case BoolIntersect:
-			return inL && inR
-		case BoolSubtract:
-			return inL && !inR
-		case BoolXor:
-			return inL != inR
-		default:
-			return false
+	pred := boolOpPredicate(op)
+	if len(leftContours)+len(rightContours) > 1 {
+		all := make([]contourSegs, 0, len(leftContours)+len(rightContours))
+		all = append(all, leftContours...)
+		all = append(all, rightContours...)
+		groups := contourConnectedComponents(all)
+		if len(groups) > 1 {
+			var b PathBuilder
+			for _, group := range groups {
+				var subL, subR []contourSegs
+				for _, idx := range group {
+					if all[idx].fromRight {
+						subR = append(subR, all[idx])
+					} else {
+						subL = append(subL, all[idx])
+					}
+				}
+				var part Path
+				switch {
+				case len(subL) == 0:
+					if op == BoolUnion || op == BoolXor {
+						part = simplifyComponent(subR, FillNonZero)
+					}
+				case len(subR) == 0:
+					if op != BoolIntersect {
+						part = simplifyComponent(subL, FillNonZero)
+					}
+				default:
+					part = runPlanarBool(flattenContourSegs(subL), flattenContourSegs(subR), pred)
+				}
+				if !part.Empty() {
+					b.AddPath(part, Identity())
+				}
+			}
+			return b.takePath(), nil
 		}
-	}), nil
+	}
+	return runPlanarBool(flattenContourSegs(leftContours), flattenContourSegs(rightContours), pred), nil
 }
 
 // IsConvexPolygon 检查无重复闭合点的顶点序列是否为非退化单圈凸多边形
@@ -424,37 +453,236 @@ func ConvexContains(outer, inner []Point) bool {
 	return true
 }
 
-// extractClosedSegments 将路径离散为闭合多边形的有向边列表
-// 入参: path 源路径, tol 离散容差
-// 返回: []polySeg 有向边列表
-func extractClosedSegments(path Path, tol float64) []polySeg {
+// boolOpPredicate 返回指定布尔运算对应的左右环绕数归属谓词
+// 入参: op 布尔运算类型
+// 返回: func(int, int) bool 区域归属谓词
+func boolOpPredicate(op BoolOp) func(wL, wR int) bool {
+	return func(wL, wR int) bool {
+		inL, inR := wL != 0, wR != 0
+		switch op {
+		case BoolUnion:
+			return inL || inR
+		case BoolIntersect:
+			return inL && inR
+		case BoolSubtract:
+			return inL && !inR
+		case BoolXor:
+			return inL != inR
+		default:
+			return false
+		}
+	}
+}
+
+// extractClosedContours 将路径离散为带轴对齐包围盒的闭合子路径列表
+// 入参: path 源路径, tol 离散容差, fromRight 是否归属右操作数
+// 返回: []contourSegs 闭合轮廓列表
+func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs {
 	sc := acquireStrokeScratch()
 	defer releaseStrokeScratch(sc)
 	flattenSubpathsInto(path, tol, &sc.subs, &sc.flatPts)
-	var out []polySeg
+	out := make([]contourSegs, 0, len(sc.subs))
 	for _, sp := range sc.subs {
 		pts := compactPolylineInto(sc.flatPts[sp.start:sp.start+sp.count], true, sc.compact[:0])
 		sc.compact = pts
 		if len(pts) < 3 {
 			continue
 		}
+		segs := make([]polySeg, 0, len(pts))
+		minX, minY := math.Inf(1), math.Inf(1)
+		maxX, maxY := math.Inf(-1), math.Inf(-1)
 		for i := range pts {
 			a := pts[i]
 			b := pts[(i+1)%len(pts)]
 			if a.Dist(b) <= 1e-9 {
 				continue
 			}
-			out = append(out, polySeg{
+			sMinX, sMaxX := min(a.X, b.X), max(a.X, b.X)
+			sMinY, sMaxY := min(a.Y, b.Y), max(a.Y, b.Y)
+			minX, minY = min(minX, sMinX), min(minY, sMinY)
+			maxX, maxY = max(maxX, sMaxX), max(maxY, sMaxY)
+			segs = append(segs, polySeg{
 				a:    a,
 				b:    b,
-				minX: min(a.X, b.X),
-				maxX: max(a.X, b.X),
-				minY: min(a.Y, b.Y),
-				maxY: max(a.Y, b.Y),
+				minX: sMinX,
+				maxX: sMaxX,
+				minY: sMinY,
+				maxY: sMaxY,
 			})
 		}
+		if len(segs) < 3 {
+			continue
+		}
+		out = append(out, contourSegs{
+			pts:       slices.Clone(pts),
+			segs:      segs,
+			bounds:    Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}},
+			fromRight: fromRight,
+		})
 	}
 	return out
+}
+
+// flattenContourSegs 将多个轮廓的边集展平为单个有向边切片
+// 入参: contours 闭合轮廓列表
+// 返回: []polySeg 合并后的有向边列表
+func flattenContourSegs(contours []contourSegs) []polySeg {
+	if len(contours) == 1 {
+		return contours[0].segs
+	}
+	total := 0
+	for _, c := range contours {
+		total += len(c.segs)
+	}
+	out := make([]polySeg, 0, total)
+	for _, c := range contours {
+		out = append(out, c.segs...)
+	}
+	return out
+}
+
+// contourConnectedComponents 按包围盒扫描重叠关系将闭合轮廓划分为独立连通分量
+// 入参: contours 闭合轮廓列表
+// 返回: [][]int 各连通分量包含的轮廓索引集合
+func contourConnectedComponents(contours []contourSegs) [][]int {
+	n := len(contours)
+	if n <= 1 {
+		if n == 0 {
+			return nil
+		}
+		return [][]int{{0}}
+	}
+	const overlapEps = 1e-6
+	order := make([]int, n)
+	parent := make([]int, n)
+	for i := range n {
+		order[i] = i
+		parent[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		if c := cmp.Compare(contours[a].bounds.Min.X, contours[b].bounds.Min.X); c != 0 {
+			return c
+		}
+		return cmp.Compare(contours[a].bounds.Min.Y, contours[b].bounds.Min.Y)
+	})
+	find := func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	for i := range n {
+		ia := order[i]
+		ba := contours[ia].bounds
+		maxXA := ba.Max.X + overlapEps
+		minYA := ba.Min.Y - overlapEps
+		maxYA := ba.Max.Y + overlapEps
+		for j := i + 1; j < n; j++ {
+			ib := order[j]
+			bb := contours[ib].bounds
+			if bb.Min.X > maxXA {
+				break
+			}
+			if bb.Max.Y < minYA || bb.Min.Y > maxYA {
+				continue
+			}
+			ra, rb := find(ia), find(ib)
+			if ra != rb {
+				parent[rb] = ra
+			}
+		}
+	}
+	rootToComp := make([]int, n)
+	for i := range rootToComp {
+		rootToComp[i] = -1
+	}
+	var groups [][]int
+	for i := range n {
+		r := find(i)
+		ci := rootToComp[r]
+		if ci < 0 {
+			ci = len(groups)
+			rootToComp[r] = ci
+			groups = append(groups, nil)
+		}
+		groups[ci] = append(groups[ci], i)
+	}
+	return groups
+}
+
+// normalizeConvexLoop 将非退化单圈凸多边形归整为标准正向无冗余共线点闭合路径
+// 入参: pts 凸多边形顶点序列
+// 返回: Path 规范正向闭合路径
+func normalizeConvexLoop(pts []Point) Path {
+	if len(pts) < 3 {
+		return Path{}
+	}
+	o := pts[0]
+	area2 := 0.0
+	for i := 1; i+1 < len(pts); i++ {
+		ax, ay := pts[i].X-o.X, pts[i].Y-o.Y
+		bx, by := pts[i+1].X-o.X, pts[i+1].Y-o.Y
+		area2 += ax*by - bx*ay
+	}
+	if math.IsNaN(area2) || math.IsInf(area2, 0) || math.Abs(area2) <= 1e-12 {
+		return Path{}
+	}
+	ordered := make([]Point, len(pts))
+	if area2 > 0 {
+		copy(ordered, pts)
+	} else {
+		for i := range pts {
+			ordered[i] = pts[len(pts)-1-i]
+		}
+	}
+	loop := simplifyCollinearLoop(ordered)
+	if len(loop) < 3 {
+		return Path{}
+	}
+	return polygonPath(loop)
+}
+
+// simplifyContours 按包围盒连通分量分治归整闭合轮廓集合
+// 入参: contours 闭合轮廓列表, rule 填充规则
+// 返回: Path 归整后的闭合轮廓路径
+func simplifyContours(contours []contourSegs, rule FillRule) Path {
+	if len(contours) == 0 {
+		return Path{}
+	}
+	if len(contours) == 1 {
+		return simplifyComponent(contours, rule)
+	}
+	groups := contourConnectedComponents(contours)
+	if len(groups) == 1 {
+		return simplifyComponent(contours, rule)
+	}
+	var b PathBuilder
+	for _, group := range groups {
+		sub := make([]contourSegs, len(group))
+		for i, idx := range group {
+			sub[i] = contours[idx]
+		}
+		if part := simplifyComponent(sub, rule); !part.Empty() {
+			b.AddPath(part, Identity())
+		}
+	}
+	return b.takePath()
+}
+
+// simplifyComponent 对单个连通分量执行凸多边形快速归整或平面扫描求交归整
+// 入参: contours 同一连通分量内的轮廓集合, rule 填充规则
+// 返回: Path 归整轮廓路径
+func simplifyComponent(contours []contourSegs, rule FillRule) Path {
+	if len(contours) == 1 && IsConvexPolygon(contours[0].pts) {
+		return normalizeConvexLoop(contours[0].pts)
+	}
+	return runPlanarBool(flattenContourSegs(contours), nil, func(wL, _ int) bool {
+		if rule == FillEvenOdd {
+			return (wL & 1) != 0
+		}
+		return wL != 0
+	})
 }
 
 // runPlanarBool 基于扫描线交点划分与环绕分类执行稳健布尔区域提取

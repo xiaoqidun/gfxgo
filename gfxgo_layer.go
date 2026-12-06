@@ -28,6 +28,7 @@ type MaskMode uint8
 const (
 	MaskAlpha MaskMode = iota
 	MaskLuminosity
+	MaskLuminosityBT601
 )
 
 // SoftMask 描述任意矢量场景或像素表面构成的柔边透明蒙版
@@ -44,6 +45,12 @@ type SoftMask struct {
 // Filter 定义可插拔图层像素后处理与背景滤镜Interface
 type Filter interface {
 	Apply(ctx context.Context, src *Surface) (*Surface, error)
+}
+
+// LocalFilter 标识具有有限邻域半径的图层滤镜，半径为0表示逐像素点滤镜，可参与多核瓦片并发
+type LocalFilter interface {
+	Filter
+	FilterMargin() int
 }
 
 // LayerSpec 配置统一合成图层的裁剪、不透明度、混合模式、隔离/挖空、软蒙版与滤镜挂点
@@ -76,6 +83,39 @@ type shapeTracker struct {
 	shape  []float32
 }
 
+// nonIsolatedGroup 保存非隔离非挖空透明组的初始背景及按需累计的组不透明度
+type nonIsolatedGroup struct {
+	origin   image.Point
+	width    int
+	backdrop *Surface
+	alpha    []float32
+}
+
+// isPointFilter 判断滤镜是否为空或无邻域依赖的逐像素点滤镜
+// 入参: f 滤镜对象
+// 返回: bool 是否为点滤镜或空
+func isPointFilter(f Filter) bool {
+	if f == nil {
+		return true
+	}
+	lf, ok := f.(LocalFilter)
+	return ok && lf.FilterMargin() == 0
+}
+
+// recordAlpha 按并集概率规则累加单个像素在非隔离透明组内的有效不透明度
+// 入参: x 设备X, y 设备Y, alpha 本次绘制的有效不透明度[0,1]
+func (g *nonIsolatedGroup) recordAlpha(x, y int, alpha float32) {
+	if g == nil || len(g.alpha) == 0 || alpha <= 0 {
+		return
+	}
+	if alpha > 1 {
+		alpha = 1
+	}
+	idx := (y-g.origin.Y)*g.width + (x - g.origin.X)
+	cur := g.alpha[idx]
+	g.alpha[idx] = cur + alpha - cur*alpha
+}
+
 // effectiveOpacity 返回归一化后的图层透明度（未指定时为1）
 // 返回: float32 有效透明度[0,1]
 func (l LayerSpec) effectiveOpacity() float32 {
@@ -102,22 +142,72 @@ func (t *shapeTracker) record(x, y int, shape float32) {
 	t.shape[idx] = cur + shape - cur*shape
 }
 
-// renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至当前瓦片区域
-// 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, tileRect 瓦片矩形
-// 返回: *Surface 与瓦片同尺寸的蒙版表面, *tileRGBABuf 若来自复用池则返回缓冲指针, int64 记账内存字节数, error 预算或渲染错误
-func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectangle) (*Surface, *tileRGBABuf, int64, error) {
-	if mask == nil || (mask.Scene == nil && mask.Surface == nil) {
+// compileSoftMaskLUT 将SoftMask的可选Transfer传递函数预编译为256级查找表，消除每像素闭包调用
+// 入参: maskSpec 软蒙版配置
+// 返回: *[256]uint8 预编译查找表（无Transfer时返回nil）
+func compileSoftMaskLUT(maskSpec *SoftMask) *[256]uint8 {
+	if maskSpec == nil || maskSpec.Transfer == nil {
+		return nil
+	}
+	lut := new([256]uint8)
+	for i := range 256 {
+		lut[i] = clampByte(float64(clampUnit32(maskSpec.Transfer(float32(i)/255.0))) * 255.0)
+	}
+	return lut
+}
+
+// renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至目标区域
+// 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, maskRect 目标设备像素矩形
+// 返回: *Surface 与maskRect同尺寸的蒙版表面, *tileRGBABuf 若来自复用池则返回缓冲指针, int64 记账内存字节数, error 预算或渲染错误
+func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, maskRect image.Rectangle) (*Surface, *tileRGBABuf, int64, error) {
+	if mask == nil || (mask.Scene == nil && mask.Surface == nil) || maskRect.Empty() {
 		return nil, nil, 0, nil
 	}
-	surf, ownBuf, memBytes, err := allocTileOffscreen(b, tileRect, PixelRGBA8Premul, SRGB())
+	surf, ownBuf, memBytes, err := allocTileOffscreen(b, maskRect, PixelRGBA8Premul, SRGB())
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if mask.Backdrop.A > 0 {
-		surf.Clear(mask.Backdrop)
-	}
+	totalMat := mat.Mul(normalizeMatrix(mask.Matrix))
 	if mask.Scene != nil {
-		m := Translate(-float64(tileRect.Min.X), -float64(tileRect.Min.Y)).Mul(mat.Mul(normalizeMatrix(mask.Matrix)))
+		m := Translate(-float64(maskRect.Min.X), -float64(maskRect.Min.Y)).Mul(totalMat)
+		if !mask.Bounds.Empty() {
+			if rect, ok := pathRectTransformed(rectPath(mask.Bounds), totalMat); ok {
+				clipped := rectToPixelBounds(rect).Intersect(maskRect)
+				if clipped.Empty() {
+					return surf, ownBuf, memBytes, nil
+				}
+				localClip := clipped.Sub(maskRect.Min)
+				if mask.Backdrop.A > 0 {
+					clearSurfaceRegion(surf, localClip, mask.Backdrop)
+				}
+				if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, Region: &localClip, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+					if ownBuf != nil {
+						tileRGBAPool.Put(ownBuf)
+					}
+					b.releaseMemory(memBytes)
+					return nil, nil, 0, err
+				}
+				return surf, ownBuf, memBytes, nil
+			}
+			rec := NewRecorder()
+			rec.PushClip(rectPath(mask.Bounds), FillNonZero)
+			if mask.Backdrop.A > 0 {
+				rec.Fill(rectPath(mask.Bounds), FillNonZero, Solid(mask.Backdrop))
+			}
+			rec.DrawScene(mask.Scene, Identity(), 1)
+			rec.PopClip()
+			if err := Render(b.ctx, rec.Finish(), surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+				if ownBuf != nil {
+					tileRGBAPool.Put(ownBuf)
+				}
+				b.releaseMemory(memBytes)
+				return nil, nil, 0, err
+			}
+			return surf, ownBuf, memBytes, nil
+		}
+		if mask.Backdrop.A > 0 {
+			surf.Clear(mask.Backdrop)
+		}
 		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
 			if ownBuf != nil {
 				tileRGBAPool.Put(ownBuf)
@@ -127,6 +217,9 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 		}
 		return surf, ownBuf, memBytes, nil
 	}
+	if mask.Backdrop.A > 0 {
+		surf.Clear(mask.Backdrop)
+	}
 	src := mask.Surface
 	if !src.valid() {
 		return surf, ownBuf, memBytes, nil
@@ -135,7 +228,6 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 	if bounds.Empty() {
 		bounds = RectXYWH(0, 0, float64(src.Width), float64(src.Height))
 	}
-	totalMat := mat.Mul(normalizeMatrix(mask.Matrix))
 	inv, ok := totalMat.Invert()
 	if !ok {
 		return surf, ownBuf, memBytes, nil
@@ -144,9 +236,9 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 	syToPix := float64(src.Height) / bounds.Height()
 	scaleX := math.Hypot(inv[0], inv[3]) * sxToPix
 	scaleY := math.Hypot(inv[1], inv[4]) * syToPix
-	for y := tileRect.Min.Y; y < tileRect.Max.Y; y++ {
-		dy := y - tileRect.Min.Y
-		for x := tileRect.Min.X; x < tileRect.Max.X; x++ {
+	for y := maskRect.Min.Y; y < maskRect.Max.Y; y++ {
+		dy := y - maskRect.Min.Y
+		for x := maskRect.Min.X; x < maskRect.Max.X; x++ {
 			lp := inv.TransformPoint(Point{X: float64(x) + 0.5, Y: float64(y) + 0.5})
 			if lp.X < bounds.Min.X || lp.X > bounds.Max.X || lp.Y < bounds.Min.Y || lp.Y > bounds.Max.Y {
 				continue
@@ -157,16 +249,16 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, tileRect image.Rectan
 			if pm.A <= 1e-6 {
 				continue
 			}
-			writeBlendedPremulPixelInSpace(surf, x-tileRect.Min.X, dy, pm, src.Space, 255, BlendNormal)
+			writeBlendedPremulPixelInSpace(surf, x-maskRect.Min.X, dy, pm, src.Space, 255, BlendNormal)
 		}
 	}
 	return surf, ownBuf, memBytes, nil
 }
 
 // applyBackdropFilter 截取父表面背景区域执行背景滤镜并按图层裁剪与蒙版写回父表面
-// 入参: b 预算跟踪器, filter 背景滤镜, dst 父表面, dstOrigin 父表面原点, offRect 背景区域, tileRect 瓦片矩形, clipRect 裁剪区域, softMask 可选软蒙版表面, maskSpec 可选软蒙版参数, clipMask 可选裁剪掩码
+// 入参: b 预算跟踪器, filter 背景滤镜, dst 父表面, dstOrigin 父表面原点, offRect 背景区域, tileRect 瓦片矩形, clipRect 裁剪区域, softMask 可选软蒙版表面, maskOrigin 软蒙版原点, maskSpec 可选软蒙版参数, maskLUT 可选传递查找表, clipMask 可选裁剪掩码
 // 返回: error 内存限额或滤镜错误
-func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image.Point, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskSpec *SoftMask, clipMask []byte) error {
+func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image.Point, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) error {
 	w, h := offRect.Dx(), offRect.Dy()
 	memBytes := int64(w) * int64(h) * int64(dst.Format.BytesPerPixel())
 	if err := b.addMemory(memBytes); err != nil {
@@ -182,32 +274,132 @@ func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image
 	if err != nil || filtered == nil {
 		return err
 	}
-	compositeOffscreen(filtered, offRect.Min, dst, dstOrigin, tileRect, clipRect, 1, BlendSrc, softMask, maskSpec, clipMask)
+	compositeOffscreen(filtered, offRect.Min, dst, dstOrigin, tileRect, clipRect, 1, BlendSrc, softMask, maskOrigin, maskSpec, maskLUT, clipMask)
 	return nil
 }
 
 // compositeOffscreen 将瓦片离屏图层表面按透明度、软蒙版、裁剪掩码与混合模式合入父表面
-// 入参: src 离屏表面, srcOrigin 离屏表面原点, dst 父表面, dstOrigin 父表面原点, tileRect 瓦片矩形, clipRect 有效裁剪区域, opacity 图层透明度, mode 混合模式, softMask 可选软蒙版表面, maskSpec 可选软蒙版参数, clipMask 可选裁剪掩码
-func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOrigin image.Point, tileRect, clipRect image.Rectangle, opacity float32, mode BlendMode, softMask *Surface, maskSpec *SoftMask, clipMask []byte) {
+// 入参: src 离屏表面, srcOrigin 离屏表面原点, dst 父表面, dstOrigin 父表面原点, tileRect 瓦片矩形, clipRect 有效裁剪区域, opacity 图层透明度, mode 混合模式, softMask 可选软蒙版表面, maskOrigin 软蒙版原点, maskSpec 可选软蒙版参数, maskLUT 可选传递查找表, clipMask 可选裁剪掩码
+func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOrigin image.Point, tileRect, clipRect image.Rectangle, opacity float32, mode BlendMode, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) {
 	if opacity <= 0 {
 		return
 	}
 	tw := tileRect.Dx()
-	if src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && src.Space.IsSRGB() && dst.Space.IsSRGB() && softMask == nil && mode == BlendNormal {
+	if src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && src.Space.IsSRGB() && dst.Space.IsSRGB() && mode == BlendNormal {
 		opByte := uint32(clampByte(float64(opacity) * 255.0))
 		if opByte == 0 {
 			return
 		}
-		if clipMask == nil {
-			n := clipRect.Dx() * 4
-			if n <= 0 {
-				return
+		if softMask != nil && maskSpec != nil && softMask.Format == PixelRGBA8Premul {
+			maskMode := maskSpec.Mode
+			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+				sRow := src.Data[(y-srcOrigin.Y)*src.Stride:]
+				dRow := dst.Data[(y-dstOrigin.Y)*dst.Stride:]
+				smRow := softMask.Data[(y-maskOrigin.Y)*softMask.Stride:]
+				mRow := (y - tileRect.Min.Y) * tw
+				for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+					s := binary.LittleEndian.Uint32(sRow[(x-srcOrigin.X)*4:])
+					if s>>24 == 0 {
+						continue
+					}
+					smo := (x - maskOrigin.X) * 4
+					var mv uint32
+					switch maskMode {
+					case MaskLuminosity:
+						mv = (13933*uint32(smRow[smo]) + 46871*uint32(smRow[smo+1]) + 4732*uint32(smRow[smo+2]) + 32768) >> 16
+					case MaskLuminosityBT601:
+						mv = (19595*uint32(smRow[smo]) + 38470*uint32(smRow[smo+1]) + 7471*uint32(smRow[smo+2]) + 32768) >> 16
+					default:
+						mv = uint32(smRow[smo+3])
+					}
+					if maskLUT != nil {
+						mv = uint32(maskLUT[mv])
+					}
+					if mv == 0 {
+						continue
+					}
+					scale := mv
+					if opByte < 255 {
+						scale = div255(scale * opByte)
+						if scale == 0 {
+							continue
+						}
+					}
+					if clipMask != nil {
+						cov := uint32(clipMask[mRow+(x-tileRect.Min.X)])
+						if cov == 0 {
+							continue
+						}
+						if cov < 255 {
+							scale = div255(scale * cov)
+							if scale == 0 {
+								continue
+							}
+						}
+					}
+					blendPackedPremulRGBA8(dRow[(x-dstOrigin.X)*4:], s, scale)
+				}
 			}
-			const mask64 = uint64(0x00FF00FF00FF00FF)
-			const bias64 = uint64(0x0080008000800080)
-			srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
-			dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
-			if opByte == 255 {
+			return
+		}
+		if softMask == nil {
+			if clipMask == nil {
+				n := clipRect.Dx() * 4
+				if n <= 0 {
+					return
+				}
+				const mask64 = uint64(0x00FF00FF00FF00FF)
+				const bias64 = uint64(0x0080008000800080)
+				srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
+				dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
+				if opByte == 255 {
+					for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+						sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
+						dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
+						_ = sPix[n-1]
+						_ = dPix[n-1]
+						i := 0
+						for ; i+8 <= n; i += 8 {
+							s64 := binary.LittleEndian.Uint64(sPix[i:])
+							if s64 == 0 {
+								continue
+							}
+							if s64&0xFF000000FF000000 == 0xFF000000FF000000 {
+								binary.LittleEndian.PutUint64(dPix[i:], s64)
+								continue
+							}
+							s0 := uint32(s64)
+							s1 := uint32(s64 >> 32)
+							if s0 == s1 {
+								sa := s0 >> 24
+								if sa == 0 {
+									continue
+								}
+								sr, sg, sb := s0&0xFF, (s0>>8)&0xFF, (s0>>16)&0xFF
+								if sr <= sa && sg <= sa && sb <= sa {
+									inv64 := uint64(255 - sa)
+									srcRB := uint64(sr | sb<<16)
+									srcGA := uint64(sg | sa<<16)
+									srcRB64 := srcRB | srcRB<<32
+									srcGA64 := srcGA | srcGA<<32
+									d := binary.LittleEndian.Uint64(dPix[i:])
+									rb := (d&mask64)*inv64 + bias64
+									rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
+									ga := ((d>>8)&mask64)*inv64 + bias64
+									ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
+									binary.LittleEndian.PutUint64(dPix[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
+									continue
+								}
+							}
+							blendPackedPremulRGBA8(dPix[i:], s0, 255)
+							blendPackedPremulRGBA8(dPix[i+4:], s1, 255)
+						}
+						if i < n {
+							blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), 255)
+						}
+					}
+					return
+				}
 				for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
 					sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
 					dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
@@ -219,22 +411,20 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 						if s64 == 0 {
 							continue
 						}
-						if s64&0xFF000000FF000000 == 0xFF000000FF000000 {
-							binary.LittleEndian.PutUint64(dPix[i:], s64)
-							continue
-						}
 						s0 := uint32(s64)
 						s1 := uint32(s64 >> 32)
 						if s0 == s1 {
-							sa := s0 >> 24
-							if sa == 0 {
+							psa := div255((s0 >> 24) * opByte)
+							if psa == 0 {
 								continue
 							}
-							sr, sg, sb := s0&0xFF, (s0>>8)&0xFF, (s0>>16)&0xFF
-							if sr <= sa && sg <= sa && sb <= sa {
-								inv64 := uint64(255 - sa)
-								srcRB := uint64(sr | sb<<16)
-								srcGA := uint64(sg | sa<<16)
+							psr := div255((s0 & 0xFF) * opByte)
+							psg := div255(((s0 >> 8) & 0xFF) * opByte)
+							psb := div255(((s0 >> 16) & 0xFF) * opByte)
+							if psr <= psa && psg <= psa && psb <= psa {
+								inv64 := uint64(255 - psa)
+								srcRB := uint64(psr | psb<<16)
+								srcGA := uint64(psg | psa<<16)
 								srcRB64 := srcRB | srcRB<<32
 								srcGA64 := srcGA | srcGA<<32
 								d := binary.LittleEndian.Uint64(dPix[i:])
@@ -246,87 +436,43 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 								continue
 							}
 						}
-						blendPackedPremulRGBA8(dPix[i:], s0, 255)
-						blendPackedPremulRGBA8(dPix[i+4:], s1, 255)
+						blendPackedPremulRGBA8(dPix[i:], s0, opByte)
+						blendPackedPremulRGBA8(dPix[i+4:], s1, opByte)
 					}
 					if i < n {
-						blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), 255)
+						blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), opByte)
 					}
 				}
 				return
 			}
 			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
-				sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
-				dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
-				_ = sPix[n-1]
-				_ = dPix[n-1]
-				i := 0
-				for ; i+8 <= n; i += 8 {
-					s64 := binary.LittleEndian.Uint64(sPix[i:])
-					if s64 == 0 {
+				sy := y - srcOrigin.Y
+				dy := y - dstOrigin.Y
+				sRow := src.Data[sy*src.Stride:]
+				dRow := dst.Data[dy*dst.Stride:]
+				mRow := (y - tileRect.Min.Y) * tw
+				for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+					so := (x - srcOrigin.X) * 4
+					s := binary.LittleEndian.Uint32(sRow[so:])
+					if s>>24 == 0 {
 						continue
 					}
-					s0 := uint32(s64)
-					s1 := uint32(s64 >> 32)
-					if s0 == s1 {
-						psa := div255((s0 >> 24) * opByte)
-						if psa == 0 {
-							continue
-						}
-						psr := div255((s0 & 0xFF) * opByte)
-						psg := div255(((s0 >> 8) & 0xFF) * opByte)
-						psb := div255(((s0 >> 16) & 0xFF) * opByte)
-						if psr <= psa && psg <= psa && psb <= psa {
-							inv64 := uint64(255 - psa)
-							srcRB := uint64(psr | psb<<16)
-							srcGA := uint64(psg | psa<<16)
-							srcRB64 := srcRB | srcRB<<32
-							srcGA64 := srcGA | srcGA<<32
-							d := binary.LittleEndian.Uint64(dPix[i:])
-							rb := (d&mask64)*inv64 + bias64
-							rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
-							ga := ((d>>8)&mask64)*inv64 + bias64
-							ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
-							binary.LittleEndian.PutUint64(dPix[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
+					cov := uint32(clipMask[mRow+(x-tileRect.Min.X)])
+					if cov == 0 {
+						continue
+					}
+					scale := opByte
+					if cov < 255 {
+						scale = div255(scale * cov)
+						if scale == 0 {
 							continue
 						}
 					}
-					blendPackedPremulRGBA8(dPix[i:], s0, opByte)
-					blendPackedPremulRGBA8(dPix[i+4:], s1, opByte)
-				}
-				if i < n {
-					blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), opByte)
+					blendPackedPremulRGBA8(dRow[(x-dstOrigin.X)*4:], s, scale)
 				}
 			}
 			return
 		}
-		for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
-			sy := y - srcOrigin.Y
-			dy := y - dstOrigin.Y
-			sRow := src.Data[sy*src.Stride:]
-			dRow := dst.Data[dy*dst.Stride:]
-			mRow := (y - tileRect.Min.Y) * tw
-			for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
-				so := (x - srcOrigin.X) * 4
-				s := binary.LittleEndian.Uint32(sRow[so:])
-				if s>>24 == 0 {
-					continue
-				}
-				cov := uint32(clipMask[mRow+(x-tileRect.Min.X)])
-				if cov == 0 {
-					continue
-				}
-				scale := opByte
-				if cov < 255 {
-					scale = div255(scale * cov)
-					if scale == 0 {
-						continue
-					}
-				}
-				blendPackedPremulRGBA8(dRow[(x-dstOrigin.X)*4:], s, scale)
-			}
-		}
-		return
 	}
 	for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
 		sy := y - srcOrigin.Y
@@ -345,7 +491,7 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 			if pm.A <= 0 && mode == BlendNormal {
 				continue
 			}
-			factor := opacity * sampleSoftMaskFactor(softMask, maskSpec, tileRect, x, y)
+			factor := opacity * sampleSoftMaskFactor(softMask, maskOrigin, maskSpec, maskLUT, x, y)
 			if factor <= 0 && mode == BlendNormal {
 				continue
 			}
@@ -435,23 +581,173 @@ func copySurfaceRegion(dst, src *Surface, rect image.Rectangle, srcOrigin image.
 }
 
 // sampleSoftMaskFactor 计算单个设备像素处的软蒙版调制系数
-// 入参: softMask 软蒙版表面, maskSpec 软蒙版配置, tileRect 瓦片矩形, x 设备X, y 设备Y
+// 入参: softMask 软蒙版表面, maskOrigin 软蒙版设备原点, maskSpec 软蒙版配置, maskLUT 可选传递查找表, x 设备X, y 设备Y
 // 返回: float32 调制因子[0,1]
-func sampleSoftMaskFactor(softMask *Surface, maskSpec *SoftMask, tileRect image.Rectangle, x, y int) float32 {
+func sampleSoftMaskFactor(softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, x, y int) float32 {
 	if softMask == nil || maskSpec == nil {
 		return 1
 	}
-	mp := softMask.PixelPremulAt(x-tileRect.Min.X, y-tileRect.Min.Y)
+	mp := softMask.PixelPremulAt(x-maskOrigin.X, y-maskOrigin.Y)
 	var mv float32
-	if maskSpec.Mode == MaskLuminosity {
+	switch maskSpec.Mode {
+	case MaskLuminosity:
 		mv = 0.2126*mp.R + 0.7152*mp.G + 0.0722*mp.B
-	} else {
+	case MaskLuminosityBT601:
+		mv = 0.299*mp.R + 0.587*mp.G + 0.114*mp.B
+	default:
 		mv = mp.A
 	}
-	if maskSpec.Transfer != nil {
-		mv = clampUnit32(maskSpec.Transfer(mv))
+	if maskLUT != nil {
+		return float32(maskLUT[clampByte(float64(mv)*255.0)]) / 255.0
 	}
-	return mv
+	return clampUnit32(mv)
+}
+
+// compositeNonIsolatedGroup 将非隔离非挖空透明组按ISO 32000-1/W3C背景移除语义合回父表面
+// 入参: src 组离屏结果表面, offRect 离屏区域, ng 非隔离组状态, dst 父表面, dstOrigin 父表面原点, tileRect 瓦片矩形, clipRect 裁剪区域, opacity 组透明度, mode 组混合模式, softMask 可选软蒙版, maskOrigin 软蒙版原点, maskSpec 软蒙版配置, maskLUT 可选传递查找表, clipMask 裁剪掩码
+func compositeNonIsolatedGroup(src *Surface, offRect image.Rectangle, ng *nonIsolatedGroup, dst *Surface, dstOrigin image.Point, tileRect, clipRect image.Rectangle, opacity float32, mode BlendMode, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) {
+	if opacity <= 0 || ng == nil || ng.backdrop == nil {
+		return
+	}
+	tw := tileRect.Dx()
+	ow := offRect.Dx()
+	if mode == BlendNormal && src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && ng.backdrop.Format == PixelRGBA8Premul && src.Space.IsSRGB() && dst.Space.IsSRGB() {
+		opByte := uint32(clampByte(float64(opacity) * 255.0))
+		if opByte == 0 {
+			return
+		}
+		if opByte == 255 && softMask == nil && clipMask == nil {
+			bytesLen := clipRect.Dx() * 4
+			if bytesLen <= 0 {
+				return
+			}
+			sxOff := (clipRect.Min.X - offRect.Min.X) * 4
+			dxOff := (clipRect.Min.X - dstOrigin.X) * 4
+			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+				so := (y-offRect.Min.Y)*src.Stride + sxOff
+				do := (y-dstOrigin.Y)*dst.Stride + dxOff
+				copy(dst.Data[do:do+bytesLen], src.Data[so:so+bytesLen])
+			}
+			return
+		}
+		hasSoft := softMask != nil && maskSpec != nil && softMask.Format == PixelRGBA8Premul
+		for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+			sy := y - offRect.Min.Y
+			dy := y - dstOrigin.Y
+			sRow := src.Data[sy*src.Stride:]
+			bRow := ng.backdrop.Data[sy*ng.backdrop.Stride:]
+			dRow := dst.Data[dy*dst.Stride:]
+			var smRow []byte
+			if hasSoft {
+				smRow = softMask.Data[(y-maskOrigin.Y)*softMask.Stride:]
+			}
+			mRow := (y - tileRect.Min.Y) * tw
+			for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+				m := opByte
+				if clipMask != nil {
+					cov := uint32(clipMask[mRow+(x-tileRect.Min.X)])
+					if cov == 0 {
+						continue
+					}
+					if cov < 255 {
+						m = div255(m * cov)
+						if m == 0 {
+							continue
+						}
+					}
+				}
+				if hasSoft {
+					smo := (x - maskOrigin.X) * 4
+					var mv uint32
+					switch maskSpec.Mode {
+					case MaskLuminosity:
+						mv = (13933*uint32(smRow[smo]) + 46871*uint32(smRow[smo+1]) + 4732*uint32(smRow[smo+2]) + 32768) >> 16
+					case MaskLuminosityBT601:
+						mv = (19595*uint32(smRow[smo]) + 38470*uint32(smRow[smo+1]) + 7471*uint32(smRow[smo+2]) + 32768) >> 16
+					default:
+						mv = uint32(smRow[smo+3])
+					}
+					if maskLUT != nil {
+						mv = uint32(maskLUT[mv])
+					}
+					if mv == 0 {
+						continue
+					}
+					if mv < 255 {
+						m = div255(m * mv)
+						if m == 0 {
+							continue
+						}
+					}
+				}
+				so := (x - offRect.Min.X) * 4
+				do := (x - dstOrigin.X) * 4
+				if m == 255 {
+					dRow[do], dRow[do+1], dRow[do+2], dRow[do+3] = sRow[so], sRow[so+1], sRow[so+2], sRow[so+3]
+					continue
+				}
+				inv := 255 - m
+				dRow[do] = uint8(div255(uint32(bRow[so])*inv + uint32(sRow[so])*m))
+				dRow[do+1] = uint8(div255(uint32(bRow[so+1])*inv + uint32(sRow[so+1])*m))
+				dRow[do+2] = uint8(div255(uint32(bRow[so+2])*inv + uint32(sRow[so+2])*m))
+				dRow[do+3] = uint8(div255(uint32(bRow[so+3])*inv + uint32(sRow[so+3])*m))
+			}
+		}
+		return
+	}
+	const inv255 = float32(1.0 / 255.0)
+	for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+		sy := y - offRect.Min.Y
+		dy := y - dstOrigin.Y
+		mRow := (y - tileRect.Min.Y) * tw
+		for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+			sx := x - offRect.Min.X
+			cov := uint8(255)
+			if clipMask != nil {
+				cov = clipMask[mRow+(x-tileRect.Min.X)]
+				if cov == 0 {
+					continue
+				}
+			}
+			maskFactor := sampleSoftMaskFactor(softMask, maskOrigin, maskSpec, maskLUT, x, y)
+			m := opacity * maskFactor * float32(cov) * inv255
+			if m <= 0 {
+				continue
+			}
+			cn := src.PixelPremulAt(sx, sy)
+			b0 := ng.backdrop.PixelPremulAt(sx, sy)
+			dx := x - dstOrigin.X
+			if mode == BlendNormal {
+				if m >= 1-1e-6 {
+					dst.SetPixelPremul(dx, dy, cn)
+					continue
+				}
+				inv := 1 - m
+				dst.SetPixelPremul(dx, dy, Color{
+					R: b0.R*inv + cn.R*m,
+					G: b0.G*inv + cn.G*m,
+					B: b0.B*inv + cn.B*m,
+					A: b0.A*inv + cn.A*m,
+				})
+				continue
+			}
+			ag := float32(0)
+			if len(ng.alpha) > 0 {
+				ag = ng.alpha[sy*ow+sx]
+			}
+			if ag <= 1e-6 {
+				continue
+			}
+			invAg := 1 - ag
+			net := Color{
+				R: clampUnit32(cn.R-b0.R*invAg) * m,
+				G: clampUnit32(cn.G-b0.G*invAg) * m,
+				B: clampUnit32(cn.B-b0.B*invAg) * m,
+				A: clampUnit32(ag * m),
+			}
+			writeBlendedPremulPixelInSpace(dst, dx, dy, net, src.Space, 255, mode)
+		}
+	}
 }
 
 // writeKnockoutPremulPixel 按挖空语义将单元素满形状预乘色与形状覆盖率合成到挖空组目标表面
@@ -485,8 +781,8 @@ func writeKnockoutPremulPixel(ks *knockoutState, target *Surface, dstX, dstY int
 }
 
 // compositeIntoKnockout 将挖空组内的直接子图层按其形状覆盖率与透明度挖空合入父挖空组
-// 入参: src 子图层离屏表面, offRect 子图层区域, childShape 子图层累计形状, childKS 子图层若为挖空组时的状态, parentKS 父挖空组状态, dst 父挖空组表面, tileRect 瓦片矩形, clipRect 有效裁剪区, opacity 子图层透明度, mode 混合模式, softMask 可选软蒙版, maskSpec 软蒙版配置, clipMask 裁剪掩码
-func compositeIntoKnockout(src *Surface, offRect image.Rectangle, childShape []float32, childKS, parentKS *knockoutState, dst *Surface, tileRect, clipRect image.Rectangle, opacity float32, mode BlendMode, softMask *Surface, maskSpec *SoftMask, clipMask []byte) {
+// 入参: src 子图层离屏表面, offRect 子图层区域, childShape 子图层累计形状, childBackdrop 子图层若非隔离时的初始背景, parentKS 父挖空组状态, dst 父挖空组表面, tileRect 瓦片矩形, clipRect 有效裁剪区, opacity 子图层透明度, mode 混合模式, softMask 可选软蒙版, maskOrigin 软蒙版原点, maskSpec 软蒙版配置, maskLUT 可选传递查找表, clipMask 裁剪掩码
+func compositeIntoKnockout(src *Surface, offRect image.Rectangle, childShape []float32, childBackdrop *Surface, parentKS *knockoutState, dst *Surface, tileRect, clipRect image.Rectangle, opacity float32, mode BlendMode, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) {
 	if opacity <= 0 || len(childShape) == 0 {
 		return
 	}
@@ -511,14 +807,14 @@ func compositeIntoKnockout(src *Surface, offRect image.Rectangle, childShape []f
 				}
 				clipFactor = float32(cov) * inv255
 			}
-			maskFactor := sampleSoftMaskFactor(softMask, maskSpec, tileRect, x, y)
+			maskFactor := sampleSoftMaskFactor(softMask, maskOrigin, maskSpec, maskLUT, x, y)
 			effShape := rawShape * clipFactor
 			if effShape <= 1e-6 {
 				continue
 			}
 			pm := src.PixelPremulAt(sx, sy)
-			if childKS != nil && !childKS.isolated && childKS.backdrop != nil {
-				b0 := childKS.backdrop.PixelPremulAt(sx, sy)
+			if childBackdrop != nil {
+				b0 := childBackdrop.PixelPremulAt(sx, sy)
 				inv := 1 - rawShape
 				pm = Color{
 					R: max(pm.R-b0.R*inv, 0),
@@ -538,8 +834,8 @@ func compositeIntoKnockout(src *Surface, offRect image.Rectangle, childShape []f
 }
 
 // compositeNonIsolatedKnockout 将非隔离挖空组按累计形状、初始背景、透明度与混合模式写回父表面
-// 入参: src 挖空组结果表面, offRect 离屏区域, ks 挖空组状态, dst 父表面, dstOrigin 父表面原点, tileRect 瓦片矩形, clipRect 裁剪区域, opacity 组透明度, mode 组混合模式, softMask 可选软蒙版, maskSpec 软蒙版配置, clipMask 裁剪掩码
-func compositeNonIsolatedKnockout(src *Surface, offRect image.Rectangle, ks *knockoutState, dst *Surface, dstOrigin image.Point, tileRect, clipRect image.Rectangle, opacity float32, mode BlendMode, softMask *Surface, maskSpec *SoftMask, clipMask []byte) {
+// 入参: src 挖空组结果表面, offRect 离屏区域, ks 挖空组状态, dst 父表面, dstOrigin 父表面原点, tileRect 瓦片矩形, clipRect 裁剪区域, opacity 组透明度, mode 组混合模式, softMask 可选软蒙版, maskOrigin 软蒙版原点, maskSpec 软蒙版配置, maskLUT 可选传递查找表, clipMask 裁剪掩码
+func compositeNonIsolatedKnockout(src *Surface, offRect image.Rectangle, ks *knockoutState, dst *Surface, dstOrigin image.Point, tileRect, clipRect image.Rectangle, opacity float32, mode BlendMode, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) {
 	if opacity <= 0 || ks.backdrop == nil {
 		return
 	}
@@ -563,7 +859,7 @@ func compositeNonIsolatedKnockout(src *Surface, offRect image.Rectangle, ks *kno
 					continue
 				}
 			}
-			maskFactor := sampleSoftMaskFactor(softMask, maskSpec, tileRect, x, y)
+			maskFactor := sampleSoftMaskFactor(softMask, maskOrigin, maskSpec, maskLUT, x, y)
 			m := opacity * maskFactor * float32(cov) * inv255
 			if m <= 0 {
 				continue
@@ -602,8 +898,8 @@ func compositeNonIsolatedKnockout(src *Surface, offRect image.Rectangle, ks *kno
 }
 
 // mergeChildShape 将弹出子图层的累计形状合并回父形状跟踪器
-// 入参: parent 父形状跟踪器, childShape 子图层形状数组, offRect 子图层区域, tileRect 瓦片矩形, clipRect 裁剪区域, softMask 可选软蒙版, maskSpec 软蒙版配置, clipMask 裁剪掩码
-func mergeChildShape(parent *shapeTracker, childShape []float32, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskSpec *SoftMask, clipMask []byte) {
+// 入参: parent 父形状跟踪器, childShape 子图层形状数组, offRect 子图层区域, tileRect 瓦片矩形, clipRect 裁剪区域, softMask 可选软蒙版, maskOrigin 软蒙版原点, maskSpec 软蒙版配置, maskLUT 可选传递查找表, clipMask 裁剪掩码
+func mergeChildShape(parent *shapeTracker, childShape []float32, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) {
 	if len(childShape) == 0 {
 		return
 	}
@@ -623,9 +919,48 @@ func mergeChildShape(parent *shapeTracker, childShape []float32, offRect, tileRe
 				f *= float32(clipMask[mRow+(x-tileRect.Min.X)]) * inv255
 			}
 			if softMask != nil && maskSpec != nil {
-				f *= sampleSoftMaskFactor(softMask, maskSpec, tileRect, x, y)
+				f *= sampleSoftMaskFactor(softMask, maskOrigin, maskSpec, maskLUT, x, y)
 			}
 			parent.record(x, y, f)
+		}
+	}
+}
+
+// mergeNonIsolatedAlpha 将弹出子图层的有效alpha贡献累加到父级非隔离透明组
+// 入参: parent 父非隔离组, src 子图层表面, childAlpha 子图层若同为非隔离组时的alpha表, offRect 子图层区域, tileRect 瓦片矩形, clipRect 裁剪区域, opacity 子图层透明度, softMask 可选软蒙版, maskOrigin 软蒙版原点, maskSpec 软蒙版配置, maskLUT 可选传递查找表, clipMask 裁剪掩码
+func mergeNonIsolatedAlpha(parent *nonIsolatedGroup, src *Surface, childAlpha []float32, offRect, tileRect, clipRect image.Rectangle, opacity float32, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) {
+	if parent == nil || len(parent.alpha) == 0 || opacity <= 0 {
+		return
+	}
+	tw := tileRect.Dx()
+	ow := offRect.Dx()
+	const inv255 = float32(1.0 / 255.0)
+	for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+		sy := y - offRect.Min.Y
+		mRow := (y - tileRect.Min.Y) * tw
+		for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+			sx := x - offRect.Min.X
+			var a float32
+			if len(childAlpha) > 0 {
+				a = childAlpha[sy*ow+sx]
+			} else {
+				a = src.PixelPremulAt(sx, sy).A
+			}
+			a *= opacity
+			if a <= 0 {
+				continue
+			}
+			if clipMask != nil {
+				cov := clipMask[mRow+(x-tileRect.Min.X)]
+				if cov == 0 {
+					continue
+				}
+				a *= float32(cov) * inv255
+			}
+			if softMask != nil && maskSpec != nil {
+				a *= sampleSoftMaskFactor(softMask, maskOrigin, maskSpec, maskLUT, x, y)
+			}
+			parent.recordAlpha(x, y, a)
 		}
 	}
 }

@@ -15,6 +15,7 @@
 package gfxgo
 
 import (
+	"context"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -141,8 +142,21 @@ func SurfaceFromRGBA(img *image.RGBA, space ColorSpace) (*Surface, error) {
 // 入参: img 源图像, space 色彩空间
 // 返回: *Surface 像素表面, error 转换错误
 func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
+	return SurfaceFromImageContext(context.Background(), img, space)
+}
+
+// SurfaceFromImageContext 将任意标准库image.Image高速转换为Surface并响应Context取消
+// 入参: ctx 取消Context, img 源图像, space 色彩空间
+// 返回: *Surface 像素表面, error 转换或取消错误
+func SurfaceFromImageContext(ctx context.Context, img image.Image, space ColorSpace) (*Surface, error) {
 	if img == nil {
 		return nil, ErrInvalid
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if rgba, ok := img.(*image.RGBA); ok {
 		return SurfaceFromRGBA(rgba, space)
@@ -159,6 +173,11 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 			return nil, err
 		}
 		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			dOff := y * s.Stride
 			for range w {
@@ -183,6 +202,11 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 			return nil, err
 		}
 		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			copy(s.Data[y*s.Stride:y*s.Stride+w], src.Pix[sOff:sOff+w])
 		}
@@ -193,11 +217,112 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 			return nil, err
 		}
 		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			dOff := y * s.Stride
 			for x := range w {
 				v := src.Pix[sOff+x]
 				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = v, v, v, 255
+				dOff += 4
+			}
+		}
+		return s, nil
+	case *image.Gray16:
+		s, err := NewSurface(w, h, PixelRGBA16Premul, space)
+		if err != nil {
+			return nil, err
+		}
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := y * s.Stride
+			for range w {
+				v := binary.BigEndian.Uint16(src.Pix[sOff:])
+				binary.LittleEndian.PutUint16(s.Data[dOff:], v)
+				binary.LittleEndian.PutUint16(s.Data[dOff+2:], v)
+				binary.LittleEndian.PutUint16(s.Data[dOff+4:], v)
+				binary.LittleEndian.PutUint16(s.Data[dOff+6:], 65535)
+				sOff += 2
+				dOff += 8
+			}
+		}
+		return s, nil
+	case *image.YCbCr:
+		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if err != nil {
+			return nil, err
+		}
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sy := b.Min.Y + y
+			dOff := y * s.Stride
+			for x := range w {
+				sx := b.Min.X + x
+				yi := src.YOffset(sx, sy)
+				ci := src.COffset(sx, sy)
+				r, g, bl := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = r, g, bl, 255
+				dOff += 4
+			}
+		}
+		return s, nil
+	case *image.CMYK:
+		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if err != nil {
+			return nil, err
+		}
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := y * s.Stride
+			for range w {
+				r, g, bl := color.CMYKToRGB(src.Pix[sOff], src.Pix[sOff+1], src.Pix[sOff+2], src.Pix[sOff+3])
+				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = r, g, bl, 255
+				sOff += 4
+				dOff += 4
+			}
+		}
+		return s, nil
+	case *image.Paletted:
+		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if err != nil {
+			return nil, err
+		}
+		var pal [256][4]uint8
+		for i, c := range src.Palette {
+			if i >= 256 {
+				break
+			}
+			r, g, bl, a := c.RGBA()
+			pal[i] = [4]uint8{uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), uint8(a >> 8)}
+		}
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+			dOff := y * s.Stride
+			for x := range w {
+				p := pal[src.Pix[sOff+x]]
+				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = p[0], p[1], p[2], p[3]
 				dOff += 4
 			}
 		}
@@ -208,6 +333,11 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 			return nil, err
 		}
 		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			dOff := y * s.Stride
 			for range w {
@@ -226,6 +356,11 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 			return nil, err
 		}
 		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			dOff := y * s.Stride
 			for range w {
@@ -249,12 +384,46 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 			}
 		}
 		return s, nil
+	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
+		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if err != nil {
+			return nil, err
+		}
+		for y := range h {
+			if y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sy := b.Min.Y + y
+			dOff := y * s.Stride
+			for x := range w {
+				c := src.NRGBA64At(b.Min.X+x, sy)
+				sa := uint8(c.A >> 8)
+				if sa == 255 {
+					s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), 255
+				} else if sa > 0 {
+					a := uint32(sa)
+					s.Data[dOff] = uint8(div255(uint32(c.R>>8) * a))
+					s.Data[dOff+1] = uint8(div255(uint32(c.G>>8) * a))
+					s.Data[dOff+2] = uint8(div255(uint32(c.B>>8) * a))
+					s.Data[dOff+3] = sa
+				}
+				dOff += 4
+			}
+		}
+		return s, nil
 	}
 	s, err := NewSurface(w, h, PixelRGBA8Premul, space)
 	if err != nil {
 		return nil, err
 	}
 	for y := range h {
+		if y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		dOff := y * s.Stride
 		for x := range w {
 			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
@@ -266,6 +435,166 @@ func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
 		}
 	}
 	return s, nil
+}
+
+// AlphaMaskFromImageContext 将标准库图像提取为PixelAlpha8覆盖掩码并支持反相与Context取消
+// 入参: ctx 取消Context, img 源图像, invert 是否对通道值执行255反相
+// 返回: *Surface Alpha8掩码表面, error 转换或取消错误
+func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool) (*Surface, error) {
+	if img == nil {
+		return nil, ErrInvalid
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, ErrInvalid
+	}
+	dst, err := NewSurface(w, h, PixelAlpha8, SRGB())
+	if err != nil {
+		return nil, err
+	}
+	xor := uint8(0)
+	if invert {
+		xor = 255
+	}
+	switch s := img.(type) {
+	case *image.Alpha:
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dRow := dst.Data[y*dst.Stride:]
+			if !invert {
+				copy(dRow[:w], sRow[:w])
+				continue
+			}
+			for x := range w {
+				dRow[x] = sRow[x] ^ 255
+			}
+		}
+	case *image.Gray:
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dRow := dst.Data[y*dst.Stride:]
+			if !invert {
+				copy(dRow[:w], sRow[:w])
+				continue
+			}
+			for x := range w {
+				dRow[x] = sRow[x] ^ 255
+			}
+		}
+	case *image.Gray16:
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dRow := dst.Data[y*dst.Stride:]
+			for x := range w {
+				dRow[x] = sRow[x*2] ^ xor
+			}
+		}
+	case *image.NRGBA:
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dRow := dst.Data[y*dst.Stride:]
+			for x := range w {
+				off := x * 4
+				luma := uint8((19595*uint32(sRow[off]) + 38470*uint32(sRow[off+1]) + 7471*uint32(sRow[off+2]) + 32768) >> 16)
+				dRow[x] = luma ^ xor
+			}
+		}
+	case *image.RGBA:
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dRow := dst.Data[y*dst.Stride:]
+			for x := range w {
+				off := x * 4
+				luma := uint8((19595*uint32(sRow[off]) + 38470*uint32(sRow[off+1]) + 7471*uint32(sRow[off+2]) + 32768) >> 16)
+				dRow[x] = luma ^ xor
+			}
+		}
+	case *image.Paletted:
+		var pal [256]uint8
+		for i, c := range s.Palette {
+			if i >= 256 {
+				break
+			}
+			r, g, bl, _ := c.RGBA()
+			luma := uint8((19595*r + 38470*g + 7471*bl + 1<<23) >> 24)
+			pal[i] = luma ^ xor
+		}
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
+			dRow := dst.Data[y*dst.Stride:]
+			for x := range w {
+				dRow[x] = pal[sRow[x]]
+			}
+		}
+	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
+		for y := range h {
+			if y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sy := b.Min.Y + y
+			dRow := dst.Data[y*dst.Stride:]
+			for x := range w {
+				c := s.NRGBA64At(b.Min.X+x, sy)
+				luma := uint8((19595*uint32(c.R) + 38470*uint32(c.G) + 7471*uint32(c.B) + 1<<23) >> 24)
+				dRow[x] = luma ^ xor
+			}
+		}
+	default:
+		for y := range h {
+			if y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			sy := b.Min.Y + y
+			dRow := dst.Data[y*dst.Stride:]
+			for x := range w {
+				r, g, bl, _ := img.At(b.Min.X+x, sy).RGBA()
+				luma := uint8((19595*r + 38470*g + 7471*bl + 1<<23) >> 24)
+				dRow[x] = luma ^ xor
+			}
+		}
+	}
+	return dst, nil
 }
 
 // Clear 用指定非预乘颜色高速清空整个像素表面

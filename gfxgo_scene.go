@@ -48,7 +48,7 @@ type Target interface {
 	Fill(path Path, rule FillRule, matrix Matrix, paint Paint) error
 	Stroke(path Path, style StrokeStyle, matrix Matrix, paint Paint) error
 	DrawImage(surface *Surface, dst Rect, matrix Matrix, filter FilterMode, opacity float32) error
-	DrawMask(mask *Surface, dst Rect, matrix Matrix, paint Paint) error
+	DrawMask(mask *Surface, dst Rect, matrix Matrix, filter FilterMode, paint Paint) error
 	DrawScene(sub *Scene, matrix Matrix, opacity float32) error
 	PushLayer(spec LayerSpec, matrix Matrix) error
 	PopLayer() error
@@ -219,6 +219,9 @@ func (r *Recorder) Stroke(path Path, style StrokeStyle, paint Paint) {
 		w = 1
 	}
 	pad := w * max(cloned.effectiveMiterLimit(), 1)
+	if !cloned.PenMatrix.IsZero() && !cloned.PenMatrix.IsIdentity() {
+		pad *= max(cloned.PenMatrix.MaxScale(), 1)
+	}
 	r.unionBounds(path.Bounds().Expand(pad, pad).Transform(cur))
 }
 
@@ -240,8 +243,8 @@ func (r *Recorder) DrawImage(surface *Surface, dst Rect, filter FilterMode, opac
 }
 
 // DrawMask 录制一条Alpha掩码染色绘制指令
-// 入参: mask 掩码表面, dst 局部目标矩形, paint 填充着色器
-func (r *Recorder) DrawMask(mask *Surface, dst Rect, paint Paint) {
+// 入参: mask 掩码表面, dst 局部目标矩形, filter 重采样模式, paint 填充着色器
+func (r *Recorder) DrawMask(mask *Surface, dst Rect, filter FilterMode, paint Paint) {
 	if mask == nil || dst.Empty() {
 		return
 	}
@@ -251,7 +254,7 @@ func (r *Recorder) DrawMask(mask *Surface, dst Rect, paint Paint) {
 	r.surfaces = append(r.surfaces, mask)
 	pni := r.addPaint(paint)
 	idx := len(r.images)
-	r.images = append(r.images, imageCmd{surfIdx: si, paintIdx: pni, matIdx: mi, dst: dst, filter: FilterBilinear, opacity: 1})
+	r.images = append(r.images, imageCmd{surfIdx: si, paintIdx: pni, matIdx: mi, dst: dst, filter: filter, opacity: 1})
 	r.ops = append(r.ops, opDrawMask)
 	r.opIndex = append(r.opIndex, idx)
 	r.unionBounds(dst.Transform(cur))
@@ -425,7 +428,7 @@ func (s *Scene) Play(ctx context.Context, target Target) error {
 			err = target.DrawImage(s.surfaces[c.surfIdx], c.dst, s.matrices[c.matIdx], c.filter, c.opacity)
 		case opDrawMask:
 			c := s.images[idx]
-			err = target.DrawMask(s.surfaces[c.surfIdx], c.dst, s.matrices[c.matIdx], s.paints[c.paintIdx])
+			err = target.DrawMask(s.surfaces[c.surfIdx], c.dst, s.matrices[c.matIdx], c.filter, s.paints[c.paintIdx])
 		case opDrawScene:
 			c := s.subCmds[idx]
 			err = target.DrawScene(s.subScenes[c.sceneIdx], s.matrices[c.matIdx], c.opacity)

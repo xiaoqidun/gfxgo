@@ -272,6 +272,54 @@ func blendPixelRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, mode BlendMode) {
 		dst[3] = uint8(min(255, ca+div255(uint32(dst[3])*inv)))
 		return
 	}
+	switch mode {
+	case BlendMultiply, BlendScreen, BlendDarken, BlendLighten:
+		if sa == 0 {
+			return
+		}
+		var cr, cg, cb, ca uint32
+		if cov == 255 {
+			cr, cg, cb, ca = uint32(sr), uint32(sg), uint32(sb), uint32(sa)
+		} else {
+			c := uint32(cov)
+			cr = div255(uint32(sr) * c)
+			cg = div255(uint32(sg) * c)
+			cb = div255(uint32(sb) * c)
+			ca = div255(uint32(sa) * c)
+		}
+		if ca == 0 {
+			return
+		}
+		dr, dg, db, da := uint32(dst[0]), uint32(dst[1]), uint32(dst[2]), uint32(dst[3])
+		if da == 0 {
+			dst[0], dst[1], dst[2], dst[3] = uint8(cr), uint8(cg), uint8(cb), uint8(ca)
+			return
+		}
+		if cr <= ca && cg <= ca && cb <= ca && dr <= da && dg <= da && db <= da {
+			outA := ca + da - div255(ca*da)
+			switch mode {
+			case BlendMultiply:
+				invS, invD := 255-ca, 255-da
+				dst[0] = uint8(div255(cr*invD + dr*invS + cr*dr))
+				dst[1] = uint8(div255(cg*invD + dg*invS + cg*dg))
+				dst[2] = uint8(div255(cb*invD + db*invS + cb*db))
+			case BlendScreen:
+				dst[0] = uint8(cr + dr - div255(cr*dr))
+				dst[1] = uint8(cg + dg - div255(cg*dg))
+				dst[2] = uint8(cb + db - div255(cb*db))
+			case BlendDarken:
+				dst[0] = uint8(cr + dr - div255(max(cr*da, dr*ca)))
+				dst[1] = uint8(cg + dg - div255(max(cg*da, dg*ca)))
+				dst[2] = uint8(cb + db - div255(max(cb*da, db*ca)))
+			case BlendLighten:
+				dst[0] = uint8(cr + dr - div255(min(cr*da, dr*ca)))
+				dst[1] = uint8(cg + dg - div255(min(cg*da, dg*ca)))
+				dst[2] = uint8(cb + db - div255(min(cb*da, db*ca)))
+			}
+			dst[3] = uint8(outA)
+			return
+		}
+	}
 	c := float32(cov) / 255.0
 	src := Color{R: float32(sr) / 255.0 * c, G: float32(sg) / 255.0 * c, B: float32(sb) / 255.0 * c, A: float32(sa) / 255.0 * c}
 	d := Color{R: float32(dst[0]) / 255.0, G: float32(dst[1]) / 255.0, B: float32(dst[2]) / 255.0, A: float32(dst[3]) / 255.0}

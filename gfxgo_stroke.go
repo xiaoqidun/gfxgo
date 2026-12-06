@@ -51,7 +51,7 @@ const (
 	AlignOutside
 )
 
-// StrokeStyle 描述高精度矢量描边样式，支持独立起止与虚线线帽及非缩放细线
+// StrokeStyle 描述高精度矢量描边样式，支持独立起止与虚线线帽、非缩放细线及可选非等比笔刷矩阵
 type StrokeStyle struct {
 	Width      float64
 	MiterLimit *float64
@@ -65,6 +65,7 @@ type StrokeStyle struct {
 	DashOffset float64
 	Dashes     []float64
 	Tolerance  float64
+	PenMatrix  Matrix
 }
 
 // flatSubpath 保存离散后的单条子路径在平铺顶点缓冲中的区间、切向方向、绘制标记、端帽归属及闭合状态
@@ -161,6 +162,22 @@ func StrokePath(path Path, style StrokeStyle) (Path, error) {
 	}
 	if math.IsNaN(style.Width) || math.IsInf(style.Width, 0) || style.Width <= 0 {
 		return Path{}, ErrInvalid
+	}
+	if !style.PenMatrix.IsZero() && !style.PenMatrix.IsIdentity() {
+		inv, ok := style.PenMatrix.Invert()
+		if !ok {
+			return Path{}, nil
+		}
+		local := style
+		local.PenMatrix = Matrix{}
+		if local.Tolerance > 0 {
+			local.Tolerance = local.Tolerance / max(style.PenMatrix.MaxScale(), 1e-6)
+		}
+		outlined, err := StrokePath(path.Transform(inv), local)
+		if err != nil || outlined.Empty() {
+			return Path{}, err
+		}
+		return outlined.Transform(style.PenMatrix), nil
 	}
 	tol := style.Tolerance
 	if tol <= 0 {

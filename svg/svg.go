@@ -292,12 +292,13 @@ func (e *encoder) Stroke(path gfxgo.Path, style gfxgo.StrokeStyle, matrix gfxgo.
 	if path.Empty() {
 		return nil
 	}
-	if style.Align != gfxgo.AlignCenter || style.StartCap != nil || style.EndCap != nil || style.DashCap != nil {
+	if style.Align != gfxgo.AlignCenter || style.StartCap != nil || style.EndCap != nil || style.DashCap != nil || (!style.PenMatrix.IsZero() && !style.PenMatrix.IsIdentity()) {
 		if style.Hairline {
 			devPath := path.Transform(matrix)
 			devStyle := style
 			devStyle.Width = max(style.Width, 1)
 			devStyle.Hairline = false
+			devStyle.PenMatrix = gfxgo.Matrix{}
 			outlined, err := gfxgo.StrokePath(devPath, devStyle)
 			if err != nil {
 				return err
@@ -412,9 +413,9 @@ func (e *encoder) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo
 }
 
 // DrawMask 将Alpha掩码转为带SVG mask的染色矩形写出
-// 入参: mask 掩码表面, dst 目标区域, matrix 变换矩阵, paint 填充着色器
+// 入参: mask 掩码表面, dst 目标区域, matrix 变换矩阵, filter 重采样模式, paint 填充着色器
 // 返回: error 导出错误
-func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Matrix, paint gfxgo.Paint) error {
+func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Matrix, filter gfxgo.FilterMode, paint gfxgo.Paint) error {
 	if mask == nil || dst.Empty() {
 		return nil
 	}
@@ -434,7 +435,11 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 	e.writeNum(&maskBody, dst.Height())
 	maskBody.WriteString(`" preserveAspectRatio="none" href="`)
 	maskBody.WriteString(html.EscapeString(href))
-	maskBody.WriteString(`"/></mask>`)
+	maskBody.WriteByte('"')
+	if filter == gfxgo.FilterNearest {
+		maskBody.WriteString(` image-rendering="pixelated"`)
+	}
+	maskBody.WriteString(`/></mask>`)
 	maskID := e.registerDef(`<mask id="`, maskBody.String())
 	fillAttr, opacity, err := e.resolvePaint(paint)
 	if err != nil || fillAttr == "" {
