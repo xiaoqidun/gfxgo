@@ -34,6 +34,7 @@ const (
 	opPopLayer
 	opPushTag
 	opPopTag
+	opDrawGlyphRun
 )
 
 // Tag 为导出器（如SVG对象分组）提供语义标签与属性，光栅后端零开销跳过
@@ -95,6 +96,13 @@ type layerCmd struct {
 	matIdx   int
 }
 
+// glyphRunCmd 保存单条定位字形运行指令的扁平索引参数
+type glyphRunCmd struct {
+	runIdx   int
+	paintIdx int
+	matIdx   int
+}
+
 // Scene 表示不可变、并发只读安全的SoA紧凑二维显示列表（Display List），面向多核CPU与GPU复用
 type Scene struct {
 	id        uint64
@@ -109,11 +117,13 @@ type Scene struct {
 	layers    []LayerSpec
 	tags      []Tag
 	subScenes []*Scene
+	glyphRuns []GlyphRun
 	fills     []fillCmd
 	strokeOps []strokeCmd
 	images    []imageCmd
 	subCmds   []subSceneCmd
 	layerCmds []layerCmd
+	glyphCmds []glyphRunCmd
 }
 
 // Recorder 录制二维绘图命令并冻结为不可变Scene，零值可用且支持变换栈与图层栈
@@ -132,11 +142,13 @@ type Recorder struct {
 	layers     []LayerSpec
 	tags       []Tag
 	subScenes  []*Scene
+	glyphRuns  []GlyphRun
 	fills      []fillCmd
 	strokeOps  []strokeCmd
 	images     []imageCmd
 	subCmds    []subSceneCmd
 	layerCmds  []layerCmd
+	glyphCmds  []glyphRunCmd
 	bounds     Rect
 	hasBounds  bool
 }
@@ -260,6 +272,44 @@ func (r *Recorder) DrawMask(mask *Surface, dst Rect, filter FilterMode, paint Pa
 	r.unionBounds(dst.Transform(cur))
 }
 
+// DrawGlyphRun 录制一条原生定位字形运行指令，光栅渲染时自动走子像素Alpha8位图缓存并在必要时回退矢量路径
+// 入参: run 字形运行配置, paint 填充着色器
+func (r *Recorder) DrawGlyphRun(run GlyphRun, paint Paint) {
+	if len(run.Glyphs) == 0 {
+		return
+	}
+	cur := r.curMatrix()
+	cloned := cloneGlyphRun(run)
+	mi := r.addMatrix(cur)
+	ri := len(r.glyphRuns)
+	r.glyphRuns = append(r.glyphRuns, cloned)
+	pni := r.addPaint(paint)
+	idx := len(r.glyphCmds)
+	r.glyphCmds = append(r.glyphCmds, glyphRunCmd{runIdx: ri, paintIdx: pni, matIdx: mi})
+	r.ops = append(r.ops, opDrawGlyphRun)
+	r.opIndex = append(r.opIndex, idx)
+	if !cloned.Bounds.Empty() {
+		r.unionBounds(cloned.Bounds.Transform(cur))
+		return
+	}
+	if cloned.Outline == nil {
+		return
+	}
+	glyphBoxCache := make(map[uint32]Rect, min(len(cloned.Glyphs), 64))
+	for _, g := range cloned.Glyphs {
+		gb, ok := glyphBoxCache[g.GID]
+		if !ok {
+			if p, pok := cloned.Outline(g.GID); pok && !p.Empty() {
+				gb = p.Bounds()
+			}
+			glyphBoxCache[g.GID] = gb
+		}
+		if !gb.Empty() {
+			r.unionBounds(gb.Transform(cur.Mul(Translate(g.X, g.Y)).Mul(cloned.FontMatrix)))
+		}
+	}
+}
+
 // DrawScene 录制一条嵌套子Scene复用指令
 // 入参: sub 不可变子场景, transform 局部变换矩阵, opacity 附加透明度
 func (r *Recorder) DrawScene(sub *Scene, transform Matrix, opacity float32) {
@@ -355,11 +405,13 @@ func (r *Recorder) Finish() *Scene {
 		layers:    r.layers,
 		tags:      r.tags,
 		subScenes: r.subScenes,
+		glyphRuns: r.glyphRuns,
 		fills:     r.fills,
 		strokeOps: r.strokeOps,
 		images:    r.images,
 		subCmds:   r.subCmds,
 		layerCmds: r.layerCmds,
+		glyphCmds: r.glyphCmds,
 	}
 	*r = Recorder{curMat: Identity()}
 	return s
@@ -441,6 +493,25 @@ func (s *Scene) Play(ctx context.Context, target Target) error {
 			err = target.PushTag(s.tags[idx])
 		case opPopTag:
 			err = target.PopTag()
+		case opDrawGlyphRun:
+			c := s.glyphCmds[idx]
+			run := s.glyphRuns[c.runIdx]
+			mat := s.matrices[c.matIdx]
+			paint := s.paints[c.paintIdx]
+			if gt, ok := target.(GlyphRunTarget); ok {
+				err = gt.DrawGlyphRun(run, mat, paint)
+			} else if run.Outline != nil {
+				for _, g := range run.Glyphs {
+					p, ok := run.Outline(g.GID)
+					if !ok || p.Empty() {
+						continue
+					}
+					tp := p.Transform(Translate(g.X, g.Y).Mul(run.FontMatrix))
+					if err = target.Fill(tp, run.Rule, mat, paint); err != nil {
+						break
+					}
+				}
+			}
 		}
 		if err != nil {
 			return err

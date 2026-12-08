@@ -156,14 +156,14 @@ func compileSoftMaskLUT(maskSpec *SoftMask) *[256]uint8 {
 	return lut
 }
 
-// renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至目标区域
-// 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, maskRect 目标设备像素矩形
+// renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至目标区域（位图蒙版走轴对齐/仿射扫描线特化）
+// 入参: b 预算跟踪器, ws 瓦片工作空间, mask 软蒙版配置, mat 图层矩阵, maskRect 目标设备像素矩形
 // 返回: *Surface 与maskRect同尺寸的蒙版表面, *tileRGBABuf 若来自复用池则返回缓冲指针, int64 记账内存字节数, error 预算或渲染错误
-func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, maskRect image.Rectangle) (*Surface, *tileRGBABuf, int64, error) {
+func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, maskRect image.Rectangle) (*Surface, *tileRGBABuf, int64, error) {
 	if mask == nil || (mask.Scene == nil && mask.Surface == nil) || maskRect.Empty() {
 		return nil, nil, 0, nil
 	}
-	surf, ownBuf, memBytes, err := allocTileOffscreen(b, maskRect, PixelRGBA8Premul, SRGB())
+	surf, ownBuf, memBytes, err := allocTileOffscreen(b, ws, maskRect, PixelRGBA8Premul, SRGB())
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -181,9 +181,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, maskRect image.Rectan
 					clearSurfaceRegion(surf, localClip, mask.Backdrop)
 				}
 				if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, Region: &localClip, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
-					if ownBuf != nil {
-						tileRGBAPool.Put(ownBuf)
-					}
+					releaseTileRGBA(ws, ownBuf)
 					b.releaseMemory(memBytes)
 					return nil, nil, 0, err
 				}
@@ -197,9 +195,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, maskRect image.Rectan
 			rec.DrawScene(mask.Scene, Identity(), 1)
 			rec.PopClip()
 			if err := Render(b.ctx, rec.Finish(), surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
-				if ownBuf != nil {
-					tileRGBAPool.Put(ownBuf)
-				}
+				releaseTileRGBA(ws, ownBuf)
 				b.releaseMemory(memBytes)
 				return nil, nil, 0, err
 			}
@@ -209,9 +205,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, maskRect image.Rectan
 			surf.Clear(mask.Backdrop)
 		}
 		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
-			if ownBuf != nil {
-				tileRGBAPool.Put(ownBuf)
-			}
+			releaseTileRGBA(ws, ownBuf)
 			b.releaseMemory(memBytes)
 			return nil, nil, 0, err
 		}
@@ -232,10 +226,158 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, maskRect image.Rectan
 	if !ok {
 		return surf, ownBuf, memBytes, nil
 	}
+	if inv.IsAffine() {
+		axis0 := math.Abs(inv[1]) <= 1e-12 && math.Abs(inv[3]) <= 1e-12
+		axis90 := !axis0 && math.Abs(inv[0]) <= 1e-12 && math.Abs(inv[4]) <= 1e-12
+		if axis0 || axis90 {
+			cmd := compiledOp{
+				op:        opDrawImage,
+				surface:   src,
+				dstRect:   bounds,
+				pxBounds:  maskRect,
+				matrix:    totalMat,
+				invMatrix: inv,
+				hasInv:    true,
+				filter:    FilterBilinear,
+				opacity:   1,
+				blend:     BlendNormal,
+			}
+			cmd.imgPlan = compileAxisAlignedImagePlan(&cmd, maskRect)
+			if cmd.imgPlan != nil {
+				ok := drawAxisAlignedImage(&cmd, surf, maskRect.Min, maskRect, maskRect, nil, nil)
+				cmd.imgPlan.release()
+				cmd.imgPlan = nil
+				if ok {
+					return surf, ownBuf, memBytes, nil
+				}
+			}
+		}
+		sxToPix := float64(src.Width) / bounds.Width()
+		syToPix := float64(src.Height) / bounds.Height()
+		m0, m1, m2, m3, m4, m5 := inv[0], inv[1], inv[2], inv[3], inv[4], inv[5]
+		dux := m0 * sxToPix
+		dvx := m3 * syToPix
+		srcWf, srcHf := float64(src.Width), float64(src.Height)
+		if src.Format == PixelRGBA8Premul && src.Space.IsSRGB() && src.Width > 1 && src.Height > 1 {
+			wMax, hMax := src.Width-1, src.Height-1
+			sData, sStride := src.Data, src.Stride
+			for y := maskRect.Min.Y; y < maskRect.Max.Y; y++ {
+				dy := y - maskRect.Min.Y
+				dRow := surf.Data[dy*surf.Stride:]
+				py := float64(y) + 0.5
+				uRow := (m1*py+m2-bounds.Min.X)*sxToPix + 0.5*dux
+				vRow := (m4*py+m5-bounds.Min.Y)*syToPix + 0.5*dvx
+				for x := maskRect.Min.X; x < maskRect.Max.X; x++ {
+					fxIdx := float64(x)
+					cu := uRow + fxIdx*dux
+					cv := vRow + fxIdx*dvx
+					if cu < 0 || cu > srcWf || cv < 0 || cv > srcHf {
+						continue
+					}
+					fx, fy := cu-0.5, cv-0.5
+					x0 := int(math.Floor(fx))
+					y0 := int(math.Floor(fy))
+					tx := float32(fx - float64(x0))
+					ty := float32(fy - float64(y0))
+					ix0 := min(max(x0, 0), wMax)
+					ix1 := min(max(x0+1, 0), wMax)
+					iy0 := min(max(y0, 0), hMax)
+					iy1 := min(max(y0+1, 0), hMax)
+					r0 := sData[iy0*sStride:]
+					r1 := sData[iy1*sStride:]
+					o0, o1 := ix0*4, ix1*4
+					ux, uy := 1-tx, 1-ty
+					w00, w10, w01, w11 := ux*uy, tx*uy, ux*ty, tx*ty
+					af := float32(r0[o0+3])*w00 + float32(r0[o1+3])*w10 + float32(r1[o0+3])*w01 + float32(r1[o1+3])*w11
+					if af < 0.000255 {
+						continue
+					}
+					rf := float32(r0[o0])*w00 + float32(r0[o1])*w10 + float32(r1[o0])*w01 + float32(r1[o1])*w11
+					gf := float32(r0[o0+1])*w00 + float32(r0[o1+1])*w10 + float32(r1[o0+1])*w01 + float32(r1[o1+1])*w11
+					bf := float32(r0[o0+2])*w00 + float32(r0[o1+2])*w10 + float32(r1[o0+2])*w01 + float32(r1[o1+2])*w11
+					r8 := clampByte(float64(rf))
+					g8 := clampByte(float64(gf))
+					b8 := clampByte(float64(bf))
+					a8 := clampByte(float64(af))
+					do := (x - maskRect.Min.X) * 4
+					if a8 == 255 {
+						binary.LittleEndian.PutUint32(dRow[do:], uint32(r8)|uint32(g8)<<8|uint32(b8)<<16|0xFF000000)
+					} else {
+						blendPremulPixel32SWAR(dRow[do:], uint32(r8)|uint32(g8)<<8|uint32(b8)<<16|uint32(a8)<<24)
+					}
+				}
+			}
+			return surf, ownBuf, memBytes, nil
+		}
+		if (src.Format == PixelAlpha8 || src.Format == PixelGray8) && src.Width > 1 && src.Height > 1 {
+			wMax, hMax := src.Width-1, src.Height-1
+			sData, sStride := src.Data, src.Stride
+			isAlpha := src.Format == PixelAlpha8
+			for y := maskRect.Min.Y; y < maskRect.Max.Y; y++ {
+				dy := y - maskRect.Min.Y
+				dRow := surf.Data[dy*surf.Stride:]
+				py := float64(y) + 0.5
+				uRow := (m1*py+m2-bounds.Min.X)*sxToPix + 0.5*dux
+				vRow := (m4*py+m5-bounds.Min.Y)*syToPix + 0.5*dvx
+				for x := maskRect.Min.X; x < maskRect.Max.X; x++ {
+					fxIdx := float64(x)
+					cu := uRow + fxIdx*dux
+					cv := vRow + fxIdx*dvx
+					if cu < 0 || cu > srcWf || cv < 0 || cv > srcHf {
+						continue
+					}
+					fx, fy := cu-0.5, cv-0.5
+					x0 := int(math.Floor(fx))
+					y0 := int(math.Floor(fy))
+					tx := float32(fx - float64(x0))
+					ty := float32(fy - float64(y0))
+					ix0 := min(max(x0, 0), wMax)
+					ix1 := min(max(x0+1, 0), wMax)
+					iy0 := min(max(y0, 0), hMax)
+					iy1 := min(max(y0+1, 0), hMax)
+					r0 := sData[iy0*sStride:]
+					r1 := sData[iy1*sStride:]
+					ux, uy := 1-tx, 1-ty
+					vf := float32(r0[ix0])*(ux*uy) + float32(r0[ix1])*(tx*uy) + float32(r1[ix0])*(ux*ty) + float32(r1[ix1])*(tx*ty)
+					v8 := clampByte(float64(vf))
+					do := (x - maskRect.Min.X) * 4
+					if isAlpha {
+						if v8 == 0 {
+							continue
+						}
+						v32 := uint32(v8)
+						blendPremulPixel32SWAR(dRow[do:], v32|v32<<8|v32<<16|v32<<24)
+					} else {
+						v32 := uint32(v8)
+						binary.LittleEndian.PutUint32(dRow[do:], v32|v32<<8|v32<<16|0xFF000000)
+					}
+				}
+			}
+			return surf, ownBuf, memBytes, nil
+		}
+		for y := maskRect.Min.Y; y < maskRect.Max.Y; y++ {
+			dy := y - maskRect.Min.Y
+			py := float64(y) + 0.5
+			uRow := (m1*py+m2-bounds.Min.X)*sxToPix + 0.5*dux
+			vRow := (m4*py+m5-bounds.Min.Y)*syToPix + 0.5*dvx
+			for x := maskRect.Min.X; x < maskRect.Max.X; x++ {
+				fxIdx := float64(x)
+				cu := uRow + fxIdx*dux
+				cv := vRow + fxIdx*dvx
+				if cu < 0 || cu > srcWf || cv < 0 || cv > srcHf {
+					continue
+				}
+				pm := sampleSurfacePremul(src, cu, cv, FilterBilinear, SpreadPad, 1, 1)
+				if pm.A <= 1e-6 {
+					continue
+				}
+				writeBlendedPremulPixelInSpace(surf, x-maskRect.Min.X, dy, pm, src.Space, 255, BlendNormal)
+			}
+		}
+		return surf, ownBuf, memBytes, nil
+	}
 	sxToPix := float64(src.Width) / bounds.Width()
 	syToPix := float64(src.Height) / bounds.Height()
-	scaleX := math.Hypot(inv[0], inv[3]) * sxToPix
-	scaleY := math.Hypot(inv[1], inv[4]) * syToPix
 	for y := maskRect.Min.Y; y < maskRect.Max.Y; y++ {
 		dy := y - maskRect.Min.Y
 		for x := maskRect.Min.X; x < maskRect.Max.X; x++ {
@@ -245,7 +387,7 @@ func renderSoftMask(b *budget, mask *SoftMask, mat Matrix, maskRect image.Rectan
 			}
 			u := (lp.X - bounds.Min.X) * sxToPix
 			v := (lp.Y - bounds.Min.Y) * syToPix
-			pm := sampleSurfacePremul(src, u, v, FilterBilinear, SpreadPad, scaleX, scaleY)
+			pm := sampleSurfacePremul(src, u, v, FilterBilinear, SpreadPad, 1, 1)
 			if pm.A <= 1e-6 {
 				continue
 			}
@@ -469,6 +611,84 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 						}
 					}
 					blendPackedPremulRGBA8(dRow[(x-dstOrigin.X)*4:], s, scale)
+				}
+			}
+			return
+		}
+	}
+	if src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && src.Space.IsSRGB() && dst.Space.IsSRGB() {
+		opByte := uint32(clampByte(float64(opacity) * 255.0))
+		if opByte == 0 && blendPreservesZeroSrc(mode) {
+			return
+		}
+		if softMask == nil && clipMask == nil {
+			count := clipRect.Dx()
+			if count <= 0 {
+				return
+			}
+			srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
+			dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
+			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+				sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
+				dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
+				blendRowRGBA8Mode(dPix, sPix, count, opByte, mode)
+			}
+			return
+		}
+		hasSoft := softMask != nil && maskSpec != nil && softMask.Format == PixelRGBA8Premul
+		if softMask == nil || hasSoft {
+			skipZero := blendPreservesZeroSrc(mode)
+			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+				sRow := src.Data[(y-srcOrigin.Y)*src.Stride:]
+				dRow := dst.Data[(y-dstOrigin.Y)*dst.Stride:]
+				var smRow []byte
+				if hasSoft {
+					smRow = softMask.Data[(y-maskOrigin.Y)*softMask.Stride:]
+				}
+				mRow := (y - tileRect.Min.Y) * tw
+				for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+					cov := uint32(255)
+					if clipMask != nil {
+						cov = uint32(clipMask[mRow+(x-tileRect.Min.X)])
+						if cov == 0 {
+							continue
+						}
+					}
+					so := (x - srcOrigin.X) * 4
+					sa := sRow[so+3]
+					if skipZero && sa == 0 {
+						continue
+					}
+					scale := opByte
+					if hasSoft {
+						smo := (x - maskOrigin.X) * 4
+						var mv uint32
+						switch maskSpec.Mode {
+						case MaskLuminosity:
+							mv = (13933*uint32(smRow[smo]) + 46871*uint32(smRow[smo+1]) + 4732*uint32(smRow[smo+2]) + 32768) >> 16
+						case MaskLuminosityBT601:
+							mv = (19595*uint32(smRow[smo]) + 38470*uint32(smRow[smo+1]) + 7471*uint32(smRow[smo+2]) + 32768) >> 16
+						default:
+							mv = uint32(smRow[smo+3])
+						}
+						if maskLUT != nil {
+							mv = uint32(maskLUT[mv])
+						}
+						if mv < 255 {
+							scale = div255(scale * mv)
+						}
+					}
+					if cov < 255 {
+						scale = div255(scale * cov)
+					}
+					if scale == 0 {
+						if skipZero {
+							continue
+						}
+						blendPixelRGBA8(dRow[(x-dstOrigin.X)*4:], 0, 0, 0, 0, uint8(cov), mode)
+						continue
+					}
+					blendPixelRGBA8(dRow[(x-dstOrigin.X)*4:], sRow[so], sRow[so+1], sRow[so+2], sa, uint8(scale), mode)
 				}
 			}
 			return

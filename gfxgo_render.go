@@ -19,16 +19,20 @@ import (
 	"encoding/binary"
 	"image"
 	"image/color"
+	"io"
 	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
 )
 
-// tileSize 定义分块并发渲染的默认瓦片边长（128x128 RGBA8仅占64KB，常驻L2缓存）
-const tileSize = 128
+// tileSize与softMaskLRUCap分别定义128x128渲染瓦片边长与单瓦片软蒙版LRU缓存槽位数
+const (
+	tileSize       = 128
+	softMaskLRUCap = 8
+)
 
-// RenderOptions 配置场景渲染变换、视口区域、背景色、色彩空间、并发度、曲线容差、HDR峰值亮度与资源上限
+// RenderOptions 配置场景渲染变换、视口区域、背景色、色彩空间、并发度、曲线容差、HDR峰值亮度、字形缓存、条带高度与资源上限
 type RenderOptions struct {
 	Transform   Matrix
 	Region      *image.Rectangle
@@ -37,6 +41,8 @@ type RenderOptions struct {
 	Workers     int
 	Tolerance   float64
 	HDRPeakNits float64
+	GlyphCache  *GlyphCache
+	BandHeight  int
 	Limits      Limits
 }
 
@@ -77,6 +83,9 @@ type compiledOp struct {
 	blend         BlendMode
 	needsBackdrop bool
 	layer         LayerSpec
+	maskLUT       *[256]uint8
+	glyphs        []compiledGlyph
+	glyphRun      *GlyphRun
 	solidRect     Rect
 	isRect        bool
 	imgPlan       *compiledImagePlan
@@ -125,9 +134,41 @@ type tileAlphaBuf struct {
 	data [tileSize * tileSize]byte
 }
 
+// tileFloatBuf 封装定长瓦片float32形状/透明数组及内嵌合成状态头，消除Knockout与非隔离图层瓦片级堆分配
+type tileFloatBuf struct {
+	knockout knockoutState
+	nonIso   nonIsolatedGroup
+	tracker  shapeTracker
+	data     [tileSize * tileSize]float32
+}
+
+// softMaskCacheEntry 保存单瓦片8槽LRU软蒙版缓存的键、渲染表面、复用缓冲与最近使用时间戳
+type softMaskCacheEntry struct {
+	mask     *SoftMask
+	mat      Matrix
+	rect     image.Rectangle
+	surf     *Surface
+	ownBuf   *tileRGBABuf
+	memBytes int64
+	stamp    uint32
+	valid    bool
+}
+
+// tileWorkspace 为单个渲染Worker持久复用解析光栅器、图层栈、离屏/掩码/float32缓冲与8槽软蒙版LRU
+type tileWorkspace struct {
+	ras        *analyticRasterizer
+	layerStack []tileLayerState
+	rgbaFree   []*tileRGBABuf
+	alphaFree  []*tileAlphaBuf
+	floatFree  []*tileFloatBuf
+	maskCache  [softMaskLRUCap]softMaskCacheEntry
+	maskStamp  uint32
+}
+
 // tileLayerState 保存瓦片渲染执行时的单层裁剪与离屏合成状态
 type tileLayerState struct {
 	spec            LayerSpec
+	maskLUT         *[256]uint8
 	matrix          Matrix
 	clipRect        image.Rectangle
 	offRect         image.Rectangle
@@ -137,6 +178,9 @@ type tileLayerState struct {
 	offscreen       *Surface
 	ownOffBuf       *tileRGBABuf
 	ownBackBuf      *tileRGBABuf
+	ownKnockoutBuf  *tileFloatBuf
+	ownAlphaBuf     *tileFloatBuf
+	ownTrackerBuf   *tileFloatBuf
 	memBytes        int64
 	prevTarget      *Surface
 	prevOrigin      image.Point
@@ -149,7 +193,60 @@ type tileLayerState struct {
 	skipped         bool
 }
 
-// whiteRowTemplate、tileRGBAPool、tileAlphaPool与defaultEngine分别保存全白瓦片行模板、离屏合成池与默认CPU引擎
+// preparedRenderFrame 保存帧级编译后的命令流、滤镜依赖标记、瓦片分桶与背景编码供整页与分带渲染共享
+type preparedRenderFrame struct {
+	ops             []compiledOp
+	hasGlobalFilter bool
+	cols            int
+	rows            int
+	bins            [][]tileOpSpan
+	coverStart      []int
+	hasBg           bool
+	bgEncoded       Color
+}
+
+// paintSpanEval 保存Span级预计算的着色器仿射步进、缩放尺度、底纹周期步长与预乘纯色状态，避免逐像素重复求值与解预乘
+type paintSpanEval struct {
+	kind        PaintKind
+	paint       Paint
+	mesh        *meshBVH
+	paintInv    Matrix
+	affine      bool
+	valid       bool
+	m0, m1, m2  float64
+	m3, m4, m5  float64
+	scaleX      float64
+	scaleY      float64
+	patSurf     *Surface
+	patTile     Rect
+	xStep       float64
+	yStep       float64
+	patStepX    float64
+	patStepY    float64
+	patUScale   float64
+	patVScale   float64
+	patSpread   SpreadMode
+	solidPremul Color
+	imgMaskCol  Color
+	imgOpacity  float32
+	toneMap     bool
+	hdrPeakNits float64
+}
+
+// paintRowState 保存单条水平扫描行的仿射局部坐标与底纹增量回绕游标
+type paintRowState struct {
+	lx, ly     float64
+	dx, dy     float64
+	tx, ty     float64
+	stepX      float64
+	stepY      float64
+	xStep      float64
+	yStep      float64
+	isPattern  bool
+	stepAffine bool
+}
+
+// whiteRowTemplate、tileRGBAPool、tileAlphaPool、tileFloatPool、tileWorkspacePool与defaultEngine分别保存全白瓦片行模板、缓冲池与默认CPU引擎
 var (
 	whiteRowTemplate [512]byte
 	tileRGBAPool     = sync.Pool{
@@ -160,6 +257,21 @@ var (
 	tileAlphaPool = sync.Pool{
 		New: func() any {
 			return new(tileAlphaBuf)
+		},
+	}
+	tileFloatPool = sync.Pool{
+		New: func() any {
+			return new(tileFloatBuf)
+		},
+	}
+	tileWorkspacePool = sync.Pool{
+		New: func() any {
+			return &tileWorkspace{
+				layerStack: make([]tileLayerState, 0, 16),
+				rgbaFree:   make([]*tileRGBABuf, 0, 8),
+				alphaFree:  make([]*tileAlphaBuf, 0, 4),
+				floatFree:  make([]*tileFloatBuf, 0, 8),
+			}
 		},
 	}
 	defaultEngine Engine = CPUEngine{}
@@ -210,6 +322,477 @@ func RenderInto(ctx context.Context, scene *Scene, dst *image.RGBA, opts RenderO
 	return Render(ctx, scene, surf, opts)
 }
 
+// RenderBands 复用128x128瓦片分桶按水平条带流式渲染不可变Scene，避免整页画布峰值内存分配
+// 入参: ctx 取消Context, scene 不可变场景, width 输出宽度, height 输出高度, opts 渲染选项, onBand 条带回调（回调返回后band缓冲将被复用）
+// 返回: error 渲染、回调或取消错误
+func RenderBands(ctx context.Context, scene *Scene, width, height int, opts RenderOptions, onBand func(bandRect image.Rectangle, band *Surface) error) error {
+	if width <= 0 || height <= 0 || onBand == nil {
+		return ErrInvalid
+	}
+	b := newBudget(ctx, opts.Limits)
+	if err := b.checkContext(); err != nil {
+		return err
+	}
+	region := image.Rect(0, 0, width, height)
+	if opts.Region != nil {
+		region = region.Intersect(*opts.Region)
+	}
+	if region.Empty() {
+		return nil
+	}
+	if b.limits.MaxPixels > 0 && int64(region.Dx())*int64(region.Dy()) > b.limits.MaxPixels {
+		return ErrLimit
+	}
+	space := opts.ColorSpace
+	if space == (ColorSpace{}) {
+		space = SRGB()
+	}
+	bandH := opts.BandHeight
+	if bandH <= 0 {
+		bandH = tileSize * 2
+	} else {
+		bandH = ((bandH + tileSize - 1) / tileSize) * tileSize
+	}
+	if bandH > region.Dy() {
+		bandH = region.Dy()
+	}
+	frame, err := prepareRenderFrame(b, scene, region, PixelRGBA8Premul, space, opts, true)
+	if err != nil {
+		return err
+	}
+	defer frame.release()
+	frameOpaque := false
+	if len(frame.ops) == 0 {
+		if frame.hasBg {
+			frameOpaque = colorOpaqueForFormat(frame.bgEncoded, PixelRGBA8Premul)
+		}
+		band, berr := acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
+		if berr != nil {
+			return berr
+		}
+		defer band.Release()
+		for y0 := region.Min.Y; y0 < region.Max.Y; y0 += bandH {
+			if err := b.checkContext(); err != nil {
+				return err
+			}
+			y1 := min(y0+bandH, region.Max.Y)
+			curH := y1 - y0
+			curBand := Surface{
+				Width:    region.Dx(),
+				Height:   curH,
+				Stride:   band.Stride,
+				Channels: 4,
+				Format:   PixelRGBA8Premul,
+				Space:    space,
+				Opaque:   frameOpaque,
+				Data:     band.Data[:curH*band.Stride],
+			}
+			if frame.hasBg {
+				curBand.Clear(frame.bgEncoded)
+			} else {
+				clear(curBand.Data)
+			}
+			if err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), &curBand); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if opsPreserveOpaque(frame.ops) {
+		bgOpaque := frame.hasBg && colorOpaqueForFormat(frame.bgEncoded, PixelRGBA8Premul)
+		frameOpaque = bgOpaque || opsHasFullOpaqueCover(frame.ops, region, PixelRGBA8Premul, space, opts.HDRPeakNits)
+	}
+	if frame.hasGlobalFilter {
+		full, ferr := acquireSurfaceRaw(region.Dx(), region.Dy(), PixelRGBA8Premul, space)
+		if ferr != nil {
+			return ferr
+		}
+		defer full.Release()
+		if frame.hasBg {
+			full.Clear(frame.bgEncoded)
+		} else {
+			clear(full.Data)
+		}
+		ws := acquireTileWorkspace()
+		err := renderTile(b, ws, frame.ops, []tileOpSpan{{start: 0, end: len(frame.ops)}}, full, region.Min, region, opts)
+		releaseTileWorkspace(ws)
+		if err != nil {
+			return err
+		}
+		for y0 := region.Min.Y; y0 < region.Max.Y; y0 += bandH {
+			if err := b.checkContext(); err != nil {
+				return err
+			}
+			y1 := min(y0+bandH, region.Max.Y)
+			curH := y1 - y0
+			off := (y0 - region.Min.Y) * full.Stride
+			curBand := Surface{
+				Width:    region.Dx(),
+				Height:   curH,
+				Stride:   full.Stride,
+				Channels: 4,
+				Format:   PixelRGBA8Premul,
+				Space:    space,
+				Opaque:   frameOpaque,
+				Data:     full.Data[off : off+curH*full.Stride],
+			}
+			if err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), &curBand); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	band, berr := acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
+	if berr != nil {
+		return berr
+	}
+	defer band.Release()
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	bandTileRows := max(bandH/tileSize, 1)
+	cols := frame.cols
+	for ty0 := 0; ty0 < frame.rows; ty0 += bandTileRows {
+		if err := b.checkContext(); err != nil {
+			return err
+		}
+		ty1 := min(ty0+bandTileRows, frame.rows)
+		bandY0 := region.Min.Y + ty0*tileSize
+		bandY1 := min(region.Min.Y+ty1*tileSize, region.Max.Y)
+		curH := bandY1 - bandY0
+		bandRect := image.Rect(region.Min.X, bandY0, region.Max.X, bandY1)
+		curBand := Surface{
+			Width:    region.Dx(),
+			Height:   curH,
+			Stride:   band.Stride,
+			Channels: 4,
+			Format:   PixelRGBA8Premul,
+			Space:    space,
+			Opaque:   frameOpaque,
+			Data:     band.Data[:curH*band.Stride],
+		}
+		tileStart := ty0 * cols
+		bandTiles := (ty1 - ty0) * cols
+		execTile := func(ws *tileWorkspace, ti int) error {
+			tx, ty := ti%cols, ti/cols
+			tileRect := makeTileRect(region, tx, ty)
+			if frame.coverStart[ti] < 0 {
+				localTile := tileRect.Sub(bandRect.Min)
+				if frame.hasBg {
+					clearSurfaceRegionEncoded(&curBand, localTile, frame.bgEncoded)
+				} else {
+					clearSurfaceRegionEncoded(&curBand, localTile, Transparent)
+				}
+			}
+			if len(frame.bins[ti]) == 0 {
+				return nil
+			}
+			return renderTile(b, ws, frame.ops, frame.bins[ti], &curBand, bandRect.Min, tileRect, opts)
+		}
+		bandWorkers := min(workers, bandTiles)
+		if bandWorkers <= 1 {
+			ws := acquireTileWorkspace()
+			var rerr error
+			for k := range bandTiles {
+				if rerr = execTile(ws, tileStart+k); rerr != nil {
+					break
+				}
+			}
+			releaseTileWorkspace(ws)
+			if rerr != nil {
+				return rerr
+			}
+		} else {
+			var nextTask atomic.Int32
+			var firstErr error
+			var errOnce sync.Once
+			var wg sync.WaitGroup
+			wg.Add(bandWorkers)
+			for range bandWorkers {
+				go func() {
+					defer wg.Done()
+					ws := acquireTileWorkspace()
+					defer releaseTileWorkspace(ws)
+					for {
+						k := int(nextTask.Add(1) - 1)
+						if k >= bandTiles || b.checkContext() != nil {
+							return
+						}
+						if rerr := execTile(ws, tileStart+k); rerr != nil {
+							errOnce.Do(func() { firstErr = rerr })
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return firstErr
+			}
+			if err := b.checkContext(); err != nil {
+				return err
+			}
+		}
+		if err := onBand(bandRect, &curBand); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RenderPNGContext 通过分带流式渲染直连无损PNG编码器输出标准RFC 2083 PNG，单核直写流式编码、多核启用有界分带并行编码流水线
+// 入参: ctx 取消Context, w 目标输出流, scene 不可变场景, width 输出宽度, height 输出高度, renderOpts 渲染选项, pngOpts PNG编码选项
+// 返回: error 渲染、编码、写入或取消错误
+func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, height int, renderOpts RenderOptions, pngOpts PNGEncodeOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if w == nil || width <= 0 || height <= 0 {
+		return ErrInvalid
+	}
+	region := image.Rect(0, 0, width, height)
+	if renderOpts.Region != nil {
+		region = region.Intersect(*renderOpts.Region)
+	}
+	if region.Empty() {
+		return ErrInvalid
+	}
+	pngWorkers := pngOpts.Workers
+	if pngWorkers <= 0 {
+		pngWorkers = min(8, runtime.GOMAXPROCS(0))
+	}
+	if pngWorkers > region.Dy()/128 {
+		pngWorkers = max(1, region.Dy()/128)
+	}
+	if pngWorkers <= 1 {
+		var enc *PNGStreamEncoder
+		err := RenderBands(ctx, scene, width, height, renderOpts, func(_ image.Rectangle, band *Surface) error {
+			if enc == nil {
+				var eerr error
+				enc, eerr = NewPNGStreamEncoder(w, PNGStreamOptions{
+					Width:            region.Dx(),
+					Height:           region.Dy(),
+					Opaque:           pngOpts.KnownOpaque || band.Opaque,
+					CompressionLevel: pngOpts.CompressionLevel,
+					TextChunks:       pngOpts.TextChunks,
+					Encoder:          pngOpts.Encoder,
+				})
+				if eerr != nil {
+					return eerr
+				}
+			}
+			return enc.WriteSurfaceBand(ctx, band)
+		})
+		if err != nil {
+			if enc != nil {
+				_ = enc.Close()
+			}
+			return err
+		}
+		if enc == nil {
+			return ErrInvalid
+		}
+		return enc.Close()
+	}
+	if renderOpts.BandHeight <= 0 {
+		target := (region.Dy() + pngWorkers - 1) / pngWorkers
+		target = ((target + tileSize - 1) / tileSize) * tileSize
+		renderOpts.BandHeight = min(max(target, tileSize), tileSize*3)
+	}
+	level := normalizePNGLevel(pngOpts.CompressionLevel)
+	outW, outH := region.Dx(), region.Dy()
+	srcRowBytes := outW * 4
+	maxInflight := min(pngWorkers, 4)
+	type pngBandSlot struct {
+		pix  *[]byte
+		prev []byte
+	}
+	type pngBandResult struct {
+		state  *pngStripeState
+		slot   *pngBandSlot
+		adler  uint32
+		rawLen int64
+		err    error
+	}
+	freeSlots := make(chan *pngBandSlot, maxInflight)
+	for range maxInflight {
+		freeSlots <- &pngBandSlot{}
+	}
+	defer func() {
+		close(freeSlots)
+		for s := range freeSlots {
+			releasePNGBandPix(s.pix)
+		}
+	}()
+	ordered := make(chan (<-chan pngBandResult), maxInflight)
+	pipeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var iw *pngIDATWriter
+	var colorType byte
+	var bpp int
+	var started bool
+	var prevRow []byte
+	var combinedAdler uint32
+	var writeErr error
+	var encWG sync.WaitGroup
+	var consumerDone chan struct{}
+	startConsumer := func(opaque bool) error {
+		if opaque {
+			colorType, bpp = 2, 3
+		} else {
+			colorType, bpp = 6, 4
+		}
+		if err := writePNGSignatureAndIHDR(w, outW, outH, colorType, pngOpts.TextChunks); err != nil {
+			return err
+		}
+		iw = acquirePNGIDATWriter(w)
+		zlibHdr := pngZlibHeader(level)
+		if _, err := iw.Write(zlibHdr[:]); err != nil {
+			releasePNGIDATWriter(iw)
+			iw = nil
+			return err
+		}
+		started = true
+		consumerDone = make(chan struct{})
+		go func() {
+			defer close(consumerDone)
+			first := true
+			for ch := range ordered {
+				res := <-ch
+				if writeErr == nil {
+					if res.err != nil {
+						writeErr = res.err
+						cancel()
+					} else if _, err := iw.Write(res.state.buf.Bytes()); err != nil {
+						writeErr = err
+						cancel()
+					} else if first {
+						combinedAdler = res.adler
+						first = false
+					} else {
+						combinedAdler = pngAdler32Combine(combinedAdler, res.adler, res.rawLen)
+					}
+				}
+				pngOpts.Encoder.release(res.state)
+				freeSlots <- res.slot
+			}
+		}()
+		return nil
+	}
+	renderErr := RenderBands(pipeCtx, scene, width, height, renderOpts, func(bandRect image.Rectangle, band *Surface) error {
+		if !started {
+			if err := startConsumer(pngOpts.KnownOpaque || band.Opaque); err != nil {
+				return err
+			}
+		}
+		var slot *pngBandSlot
+		select {
+		case slot = <-freeSlots:
+		case <-pipeCtx.Done():
+			return pipeCtx.Err()
+		}
+		needPix := band.Height * srcRowBytes
+		if slot.pix == nil || cap(*slot.pix) < needPix {
+			releasePNGBandPix(slot.pix)
+			slot.pix = acquirePNGBandPix(needPix)
+		}
+		pix := (*slot.pix)[:needPix]
+		if band.Stride == srcRowBytes {
+			copy(pix, band.Data[:needPix])
+		} else {
+			for y := range band.Height {
+				copy(pix[y*srcRowBytes:(y+1)*srcRowBytes], band.Data[y*band.Stride:y*band.Stride+srcRowBytes])
+			}
+		}
+		var prevSlice []byte
+		if len(prevRow) == srcRowBytes {
+			if cap(slot.prev) < srcRowBytes {
+				slot.prev = make([]byte, srcRowBytes)
+			}
+			prevSlice = slot.prev[:srcRowBytes]
+			copy(prevSlice, prevRow)
+		}
+		if cap(prevRow) < srcRowBytes {
+			prevRow = make([]byte, srcRowBytes)
+		}
+		prevRow = prevRow[:srcRowBytes]
+		copy(prevRow, pix[(band.Height-1)*srcRowBytes:])
+		rows := band.Height
+		isLast := bandRect.Max.Y >= region.Max.Y
+		ch := make(chan pngBandResult, 1)
+		select {
+		case ordered <- ch:
+		case <-pipeCtx.Done():
+			freeSlots <- slot
+			return pipeCtx.Err()
+		}
+		encWG.Add(1)
+		go func(s *pngBandSlot, data, prev []byte, nRows int, last bool, out chan<- pngBandResult) {
+			defer encWG.Done()
+			st, adler, rawLen, err := encodePNGRGBABand(pipeCtx, pngOpts.Encoder, data, prev, outW, nRows, srcRowBytes, colorType, bpp, level, true, last)
+			out <- pngBandResult{state: st, slot: s, adler: adler, rawLen: rawLen, err: err}
+		}(slot, pix, prevSlice, rows, isLast, ch)
+		return nil
+	})
+	close(ordered)
+	if consumerDone != nil {
+		<-consumerDone
+	}
+	encWG.Wait()
+	if iw != nil {
+		defer releasePNGIDATWriter(iw)
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	if renderErr != nil {
+		return renderErr
+	}
+	if !started {
+		return ErrInvalid
+	}
+	var adlerBuf [4]byte
+	binary.BigEndian.PutUint32(adlerBuf[:], combinedAdler)
+	if _, err := iw.Write(adlerBuf[:]); err != nil {
+		return err
+	}
+	if err := iw.flush(); err != nil {
+		return err
+	}
+	iend := [12]byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
+	_, err := w.Write(iend[:])
+	return err
+}
+
+// RenderJPEGContext 通过分带流式渲染直连基线JPEG流式编码器输出标准ITU-T T.81 JPEG，无需分配整页画布
+// 入参: ctx 取消Context, w 目标输出流, scene 不可变场景, width 输出宽度, height 输出高度, renderOpts 渲染选项, jpegOpts JPEG编码选项
+// 返回: error 渲染、编码、写入或取消错误
+func RenderJPEGContext(ctx context.Context, w io.Writer, scene *Scene, width, height int, renderOpts RenderOptions, jpegOpts JPEGEncodeOptions) error {
+	if w == nil || width <= 0 || height <= 0 {
+		return ErrInvalid
+	}
+	region := image.Rect(0, 0, width, height)
+	if renderOpts.Region != nil {
+		region = region.Intersect(*renderOpts.Region)
+	}
+	if region.Empty() {
+		return ErrInvalid
+	}
+	enc, err := NewJPEGStreamEncoder(w, region.Dx(), region.Dy(), jpegOpts)
+	if err != nil {
+		return err
+	}
+	err = RenderBands(ctx, scene, width, height, renderOpts, func(_ image.Rectangle, band *Surface) error {
+		return enc.WriteSurfaceBand(ctx, band)
+	})
+	if err != nil {
+		_ = enc.Close()
+		return err
+	}
+	return enc.Close()
+}
+
 // Render 实现Engine Interface，通过展平命令流、包围盒Tile Binning与多核Worker完成渲染
 // 入参: ctx 取消Context, scene 不可变场景, dst 目标表面, opts 渲染选项
 // 返回: error 渲染或取消错误
@@ -238,11 +821,10 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		target = &cp
 	}
 	fullRegion := region == image.Rect(0, 0, dst.Width, dst.Height)
-	applyEmptyBackground := func() {
-		if opts.Background == nil {
+	applyEmptyBackground := func(hasBg bool, bgEnc Color) {
+		if !hasBg {
 			return
 		}
-		bgEnc := encodeColorForSpace(*opts.Background, target.Space)
 		clearSurfaceRegionEncoded(target, region, bgEnc)
 		if fullRegion {
 			dst.Opaque = colorOpaqueForFormat(bgEnc, target.Format)
@@ -250,44 +832,14 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 			dst.Opaque = false
 		}
 	}
-	if scene == nil || scene.Empty() {
-		applyEmptyBackground()
-		return nil
-	}
-	rootMat := normalizeMatrix(opts.Transform)
-	tol := opts.Tolerance
-	if tol <= 0 {
-		tol = 0.25
-	}
-	workers := opts.Workers
-	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
-	}
-	ops := make([]compiledOp, 0, len(scene.ops))
-	var strokeJobs []strokeCompileJob
-	patCache := make(map[patternCacheKey]compiledPattern)
-	if err := compileSceneOps(b, scene, rootMat, tol, 0, 0, target, opts.HDRPeakNits, patCache, &ops, &strokeJobs); err != nil {
+	frame, err := prepareRenderFrame(b, scene, region, target.Format, target.Space, opts, false)
+	if err != nil {
 		return err
 	}
-	ops = foldSingleOpBlendLayers(ops, strokeJobs)
-	if len(strokeJobs) > 0 {
-		if err := runStrokeJobs(b, ops, strokeJobs, workers); err != nil {
-			return err
-		}
-	}
-	if len(ops) == 0 {
-		applyEmptyBackground()
+	defer frame.release()
+	if len(frame.ops) == 0 {
+		applyEmptyBackground(frame.hasBg, frame.bgEncoded)
 		return nil
-	}
-	regionBounds := Rect{
-		Min: Point{X: float64(region.Min.X), Y: float64(region.Min.Y)},
-		Max: Point{X: float64(region.Max.X), Y: float64(region.Max.Y)},
-	}
-	computeLayerBounds(ops, regionBounds)
-	for i := range ops {
-		if ops[i].op == opDrawImage {
-			ops[i].imgPlan = compileAxisAlignedImagePlan(&ops[i], region)
-		}
 	}
 	prevOpaque := dst.Opaque
 	updateDstOpaque := func() {
@@ -295,55 +847,46 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 			dst.Opaque = true
 			return
 		}
-		if !opsPreserveOpaque(ops) {
+		if !opsPreserveOpaque(frame.ops) {
 			dst.Opaque = false
 			return
 		}
 		if fullRegion {
-			bgOpaque := false
-			if opts.Background != nil {
-				bgOpaque = colorOpaqueForFormat(encodeColorForSpace(*opts.Background, target.Space), target.Format)
-			} else {
-				bgOpaque = prevOpaque
+			bgOpaque := prevOpaque
+			if frame.hasBg {
+				bgOpaque = colorOpaqueForFormat(frame.bgEncoded, target.Format)
 			}
-			dst.Opaque = bgOpaque || opsHasFullOpaqueCover(ops, region, target, opts.HDRPeakNits)
+			dst.Opaque = bgOpaque || opsHasFullOpaqueCover(frame.ops, region, target.Format, target.Space, opts.HDRPeakNits)
 			return
 		}
-		if opts.Background != nil && !colorOpaqueForFormat(encodeColorForSpace(*opts.Background, target.Space), target.Format) && !opsHasFullOpaqueCover(ops, region, target, opts.HDRPeakNits) {
+		if frame.hasBg && !colorOpaqueForFormat(frame.bgEncoded, target.Format) && !opsHasFullOpaqueCover(frame.ops, region, target.Format, target.Space, opts.HDRPeakNits) {
 			dst.Opaque = false
 		}
 	}
-	hasGlobalFilter := false
-	for i := range ops {
-		if ops[i].op == opPushLayer && (!isPointFilter(ops[i].layer.Filter) || !isPointFilter(ops[i].layer.BackdropFilter)) {
-			hasGlobalFilter = true
-			break
+	if frame.hasGlobalFilter || (region.Dx() <= tileSize && region.Dy() <= tileSize) {
+		if frame.hasBg {
+			clearSurfaceRegionEncoded(target, region, frame.bgEncoded)
 		}
-	}
-	if hasGlobalFilter || (region.Dx() <= tileSize && region.Dy() <= tileSize) {
-		if opts.Background != nil {
-			clearSurfaceRegion(target, region, *opts.Background)
-		}
-		if err := renderTile(b, ops, []tileOpSpan{{start: 0, end: len(ops)}}, target, region, opts); err != nil {
+		ws := acquireTileWorkspace()
+		err := renderTile(b, ws, frame.ops, []tileOpSpan{{start: 0, end: len(frame.ops)}}, target, image.Point{}, region, opts)
+		releaseTileWorkspace(ws)
+		if err != nil {
 			return err
 		}
 		updateDstOpaque()
 		return nil
 	}
-	cols := (region.Dx() + tileSize - 1) / tileSize
-	rows := (region.Dy() + tileSize - 1) / tileSize
-	totalTiles := cols * rows
-	bins, coverStart := binTileOps(ops, region, cols, rows, target, opts.HDRPeakNits)
-	hasBg := opts.Background != nil
-	var bgEncoded Color
-	if hasBg {
-		bgEncoded = encodeColorForSpace(*opts.Background, target.Space)
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
 	}
+	cols := frame.cols
+	totalTiles := cols * frame.rows
 	var tileIndices []int
-	if !hasBg {
+	if !frame.hasBg {
 		tileIndices = make([]int, 0, totalTiles)
-		for i := range bins {
-			if len(bins[i]) > 0 {
+		for i := range frame.bins {
+			if len(frame.bins[i]) > 0 {
 				tileIndices = append(tileIndices, i)
 			}
 		}
@@ -353,30 +896,32 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		}
 	}
 	taskCount := totalTiles
-	if !hasBg {
+	if !frame.hasBg {
 		taskCount = len(tileIndices)
 	}
 	if workers > taskCount {
 		workers = taskCount
 	}
-	execTile := func(ti int) error {
+	execTile := func(ws *tileWorkspace, ti int) error {
 		tx, ty := ti%cols, ti/cols
 		tileRect := makeTileRect(region, tx, ty)
-		if hasBg && coverStart[ti] < 0 {
-			clearSurfaceRegionEncoded(target, tileRect, bgEncoded)
+		if frame.hasBg && frame.coverStart[ti] < 0 {
+			clearSurfaceRegionEncoded(target, tileRect, frame.bgEncoded)
 		}
-		if len(bins[ti]) == 0 {
+		if len(frame.bins[ti]) == 0 {
 			return nil
 		}
-		return renderTile(b, ops, bins[ti], target, tileRect, opts)
+		return renderTile(b, ws, frame.ops, frame.bins[ti], target, image.Point{}, tileRect, opts)
 	}
 	if workers <= 1 {
+		ws := acquireTileWorkspace()
+		defer releaseTileWorkspace(ws)
 		for k := range taskCount {
 			ti := k
-			if !hasBg {
+			if !frame.hasBg {
 				ti = tileIndices[k]
 			}
-			if err := execTile(ti); err != nil {
+			if err := execTile(ws, ti); err != nil {
 				return err
 			}
 		}
@@ -391,16 +936,18 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	for range workers {
 		go func() {
 			defer wg.Done()
+			ws := acquireTileWorkspace()
+			defer releaseTileWorkspace(ws)
 			for {
 				idx := int(nextTask.Add(1) - 1)
 				if idx >= taskCount || b.checkContext() != nil {
 					return
 				}
 				ti := idx
-				if !hasBg {
+				if !frame.hasBg {
 					ti = tileIndices[idx]
 				}
-				if err := execTile(ti); err != nil {
+				if err := execTile(ws, ti); err != nil {
 					errOnce.Do(func() { firstErr = err })
 					return
 				}
@@ -416,6 +963,83 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	}
 	updateDstOpaque()
 	return nil
+}
+
+// prepareRenderFrame 编译展平场景、并发展开描边、计算图层包围盒与按需生成128x128瓦片分桶
+// 入参: b 预算跟踪器, scene 不可变场景, region 渲染视口, format 目标像素格式, space 目标色彩空间, opts 渲染选项, forceBins 是否强制执行瓦片分桶
+// 返回: preparedRenderFrame 帧级只读渲染数据, error 编译或取消错误
+func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format PixelFormat, space ColorSpace, opts RenderOptions, forceBins bool) (preparedRenderFrame, error) {
+	var frame preparedRenderFrame
+	if opts.Background != nil {
+		frame.hasBg = true
+		frame.bgEncoded = encodeColorForSpace(*opts.Background, space)
+	}
+	if scene == nil || scene.Empty() {
+		return frame, nil
+	}
+	rootMat := normalizeMatrix(opts.Transform)
+	tol := opts.Tolerance
+	if tol <= 0 {
+		tol = 0.25
+	}
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	glyphCache := opts.GlyphCache
+	if glyphCache == nil {
+		glyphCache = DefaultGlyphCache()
+	}
+	ops := make([]compiledOp, 0, len(scene.ops))
+	var strokeJobs []strokeCompileJob
+	patCache := make(map[patternCacheKey]compiledPattern)
+	if err := compileSceneOps(b, scene, rootMat, tol, 0, 0, format, space, opts.HDRPeakNits, glyphCache, patCache, &ops, &strokeJobs); err != nil {
+		return frame, err
+	}
+	ops = foldSingleOpBlendLayers(ops, strokeJobs)
+	if len(strokeJobs) > 0 {
+		if err := runStrokeJobs(b, ops, strokeJobs, workers); err != nil {
+			return frame, err
+		}
+	}
+	if len(ops) == 0 {
+		return frame, nil
+	}
+	regionBounds := Rect{
+		Min: Point{X: float64(region.Min.X), Y: float64(region.Min.Y)},
+		Max: Point{X: float64(region.Max.X), Y: float64(region.Max.Y)},
+	}
+	computeLayerBounds(ops, regionBounds)
+	for i := range ops {
+		if ops[i].op == opDrawImage {
+			ops[i].imgPlan = compileAxisAlignedImagePlan(&ops[i], region)
+		}
+	}
+	hasGlobalFilter := false
+	for i := range ops {
+		if ops[i].op == opPushLayer && (!isPointFilter(ops[i].layer.Filter) || !isPointFilter(ops[i].layer.BackdropFilter)) {
+			hasGlobalFilter = true
+			break
+		}
+	}
+	frame.ops = ops
+	frame.hasGlobalFilter = hasGlobalFilter
+	if !hasGlobalFilter && (forceBins || region.Dx() > tileSize || region.Dy() > tileSize) {
+		frame.cols = (region.Dx() + tileSize - 1) / tileSize
+		frame.rows = (region.Dy() + tileSize - 1) / tileSize
+		frame.bins, frame.coverStart = binTileOps(ops, region, frame.cols, frame.rows, format, space, opts.HDRPeakNits)
+	}
+	return frame, nil
+}
+
+// release 归还帧级命令流中预编译图像计划自有的池化mipmap表面
+func (f *preparedRenderFrame) release() {
+	for i := range f.ops {
+		if f.ops[i].imgPlan != nil {
+			f.ops[i].imgPlan.release()
+			f.ops[i].imgPlan = nil
+		}
+	}
 }
 
 // foldSingleOpBlendLayers 将仅包裹单个图元且仅含混合模式的图层折叠为单图元直绘，消除多余离屏分配
@@ -463,7 +1087,7 @@ func isSingleOpBlendLayer(ops []compiledOp, i int) bool {
 		return false
 	}
 	childOp := ops[i+1].op
-	if (childOp != opFill && childOp != opDrawImage && childOp != opDrawMask) || ops[i+1].blend != BlendNormal {
+	if (childOp != opFill && childOp != opDrawImage && childOp != opDrawMask && (childOp != opDrawGlyphRun || len(ops[i+1].glyphs) > 1)) || ops[i+1].blend != BlendNormal {
 		return false
 	}
 	l := ops[i].layer
@@ -610,7 +1234,7 @@ func opsPreserveOpaque(ops []compiledOp) bool {
 	for i := range ops {
 		cmd := &ops[i]
 		switch cmd.op {
-		case opFill, opDrawImage, opDrawMask:
+		case opFill, opDrawImage, opDrawMask, opDrawGlyphRun:
 			if !blendPreservesOpaque(cmd.blend) {
 				return false
 			}
@@ -624,9 +1248,9 @@ func opsPreserveOpaque(ops []compiledOp) bool {
 }
 
 // opCoversTileOpaque 判断单条根层命令是否无裁剪、BlendNormal且全不透明地严格覆盖目标瓦片
-// 入参: cmd 顶层命令, tileRect 瓦片像素矩形, target 目标表面, hdrPeakNits HDR峰值亮度
+// 入参: cmd 顶层命令, tileRect 瓦片像素矩形, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度
 // 返回: bool 是否严格覆盖整瓦片
-func opCoversTileOpaque(cmd *compiledOp, tileRect image.Rectangle, target *Surface, hdrPeakNits float64) bool {
+func opCoversTileOpaque(cmd *compiledOp, tileRect image.Rectangle, format PixelFormat, space ColorSpace, hdrPeakNits float64) bool {
 	if cmd.blend != BlendNormal {
 		return false
 	}
@@ -638,7 +1262,7 @@ func opCoversTileOpaque(cmd *compiledOp, tileRect image.Rectangle, target *Surfa
 		if hdrPeakNits > 0 {
 			col = ToneMapHDR(col, hdrPeakNits)
 		}
-		if !colorOpaqueForFormat(encodeColorForSpace(col, target.Space), target.Format) {
+		if !colorOpaqueForFormat(encodeColorForSpace(col, space), format) {
 			return false
 		}
 		r := cmd.solidRect
@@ -654,9 +1278,9 @@ func opCoversTileOpaque(cmd *compiledOp, tileRect image.Rectangle, target *Surfa
 }
 
 // opsHasFullOpaqueCover 判断顶层命令流是否存在严格覆盖整视口的不透明遮挡命令
-// 入参: ops 命令列表, region 渲染视口, target 目标表面, hdrPeakNits HDR峰值亮度
+// 入参: ops 命令列表, region 渲染视口, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度
 // 返回: bool 是否存在全视口不透明覆盖
-func opsHasFullOpaqueCover(ops []compiledOp, region image.Rectangle, target *Surface, hdrPeakNits float64) bool {
+func opsHasFullOpaqueCover(ops []compiledOp, region image.Rectangle, format PixelFormat, space ColorSpace, hdrPeakNits float64) bool {
 	for i := 0; i < len(ops); i++ {
 		if ops[i].op == opPushLayer {
 			if ops[i].pairIdx > i {
@@ -666,7 +1290,7 @@ func opsHasFullOpaqueCover(ops []compiledOp, region image.Rectangle, target *Sur
 			}
 			continue
 		}
-		if opCoversTileOpaque(&ops[i], region, target, hdrPeakNits) {
+		if opCoversTileOpaque(&ops[i], region, format, space, hdrPeakNits) {
 			return true
 		}
 	}
@@ -674,9 +1298,9 @@ func opsHasFullOpaqueCover(ops []compiledOp, region image.Rectangle, target *Sur
 }
 
 // binTileOps 使用两遍平铺分配将顶层图元与顶层图层子树按像素包围盒保序分桶，并追踪瓦片级不透明遮挡剔除起点
-// 入参: ops 已编译命令列表, region 渲染视口矩形, cols 瓦片列数, rows 瓦片行数, target 目标表面, hdrPeakNits HDR峰值亮度
+// 入参: ops 已编译命令列表, region 渲染视口矩形, cols 瓦片列数, rows 瓦片行数, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度
 // 返回: [][]tileOpSpan 各瓦片命中的保序命令区间列表, []int 各瓦片不透明遮挡起始命令索引（未命中为-1）
-func binTileOps(ops []compiledOp, region image.Rectangle, cols, rows int, target *Surface, hdrPeakNits float64) ([][]tileOpSpan, []int) {
+func binTileOps(ops []compiledOp, region image.Rectangle, cols, rows int, format PixelFormat, space ColorSpace, hdrPeakNits float64) ([][]tileOpSpan, []int) {
 	type topItem struct {
 		start, end         int
 		tx0, ty0, tx1, ty1 int
@@ -708,7 +1332,7 @@ func binTileOps(ops []compiledOp, region image.Rectangle, cols, rows int, target
 				if hdrPeakNits > 0 {
 					col = ToneMapHDR(col, hdrPeakNits)
 				}
-				opaqueCand = colorOpaqueForFormat(encodeColorForSpace(col, target.Space), target.Format)
+				opaqueCand = colorOpaqueForFormat(encodeColorForSpace(col, space), format)
 			} else if ops[i].op == opDrawImage && ops[i].surface != nil && ops[i].surface.Opaque && ops[i].opacity == 1 && ops[i].filter != FilterBicubic && ops[i].imgPlan != nil {
 				opaqueCand = true
 			}
@@ -806,14 +1430,14 @@ func makeTileRect(region image.Rectangle, tx, ty int) image.Rectangle {
 	return image.Rect(x0, y0, x1, y1)
 }
 
-// compileSceneOps 递归展平嵌套Scene并收集待并发轮廓展开的Stroke任务，同时校验图层深度限额并预编译网格、底纹与渐变LUT资源
-// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 子场景嵌套深度, layerDepth 当前图层嵌套深度, target 目标表面, hdrPeakNits HDR峰值亮度, patCache 帧内底纹缓存, out 输出切片指针, jobs 待展开描边任务列表指针
+// compileSceneOps 递归展平嵌套Scene并收集待并发轮廓展开的Stroke任务，同时校验图层深度限额并预编译网格、底纹、字形位图、软蒙版LUT与渐变LUT资源
+// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 子场景嵌套深度, layerDepth 当前图层嵌套深度, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度, glyphCache 字形缓存, patCache 帧内底纹缓存, out 输出切片指针, jobs 待展开描边任务列表指针
 // 返回: error 预算或取消错误
-func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, layerDepth int, target *Surface, hdrPeakNits float64, patCache map[patternCacheKey]compiledPattern, out *[]compiledOp, jobs *[]strokeCompileJob) error {
+func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, layerDepth int, format PixelFormat, space ColorSpace, hdrPeakNits float64, glyphCache *GlyphCache, patCache map[patternCacheKey]compiledPattern, out *[]compiledOp, jobs *[]strokeCompileJob) error {
 	if b.limits.MaxLayers > 0 && (depth > b.limits.MaxLayers || layerDepth > b.limits.MaxLayers) {
 		return ErrLimit
 	}
-	fastGrad := target.Format == PixelRGBA8Premul && target.Space.IsSRGB()
+	fastGrad := format == PixelRGBA8Premul && space.IsSRGB()
 	for i, op := range s.ops {
 		if i&63 == 0 {
 			if err := b.checkContext(); err != nil {
@@ -924,6 +1548,10 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, 
 			}
 			inv, hasInv := m.Invert()
 			paintInv, hasPaintInv := preparePaintMatrix(paint, m)
+			if collapsed, ok := collapseSubpixelPattern(paint, patSurf, patTile, paintInv, hasPaintInv); ok {
+				paint, patSurf = collapsed, nil
+			}
+			gradLUT, gradBgPx, gradHasBg, gradOpaque := compileGradientLUT(paint, fastGrad, hdrPeakNits)
 			bounds := c.dst.Transform(m).Expand(1, 1)
 			*out = append(*out, compiledOp{
 				op:          opDrawMask,
@@ -933,6 +1561,10 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, 
 				dstRect:     c.dst,
 				paint:       paint,
 				mesh:        compileMeshBVH(paint, m, tol),
+				gradLUT:     gradLUT,
+				gradBgPx:    gradBgPx,
+				gradHasBg:   gradHasBg,
+				gradOpaque:  gradOpaque,
 				patternSurf: patSurf,
 				patternTile: patTile,
 				matrix:      m,
@@ -942,6 +1574,14 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, 
 				hasInv:      hasInv,
 				filter:      c.filter,
 			})
+		case opDrawGlyphRun:
+			c := s.glyphCmds[idx]
+			run := &s.glyphRuns[c.runIdx]
+			m := parentMat.Mul(s.matrices[c.matIdx])
+			paint := s.paints[c.paintIdx]
+			if err := compileGlyphRunOp(b, run, m, paint, tol, fastGrad, hdrPeakNits, glyphCache, patCache, out); err != nil {
+				return err
+			}
 		case opDrawScene:
 			c := s.subCmds[idx]
 			sub := s.subScenes[c.sceneIdx]
@@ -951,12 +1591,12 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, 
 					return ErrLimit
 				}
 				*out = append(*out, compiledOp{op: opPushLayer, matrix: m, layer: LayerSpec{Opacity: new(c.opacity), Isolated: true}})
-				if err := compileSceneOps(b, sub, m, tol, depth+1, layerDepth+1, target, hdrPeakNits, patCache, out, jobs); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, layerDepth+1, format, space, hdrPeakNits, glyphCache, patCache, out, jobs); err != nil {
 					return err
 				}
 				*out = append(*out, compiledOp{op: opPopLayer})
 			} else {
-				if err := compileSceneOps(b, sub, m, tol, depth+1, layerDepth, target, hdrPeakNits, patCache, out, jobs); err != nil {
+				if err := compileSceneOps(b, sub, m, tol, depth+1, layerDepth, format, space, hdrPeakNits, glyphCache, patCache, out, jobs); err != nil {
 					return err
 				}
 			}
@@ -968,13 +1608,191 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, 
 			c := s.layerCmds[idx]
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			spec := s.layers[c.layerIdx]
-			*out = append(*out, compiledOp{op: opPushLayer, matrix: m, layer: spec})
+			*out = append(*out, compiledOp{op: opPushLayer, matrix: m, layer: spec, maskLUT: compileSoftMaskLUT(spec.Mask)})
 		case opPopLayer:
 			if layerDepth > 0 {
 				layerDepth--
 			}
 			*out = append(*out, compiledOp{op: opPopLayer})
 		}
+	}
+	return nil
+}
+
+// compileGlyphRunOp 将定位字形运行编译为子像素Alpha8位图贴图指令，对非纯色、透视或超大字号自动保序回退精确矢量路径
+// 入参: b 预算跟踪器, run 字形运行指针, m 设备矩阵, paint 着色器, tol 容差, fastGrad 是否为sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, cache 字形缓存, patCache 帧内底纹缓存, out 输出命令列表指针
+// 返回: error 预算或底纹编译错误
+func compileGlyphRunOp(b *budget, run *GlyphRun, m Matrix, paint Paint, tol float64, fastGrad bool, hdrPeakNits float64, cache *GlyphCache, patCache map[patternCacheKey]compiledPattern, out *[]compiledOp) error {
+	if run == nil || len(run.Glyphs) == 0 {
+		return nil
+	}
+	canCache := fastGrad && paint.Kind == PaintSolid && run.FontID != 0 && cache != nil && m.IsAffine() && run.FontMatrix.IsAffine()
+	var qm00, qm01, qm10, qm11 int32
+	var linMat Matrix
+	if canCache {
+		linMat = m.Mul(run.FontMatrix)
+		var qok bool
+		qm00, qm01, qm10, qm11, qok = quantizeGlyphLinear2x2(linMat)
+		if !qok {
+			canCache = false
+		}
+	}
+	if !canCache {
+		return expandGlyphRunToFills(b, run, m, paint, tol, fastGrad, hdrPeakNits, patCache, out)
+	}
+	compiled := make([]compiledGlyph, 0, len(run.Glyphs))
+	minX, minY := math.MaxInt, math.MaxInt
+	maxX, maxY := math.MinInt, math.MinInt
+	flushBatch := func() {
+		if len(compiled) == 0 {
+			return
+		}
+		pb := image.Rect(minX, minY, maxX, maxY)
+		*out = append(*out, compiledOp{
+			op:       opDrawGlyphRun,
+			bounds:   Rect{Min: Point{X: float64(minX), Y: float64(minY)}, Max: Point{X: float64(maxX), Y: float64(maxY)}},
+			pxBounds: pb,
+			paint:    paint,
+			matrix:   m,
+			glyphs:   compiled,
+			glyphRun: run,
+		})
+		compiled = nil
+		minX, minY = math.MaxInt, math.MaxInt
+		maxX, maxY = math.MinInt, math.MinInt
+	}
+	f2, f5 := run.FontMatrix[2], run.FontMatrix[5]
+	m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
+	for i, g := range run.Glyphs {
+		if i&63 == 0 {
+			if err := b.checkContext(); err != nil {
+				return err
+			}
+		}
+		gxLocal := g.X + f2
+		gyLocal := g.Y + f5
+		tx := m0*gxLocal + m1*gyLocal + m2
+		ty := m3*gxLocal + m4*gyLocal + m5
+		ix, iy, subXY, ok := splitGlyphSubpixel(tx, ty)
+		if !ok {
+			continue
+		}
+		key := glyphCacheKey{
+			fontID: run.FontID,
+			gid:    g.GID,
+			flags:  run.Flags,
+			qm00:   qm00,
+			qm01:   qm01,
+			qm10:   qm10,
+			qm11:   qm11,
+			subXY:  subXY,
+			rule:   run.Rule,
+		}
+		bm, cached := cache.lookupOrRasterize(key, linMat, subXY, run.Rule, tol, run.Outline)
+		if !cached {
+			flushBatch()
+			if run.Outline != nil {
+				if p, pok := run.Outline(g.GID); pok && !p.Empty() {
+					gm := m.Mul(Translate(g.X, g.Y)).Mul(run.FontMatrix)
+					bounds := p.Bounds().Transform(gm).Expand(1, 1)
+					solidRect, isRect := pathRectTransformed(p, gm)
+					*out = append(*out, compiledOp{
+						op:        opFill,
+						bounds:    bounds,
+						pxBounds:  rectToPixelBounds(bounds),
+						path:      p,
+						rule:      run.Rule,
+						paint:     paint,
+						matrix:    gm,
+						solidRect: solidRect,
+						isRect:    isRect,
+					})
+				}
+			}
+			continue
+		}
+		if bm == nil || bm.width <= 0 || bm.height <= 0 {
+			continue
+		}
+		bx0 := ix + bm.offsetX
+		by0 := iy + bm.offsetY
+		bx1 := bx0 + bm.width
+		by1 := by0 + bm.height
+		if bx0 < minX {
+			minX = bx0
+		}
+		if by0 < minY {
+			minY = by0
+		}
+		if bx1 > maxX {
+			maxX = bx1
+		}
+		if by1 > maxY {
+			maxY = by1
+		}
+		compiled = append(compiled, compiledGlyph{gx: ix, gy: iy, bm: bm})
+	}
+	flushBatch()
+	return nil
+}
+
+// expandGlyphRunToFills 将无法走Alpha8位图缓存的字形运行展开为共享着色器资源的精确矢量填充命令
+// 入参: b 预算跟踪器, run 字形运行指针, m 设备矩阵, paint 着色器, tol 容差, fastGrad 是否为sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, patCache 帧内底纹缓存, out 输出命令列表指针
+// 返回: error 预算或底纹编译错误
+func expandGlyphRunToFills(b *budget, run *GlyphRun, m Matrix, paint Paint, tol float64, fastGrad bool, hdrPeakNits float64, patCache map[patternCacheKey]compiledPattern, out *[]compiledOp) error {
+	if run == nil || run.Outline == nil || len(run.Glyphs) == 0 {
+		return nil
+	}
+	patSurf, patTile, err := compilePatternSurface(b, paint, m, patCache)
+	if err != nil {
+		return err
+	}
+	paintInv, hasPaintInv := preparePaintMatrix(paint, m)
+	if collapsed, ok := collapseSubpixelPattern(paint, patSurf, patTile, paintInv, hasPaintInv); ok {
+		paint, patSurf = collapsed, nil
+	}
+	gradLUT, gradBgPx, gradHasBg, gradOpaque := compileGradientLUT(paint, fastGrad, hdrPeakNits)
+	mesh := compileMeshBVH(paint, m, tol)
+	pathCache := make(map[uint32]Path, min(len(run.Glyphs), 64))
+	for i, g := range run.Glyphs {
+		if i&63 == 0 {
+			if err := b.checkContext(); err != nil {
+				return err
+			}
+		}
+		p, seen := pathCache[g.GID]
+		if !seen {
+			if gp, ok := run.Outline(g.GID); ok {
+				p = gp
+			}
+			pathCache[g.GID] = p
+		}
+		if p.Empty() {
+			continue
+		}
+		gm := m.Mul(Translate(g.X, g.Y)).Mul(run.FontMatrix)
+		bounds := p.Bounds().Transform(gm).Expand(1, 1)
+		solidRect, isRect := pathRectTransformed(p, gm)
+		*out = append(*out, compiledOp{
+			op:          opFill,
+			bounds:      bounds,
+			pxBounds:    rectToPixelBounds(bounds),
+			path:        p,
+			rule:        run.Rule,
+			paint:       paint,
+			mesh:        mesh,
+			gradLUT:     gradLUT,
+			gradBgPx:    gradBgPx,
+			gradHasBg:   gradHasBg,
+			gradOpaque:  gradOpaque,
+			patternSurf: patSurf,
+			patternTile: patTile,
+			matrix:      gm,
+			paintInv:    paintInv,
+			hasPaintInv: hasPaintInv,
+			solidRect:   solidRect,
+			isRect:      isRect,
+		})
 	}
 	return nil
 }
@@ -1035,7 +1853,7 @@ func computeLayerBounds(ops []compiledOp, regionBounds Rect) {
 					}
 				}
 			}
-		case opFill, opDrawImage, opDrawMask:
+		case opFill, opDrawImage, opDrawMask, opDrawGlyphRun:
 			if len(stack) > 0 {
 				top := &stack[len(stack)-1]
 				if ops[i].blend != BlendNormal {
@@ -1059,43 +1877,33 @@ func computeLayerBounds(ops []compiledOp, regionBounds Rect) {
 	}
 }
 
-// renderTile 在单个瓦片矩形内顺序执行命中的命令区间并处理嵌套图层合成
-// 入参: b 预算跟踪器, ops 已展平命令列表, spans 该瓦片命中的命令区间列表, dst 目标表面, tileRect 瓦片像素矩形, opts 渲染选项
+// renderTile 在单个瓦片矩形内顺序执行命中的命令区间并处理嵌套图层合成、8槽软蒙版LRU与工作区缓冲复用
+// 入参: b 预算跟踪器, ws 瓦片工作区, ops 已展平命令列表, spans 该瓦片命中的命令区间列表, dst 目标表面, dstOrigin 目标表面设备原点, tileRect 瓦片像素矩形, opts 渲染选项
 // 返回: error 渲染或取消错误
-func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, tileRect image.Rectangle, opts RenderOptions) error {
+func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, spans []tileOpSpan, dst *Surface, dstOrigin image.Point, tileRect image.Rectangle, opts RenderOptions) error {
 	if tileRect.Empty() || len(spans) == 0 {
 		return nil
 	}
-	ras := acquireRasterizer(tileRect)
-	defer releaseRasterizer(ras)
+	ras := ws.ras
 	tol := opts.Tolerance
 	if tol <= 0 {
 		tol = 0.25
 	}
 	curTarget := dst
-	curOrigin := image.Point{}
+	curOrigin := dstOrigin
 	curClip := tileRect
 	var curMask []byte
 	var curKnockout *knockoutState
 	var curNonIso *nonIsolatedGroup
 	var curTracker *shapeTracker
-	var stack []tileLayerState
-	var cachedMask *SoftMask
-	var cachedMaskMat Matrix
-	var cachedMaskRect image.Rectangle
-	var cachedMaskSurf *Surface
-	var cachedMaskBuf *tileRGBABuf
-	var cachedMaskMem int64
+	stack := ws.layerStack[:0]
 	defer func() {
-		if cachedMaskBuf != nil {
-			tileRGBAPool.Put(cachedMaskBuf)
-		}
-		if cachedMaskMem > 0 {
-			b.releaseMemory(cachedMaskMem)
-		}
+		ws.clearSoftMasks(b)
 		for i := len(stack) - 1; i >= 0; i-- {
-			releaseLayerBuffers(b, &stack[i])
+			releaseLayerBuffers(b, ws, &stack[i])
 		}
+		clear(stack)
+		ws.layerStack = stack[:0]
 	}()
 	step := 0
 	for _, sp := range spans {
@@ -1117,6 +1925,7 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 				}
 				st := tileLayerState{
 					spec:            cmd.layer,
+					maskLUT:         cmd.maskLUT,
 					matrix:          cmd.matrix,
 					clipRect:        curClip,
 					prevMask:        curMask,
@@ -1146,9 +1955,9 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 						if rectBounds, isRect := pathAxisAlignedPixelRect(cmd.layer.Clip, cmd.matrix); isRect {
 							curClip = curClip.Intersect(rectBounds)
 						} else {
-							maskBuf, maskPoolBuf, maskBytes, err := allocTileMask(b, tileRect)
+							maskBuf, maskPoolBuf, maskBytes, err := allocTileMask(b, ws, tileRect)
 							if err != nil {
-								releaseLayerBuffers(b, &st)
+								releaseLayerBuffers(b, ws, &st)
 								return err
 							}
 							st.ownMaskBuf = maskPoolBuf
@@ -1156,7 +1965,7 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 							ras.reset(curClip)
 							ras.addPath(cmd.layer.Clip, cmd.matrix, tol)
 							if err := b.addEdges(int64(ras.cellCount())); err != nil {
-								releaseLayerBuffers(b, &st)
+								releaseLayerBuffers(b, ws, &st)
 								return err
 							}
 							tw := tileRect.Dx()
@@ -1184,7 +1993,7 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 					}
 				}
 				if curClip.Empty() {
-					releaseLayerBuffers(b, &st)
+					releaseLayerBuffers(b, ws, &st)
 					curClip = st.clipRect
 					curMask = st.prevMask
 					if cmd.pairIdx > i {
@@ -1203,26 +2012,35 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 					if !isPointFilter(cmd.layer.Filter) || cmd.layer.BackdropFilter != nil {
 						offRect = tileRect
 					}
-					off, buf, offBytes, err := allocTileOffscreen(b, offRect, dst.Format, dst.Space)
+					off, buf, offBytes, err := allocTileOffscreen(b, ws, offRect, dst.Format, dst.Space)
 					if err != nil {
-						releaseLayerBuffers(b, &st)
+						releaseLayerBuffers(b, ws, &st)
 						return err
 					}
 					st.memBytes += offBytes
 					st.offscreen = off
 					st.offRect = offRect
 					st.ownOffBuf = buf
+					offN := offRect.Dx() * offRect.Dy()
 					if cmd.layer.Knockout {
-						ks := &knockoutState{
-							isolated: cmd.layer.Isolated,
-							origin:   offRect.Min,
-							width:    offRect.Dx(),
-							shape:    make([]float32, offRect.Dx()*offRect.Dy()),
+						shapeSlice, shapeBuf, shapeBytes, serr := allocTileFloat(b, ws, offN)
+						if serr != nil {
+							releaseLayerBuffers(b, ws, &st)
+							return serr
+						}
+						st.memBytes += shapeBytes
+						st.ownKnockoutBuf = shapeBuf
+						var ks *knockoutState
+						if shapeBuf != nil {
+							ks = &shapeBuf.knockout
+							*ks = knockoutState{isolated: cmd.layer.Isolated, origin: offRect.Min, width: offRect.Dx(), shape: shapeSlice}
+						} else {
+							ks = &knockoutState{isolated: cmd.layer.Isolated, origin: offRect.Min, width: offRect.Dx(), shape: shapeSlice}
 						}
 						if !cmd.layer.Isolated {
-							back, backBuf, backBytes, berr := allocTileOffscreen(b, offRect, dst.Format, dst.Space)
+							back, backBuf, backBytes, berr := allocTileOffscreen(b, ws, offRect, dst.Format, dst.Space)
 							if berr != nil {
-								releaseLayerBuffers(b, &st)
+								releaseLayerBuffers(b, ws, &st)
 								return berr
 							}
 							st.memBytes += backBytes
@@ -1236,39 +2054,65 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 						curNonIso = nil
 						curTracker = nil
 					} else if cmd.needsBackdrop {
-						back, backBuf, backBytes, berr := allocTileOffscreen(b, offRect, dst.Format, dst.Space)
+						back, backBuf, backBytes, berr := allocTileOffscreen(b, ws, offRect, dst.Format, dst.Space)
 						if berr != nil {
-							releaseLayerBuffers(b, &st)
+							releaseLayerBuffers(b, ws, &st)
 							return berr
 						}
 						st.memBytes += backBytes
 						st.ownBackBuf = backBuf
 						copySurfaceRegion(back, st.prevTarget, offRect, st.prevOrigin)
 						copySurfaceRegion(off, back, image.Rect(0, 0, off.Width, off.Height), image.Point{})
-						ng := &nonIsolatedGroup{
-							origin:   offRect.Min,
-							width:    offRect.Dx(),
-							backdrop: back,
-						}
+						var ng *nonIsolatedGroup
 						if cmd.layer.Blend != BlendNormal || (curNonIso != nil && len(curNonIso.alpha) > 0) {
-							ng.alpha = make([]float32, offRect.Dx()*offRect.Dy())
+							alphaSlice, alphaBuf, alphaBytes, aerr := allocTileFloat(b, ws, offN)
+							if aerr != nil {
+								releaseLayerBuffers(b, ws, &st)
+								return aerr
+							}
+							st.memBytes += alphaBytes
+							st.ownAlphaBuf = alphaBuf
+							if alphaBuf != nil {
+								ng = &alphaBuf.nonIso
+								*ng = nonIsolatedGroup{origin: offRect.Min, width: offRect.Dx(), backdrop: back, alpha: alphaSlice}
+							} else {
+								ng = &nonIsolatedGroup{origin: offRect.Min, width: offRect.Dx(), backdrop: back, alpha: alphaSlice}
+							}
+						} else {
+							ng = &nonIsolatedGroup{origin: offRect.Min, width: offRect.Dx(), backdrop: back}
 						}
 						st.nonIsolated = ng
 						if curKnockout != nil || curTracker != nil {
-							st.tracker = &shapeTracker{
-								origin: offRect.Min,
-								width:  offRect.Dx(),
-								shape:  make([]float32, offRect.Dx()*offRect.Dy()),
+							trSlice, trBuf, trBytes, terr := allocTileFloat(b, ws, offN)
+							if terr != nil {
+								releaseLayerBuffers(b, ws, &st)
+								return terr
+							}
+							st.memBytes += trBytes
+							st.ownTrackerBuf = trBuf
+							if trBuf != nil {
+								st.tracker = &trBuf.tracker
+								*st.tracker = shapeTracker{origin: offRect.Min, width: offRect.Dx(), shape: trSlice}
+							} else {
+								st.tracker = &shapeTracker{origin: offRect.Min, width: offRect.Dx(), shape: trSlice}
 							}
 							curTracker = st.tracker
 						}
 						curKnockout = nil
 						curNonIso = ng
 					} else if curKnockout != nil || curTracker != nil {
-						st.tracker = &shapeTracker{
-							origin: offRect.Min,
-							width:  offRect.Dx(),
-							shape:  make([]float32, offRect.Dx()*offRect.Dy()),
+						trSlice, trBuf, trBytes, terr := allocTileFloat(b, ws, offN)
+						if terr != nil {
+							releaseLayerBuffers(b, ws, &st)
+							return terr
+						}
+						st.memBytes += trBytes
+						st.ownTrackerBuf = trBuf
+						if trBuf != nil {
+							st.tracker = &trBuf.tracker
+							*st.tracker = shapeTracker{origin: offRect.Min, width: offRect.Dx(), shape: trSlice}
+						} else {
+							st.tracker = &shapeTracker{origin: offRect.Min, width: offRect.Dx(), shape: trSlice}
 						}
 						curKnockout = nil
 						curNonIso = nil
@@ -1292,7 +2136,7 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 					if st.spec.Filter != nil {
 						filtered, err := st.spec.Filter.Apply(b.ctx, src)
 						if err != nil {
-							releaseLayerBuffers(b, &st)
+							releaseLayerBuffers(b, ws, &st)
 							return err
 						}
 						if filtered != nil {
@@ -1300,42 +2144,22 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 						}
 					}
 					var softMask *Surface
-					var maskLUT *[256]uint8
+					maskLUT := st.maskLUT
 					if st.spec.Mask != nil {
-						sameMask := cachedMaskSurf != nil && cachedMask != nil && cachedMaskMat == st.matrix && cachedMaskRect == st.offRect &&
-							cachedMask.Scene == st.spec.Mask.Scene && cachedMask.Surface == st.spec.Mask.Surface &&
-							cachedMask.Bounds == st.spec.Mask.Bounds && cachedMask.Matrix == st.spec.Mask.Matrix &&
-							cachedMask.Backdrop == st.spec.Mask.Backdrop
-						if sameMask {
-							softMask = cachedMaskSurf
+						var err error
+						softMask, err = ws.lookupSoftMask(b, st.spec.Mask, st.matrix, st.offRect)
+						if err != nil {
+							releaseLayerBuffers(b, ws, &st)
+							return err
+						}
+						if maskLUT == nil && st.spec.Mask.Transfer != nil {
 							maskLUT = compileSoftMaskLUT(st.spec.Mask)
-						} else {
-							if cachedMaskBuf != nil {
-								tileRGBAPool.Put(cachedMaskBuf)
-								cachedMaskBuf = nil
-							}
-							if cachedMaskMem > 0 {
-								b.releaseMemory(cachedMaskMem)
-								cachedMaskMem = 0
-							}
-							cachedMask, cachedMaskSurf = nil, nil
-							var err error
-							softMask, cachedMaskBuf, cachedMaskMem, err = renderSoftMask(b, st.spec.Mask, st.matrix, st.offRect)
-							if err != nil {
-								releaseLayerBuffers(b, &st)
-								return err
-							}
-							maskLUT = compileSoftMaskLUT(st.spec.Mask)
-							cachedMask = st.spec.Mask
-							cachedMaskMat = st.matrix
-							cachedMaskRect = st.offRect
-							cachedMaskSurf = softMask
 						}
 					}
 					maskOrigin := st.offRect.Min
 					if st.spec.BackdropFilter != nil {
 						if err := applyBackdropFilter(b, st.spec.BackdropFilter, st.prevTarget, st.prevOrigin, st.offRect, tileRect, curClip, softMask, maskOrigin, st.spec.Mask, maskLUT, st.layerMask); err != nil {
-							releaseLayerBuffers(b, &st)
+							releaseLayerBuffers(b, ws, &st)
 							return err
 						}
 					}
@@ -1385,7 +2209,7 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 				curKnockout = st.prevKnockout
 				curNonIso = st.prevNonIsolated
 				curTracker = st.prevTracker
-				releaseLayerBuffers(b, &st)
+				releaseLayerBuffers(b, ws, &st)
 			case opFill:
 				drawClip := curClip.Intersect(cmd.pxBounds)
 				if drawClip.Empty() {
@@ -1404,6 +2228,12 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 					return err
 				}
 				fillRasterSpans(ras, cmd, curTarget, curOrigin, tileRect, curMask, curKnockout, curNonIso, curTracker, opts)
+			case opDrawGlyphRun:
+				drawClip := curClip.Intersect(cmd.pxBounds)
+				if drawClip.Empty() {
+					continue
+				}
+				drawCompiledGlyphRun(cmd, curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curNonIso, curTracker, opts)
 			case opDrawImage:
 				if !cmd.hasInv || cmd.surface == nil {
 					continue
@@ -1428,11 +2258,88 @@ func renderTile(b *budget, ops []compiledOp, spans []tileOpSpan, dst *Surface, t
 	return nil
 }
 
+// drawCompiledGlyphRun 将已缓存的字形Alpha8位图序列贴图合成至当前目标表面，并兼容挖空与非隔离透明组
+// 入参: cmd 编译后的字形运行指令, target 目标表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态, ng 可选非隔离透明组, tr 可选形状跟踪器, opts 渲染选项
+func drawCompiledGlyphRun(cmd *compiledOp, target *Surface, origin image.Point, tileRect, drawClip image.Rectangle, clipMask []byte, ks *knockoutState, ng *nonIsolatedGroup, tr *shapeTracker, opts RenderOptions) {
+	col := cmd.paint.Color
+	if opts.HDRPeakNits > 0 && target.Format != PixelRGBA32FPremul {
+		col = ToneMapHDR(col, opts.HDRPeakNits)
+	}
+	blend := cmd.blend
+	trackAlpha := ng != nil && len(ng.alpha) > 0
+	if ks == nil && tr == nil && !trackAlpha && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
+		px := col.ToRGBA8()
+		if px.A == 0 && blend == BlendNormal {
+			return
+		}
+		for _, g := range cmd.glyphs {
+			bm := g.bm
+			x0 := g.gx + bm.offsetX
+			y0 := g.gy + bm.offsetY
+			if x0 >= drawClip.Max.X || y0 >= drawClip.Max.Y || x0+bm.width <= drawClip.Min.X || y0+bm.height <= drawClip.Min.Y {
+				continue
+			}
+			blitGlyphAlpha8RGBA8(target, origin, tileRect, drawClip, clipMask, g.gx, g.gy, bm, px, blend)
+		}
+		return
+	}
+	pm := col.Premul()
+	if pm.A <= 0 && ks == nil && tr == nil && blend == BlendNormal {
+		return
+	}
+	tw := tileRect.Dx()
+	const inv255 = float32(1.0 / 255.0)
+	for _, g := range cmd.glyphs {
+		bm := g.bm
+		x0 := g.gx + bm.offsetX
+		y0 := g.gy + bm.offsetY
+		draw := image.Rect(x0, y0, x0+bm.width, y0+bm.height).Intersect(drawClip)
+		if draw.Empty() {
+			continue
+		}
+		for y := draw.Min.Y; y < draw.Max.Y; y++ {
+			dy := y - origin.Y
+			aRow := bm.alpha[(y-y0)*bm.width:]
+			mRow := (y - tileRect.Min.Y) * tw
+			for x := draw.Min.X; x < draw.Max.X; x++ {
+				a := aRow[x-x0]
+				if a == 0 {
+					continue
+				}
+				if clipMask != nil {
+					mc := clipMask[mRow+(x-tileRect.Min.X)]
+					if mc == 0 {
+						continue
+					}
+					a = uint8(div255(uint32(a) * uint32(mc)))
+					if a == 0 {
+						continue
+					}
+				}
+				if ks != nil {
+					writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, SRGB(), float32(a)*inv255, blend)
+					continue
+				}
+				if tr != nil {
+					tr.record(x, y, float32(a)*inv255)
+				}
+				if pm.A <= 0 && blend == BlendNormal {
+					continue
+				}
+				if trackAlpha && pm.A > 0 {
+					ng.recordAlpha(x, y, pm.A*float32(a)*inv255)
+				}
+				writeBlendedPremulPixelInSpace(target, x-origin.X, dy, pm, SRGB(), a, blend)
+			}
+		}
+	}
+}
+
 // rectCoverage256 计算单条轴对齐矩形亚像素宽高覆盖乘积对应的8位抗锯齿覆盖率
 // 入参: hCov 垂直亚像素覆盖[0..256], wCov 水平亚像素覆盖[0..256]
 // 返回: uint8 8位抗锯齿覆盖率[0..255]
 func rectCoverage256(hCov, wCov int32) uint8 {
-	cov := (hCov * wCov) >> aaShift
+	cov := (hCov*wCov + (1 << (aaShift - 1))) >> aaShift
 	if cov >= 256 {
 		return 255
 	}
@@ -1576,16 +2483,20 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 		}
 		return
 	}
-	paintInv, hasPaintInv := cmd.paintInv, cmd.hasPaintInv
-	patternSurf, patternTile := cmd.patternSurf, cmd.patternTile
 	toneMap := opts.HDRPeakNits > 0 && target.Format != PixelRGBA32FPremul
+	pe := initPaintSpanEval(cmd, toneMap, opts.HDRPeakNits)
+	if !pe.valid && ks == nil && tr == nil && blend == BlendNormal {
+		return
+	}
 	const inv255 = float32(1.0 / 255.0)
 	ras.sweepBatch(cmd.rule, func(spans []aaSpan) {
 		for _, sp := range spans {
 			y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
 			dy := y - origin.Y
 			mRow := (y - tileRect.Min.Y) * tw
+			row := pe.beginRow(y, x0)
 			for x := x0; x < x1; x++ {
+				curX, curY, curTX, curTY := row.advance()
 				c := cov
 				if clipMask != nil {
 					mc := clipMask[mRow+(x-tileRect.Min.X)]
@@ -1597,15 +2508,10 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 						continue
 					}
 				}
-				pt := Point{X: float64(x) + 0.5, Y: float64(y) + 0.5}
-				col, srcSpace, ok := evalPaintAt(cmd.paint, cmd.mesh, pt, paintInv, hasPaintInv, patternSurf, patternTile)
+				pm, srcSpace, ok := pe.evalPremul(x, y, curX, curY, curTX, curTY)
 				if ks != nil {
-					var pm Color
-					if ok && col.A > 0 {
-						if toneMap {
-							col = ToneMapHDR(col, opts.HDRPeakNits)
-						}
-						pm = col.Premul()
+					if !ok {
+						pm = Transparent
 					}
 					writeKnockoutPremulPixel(ks, target, x-origin.X, dy, pm, srcSpace, float32(c)*inv255, blend)
 					continue
@@ -1613,16 +2519,13 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 				if tr != nil {
 					tr.record(x, y, float32(c)*inv255)
 				}
-				if !ok || (col.A <= 0 && blend == BlendNormal) {
+				if !ok || (pm.A <= 0 && blend == BlendNormal) {
 					continue
 				}
-				if trackAlpha && col.A > 0 {
-					ng.recordAlpha(x, y, col.A*float32(c)*inv255)
+				if trackAlpha && pm.A > 0 {
+					ng.recordAlpha(x, y, pm.A*float32(c)*inv255)
 				}
-				if toneMap {
-					col = ToneMapHDR(col, opts.HDRPeakNits)
-				}
-				writeBlendedPixelInSpace(target, x-origin.X, dy, col, srcSpace, c, blend)
+				writeBlendedPremulPixelInSpace(target, x-origin.X, dy, pm, srcSpace, c, blend)
 			}
 		}
 	})
@@ -2109,89 +3012,330 @@ func compileMeshBVH(paint Paint, mat Matrix, tol float64) *meshBVH {
 	return buildMeshBVH(paint.Mesh, localTol)
 }
 
-// evalPaintAt 在设备像素中心处计算任意着色器的非预乘浮点颜色及其源色彩空间
-// 入参: paint 着色器, mesh 预编译网格加速结构, devPt 设备坐标, paintInv 逆变换矩阵, hasInv 是否可逆, patSurf 预渲染底纹表面, patTile 底纹框
-// 返回: Color 非预乘颜色, ColorSpace 源色彩空间, bool 是否命中有效着色区域
-func evalPaintAt(paint Paint, mesh *meshBVH, devPt Point, paintInv Matrix, hasInv bool, patSurf *Surface, patTile Rect) (Color, ColorSpace, bool) {
-	switch paint.Kind {
+// initPaintSpanEval 在进入扫描行循环前一次性预计算着色器仿射参数、采样尺度、底纹周期步长与预乘纯色
+// 入参: cmd 编译后的渲染命令, toneMap 是否需要HDR色调映射, hdrPeakNits HDR峰值亮度
+// 返回: paintSpanEval Span级着色器求值器
+func initPaintSpanEval(cmd *compiledOp, toneMap bool, hdrPeakNits float64) paintSpanEval {
+	e := paintSpanEval{
+		kind:        cmd.paint.Kind,
+		paint:       cmd.paint,
+		mesh:        cmd.mesh,
+		paintInv:    cmd.paintInv,
+		toneMap:     toneMap,
+		hdrPeakNits: hdrPeakNits,
+	}
+	if cmd.hasPaintInv {
+		e.affine = cmd.paintInv.IsAffine()
+		e.m0, e.m1, e.m2 = cmd.paintInv[0], cmd.paintInv[1], cmd.paintInv[2]
+		e.m3, e.m4, e.m5 = cmd.paintInv[3], cmd.paintInv[4], cmd.paintInv[5]
+	}
+	switch e.kind {
 	case PaintSolid:
-		return paint.Color, SRGB(), paint.Color.A > 0
+		col := e.paint.Color
+		if toneMap {
+			col = ToneMapHDR(col, hdrPeakNits)
+		}
+		e.solidPremul = col.Premul()
+		e.valid = col.A > 0
 	case PaintLinear, PaintRadial, PaintSweep:
-		if !hasInv {
-			return Transparent, SRGB(), false
-		}
-		col, ok := sampleGradientAt(paint.Kind, paint.Gradient, paintInv.TransformPoint(devPt))
-		return col, SRGB(), ok
+		e.valid = cmd.hasPaintInv && e.paint.Gradient != nil
 	case PaintMesh:
-		if !hasInv || mesh == nil {
-			return Transparent, SRGB(), false
-		}
-		col, ok := mesh.sample(paintInv.TransformPoint(devPt))
-		return col, SRGB(), ok
+		e.valid = cmd.hasPaintInv && e.mesh != nil
 	case PaintImage:
-		if !hasInv || paint.Image == nil || paint.Image.Surface == nil {
-			return Transparent, SRGB(), false
+		if cmd.hasPaintInv && e.paint.Image != nil && e.paint.Image.Surface != nil {
+			e.valid = true
+			e.scaleX = math.Hypot(e.m0, e.m3)
+			e.scaleY = math.Hypot(e.m1, e.m4)
+			e.imgOpacity = e.paint.Image.Opacity
+			if e.paint.Image.AlphaMask {
+				mc := e.paint.Image.MaskColor
+				if toneMap {
+					mc = ToneMapHDR(mc, hdrPeakNits)
+				}
+				e.imgMaskCol = mc
+			}
 		}
-		lp := paintInv.TransformPoint(devPt)
-		sx := math.Hypot(paintInv[0], paintInv[3])
-		sy := math.Hypot(paintInv[1], paintInv[4])
-		pm := sampleSurfacePremul(paint.Image.Surface, lp.X, lp.Y, paint.Image.Filter, paint.Image.Spread, sx, sy)
-		if paint.Image.AlphaMask {
-			a := pm.A * paint.Image.Opacity * paint.Image.MaskColor.A
-			return Color{R: paint.Image.MaskColor.R, G: paint.Image.MaskColor.G, B: paint.Image.MaskColor.B, A: a}, SRGB(), a > 0
-		}
-		if pm.A <= 1e-6 {
-			return Transparent, SRGB(), false
-		}
-		invA := 1 / pm.A
-		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A * paint.Image.Opacity}, paint.Image.Surface.Space, true
 	case PaintPattern:
-		if !hasInv || patSurf == nil || paint.Pattern == nil {
-			return Transparent, SRGB(), false
+		if cmd.hasPaintInv && cmd.patternSurf != nil && e.paint.Pattern != nil {
+			tile := cmd.patternTile
+			xStep := e.paint.Pattern.XStep
+			if xStep <= DefaultEpsilon {
+				xStep = tile.Width()
+			}
+			yStep := e.paint.Pattern.YStep
+			if yStep <= DefaultEpsilon {
+				yStep = tile.Height()
+			}
+			if xStep > DefaultEpsilon && yStep > DefaultEpsilon && tile.Width() > DefaultEpsilon && tile.Height() > DefaultEpsilon {
+				e.valid = true
+				e.patSurf = cmd.patternSurf
+				e.patTile = tile
+				e.xStep = xStep
+				e.yStep = yStep
+				e.patUScale = float64(cmd.patternSurf.Width) / tile.Width()
+				e.patVScale = float64(cmd.patternSurf.Height) / tile.Height()
+				e.patSpread = SpreadNone
+				if math.Abs(xStep-tile.Width()) <= DefaultEpsilon && math.Abs(yStep-tile.Height()) <= DefaultEpsilon {
+					e.patSpread = SpreadRepeat
+				}
+				e.scaleX = math.Hypot(e.m0, e.m3) * e.patUScale
+				e.scaleY = math.Hypot(e.m1, e.m4) * e.patVScale
+				if e.affine {
+					e.patStepX = math.Mod(e.m0, xStep)
+					e.patStepY = math.Mod(e.m3, yStep)
+				}
+			}
 		}
-		lp := paintInv.TransformPoint(devPt)
-		xStep := paint.Pattern.XStep
-		if xStep <= DefaultEpsilon {
-			xStep = patTile.Width()
-		}
-		yStep := paint.Pattern.YStep
-		if yStep <= DefaultEpsilon {
-			yStep = patTile.Height()
-		}
-		if xStep <= DefaultEpsilon || yStep <= DefaultEpsilon {
-			return Transparent, SRGB(), false
-		}
-		tx := math.Mod(lp.X-patTile.Min.X, xStep)
+	case PaintShader:
+		e.valid = cmd.hasPaintInv && e.paint.Shader != nil && e.paint.Shader.Sample != nil
+	}
+	return e
+}
+
+// beginRow 初始化单条扫描行在起点(x0,y)处的仿射坐标与底纹周期回绕状态
+// 入参: y 扫描行设备Y坐标, x0 起始设备X坐标
+// 返回: paintRowState 行级步进状态
+func (e *paintSpanEval) beginRow(y, x0 int) paintRowState {
+	if !e.valid || !e.affine || e.kind == PaintSolid {
+		return paintRowState{}
+	}
+	px0 := float64(x0) + 0.5
+	py := float64(y) + 0.5
+	lx := e.m0*px0 + e.m1*py + e.m2
+	ly := e.m3*px0 + e.m4*py + e.m5
+	if e.kind == PaintPattern {
+		tx := math.Mod(lx-e.patTile.Min.X, e.xStep)
 		if tx < 0 {
-			tx += xStep
+			tx += e.xStep
 		}
-		ty := math.Mod(lp.Y-patTile.Min.Y, yStep)
+		ty := math.Mod(ly-e.patTile.Min.Y, e.yStep)
 		if ty < 0 {
-			ty += yStep
+			ty += e.yStep
 		}
-		u := tx / patTile.Width() * float64(patSurf.Width)
-		v := ty / patTile.Height() * float64(patSurf.Height)
-		spread := SpreadNone
-		if math.Abs(xStep-patTile.Width()) <= DefaultEpsilon && math.Abs(yStep-patTile.Height()) <= DefaultEpsilon {
-			spread = SpreadRepeat
+		return paintRowState{
+			lx:        lx,
+			ly:        ly,
+			dx:        e.m0,
+			dy:        e.m3,
+			tx:        tx,
+			ty:        ty,
+			stepX:     e.patStepX,
+			stepY:     e.patStepY,
+			xStep:     e.xStep,
+			yStep:     e.yStep,
+			isPattern: true,
 		}
-		sx := math.Hypot(paintInv[0], paintInv[3]) * (float64(patSurf.Width) / patTile.Width())
-		sy := math.Hypot(paintInv[1], paintInv[4]) * (float64(patSurf.Height) / patTile.Height())
-		pm := sampleSurfacePremul(patSurf, u, v, paint.Pattern.Filter, spread, sx, sy)
+	}
+	return paintRowState{
+		lx:         lx,
+		ly:         ly,
+		dx:         e.m0,
+		dy:         e.m3,
+		stepAffine: true,
+	}
+}
+
+// advance 返回当前像素预计算坐标并将行游标推进一像素，底纹模式采用无除法增量回绕
+// 返回: float64 当前局部X, float64 当前局部Y, float64 当前底纹周期X, float64 当前底纹周期Y
+func (r *paintRowState) advance() (float64, float64, float64, float64) {
+	if r.isPattern {
+		tx, ty := r.tx, r.ty
+		ntx := tx + r.stepX
+		if ntx >= r.xStep {
+			ntx -= r.xStep
+		} else if ntx < 0 {
+			ntx += r.xStep
+		}
+		nty := ty + r.stepY
+		if nty >= r.yStep {
+			nty -= r.yStep
+		} else if nty < 0 {
+			nty += r.yStep
+		}
+		r.tx, r.ty = ntx, nty
+		return 0, 0, tx, ty
+	}
+	if r.stepAffine {
+		lx, ly := r.lx, r.ly
+		r.lx += r.dx
+		r.ly += r.dy
+		return lx, ly, 0, 0
+	}
+	return 0, 0, 0, 0
+}
+
+// applyPremulToneMap 对预乘浮点颜色安全执行HDR色调映射并返回预乘结果
+// 入参: pm 预乘颜色, hdrPeakNits HDR峰值亮度
+// 返回: Color 色调映射后的预乘颜色
+func applyPremulToneMap(pm Color, hdrPeakNits float64) Color {
+	if pm.A <= 1e-6 {
+		return Transparent
+	}
+	invA := 1 / pm.A
+	return ToneMapHDR(Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A}, hdrPeakNits).Premul()
+}
+
+// evalPremul 在当前像素位置计算着色器的预乘浮点颜色与源色彩空间，消除Image与Pattern反预乘往返开销
+// 入参: x 设备X, y 设备Y, curX 预推进局部X, curY 预推进局部Y, curTX 预推进底纹X, curTY 预推进底纹Y
+// 返回: Color 预乘颜色, ColorSpace 源色彩空间, bool 是否命中有效着色区域
+func (e *paintSpanEval) evalPremul(x, y int, curX, curY, curTX, curTY float64) (Color, ColorSpace, bool) {
+	if !e.valid {
+		return Transparent, SRGB(), false
+	}
+	switch e.kind {
+	case PaintSolid:
+		return e.solidPremul, SRGB(), true
+	case PaintLinear, PaintRadial, PaintSweep:
+		var lp Point
+		if e.affine {
+			lp = Point{X: curX, Y: curY}
+		} else {
+			lp = e.paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: float64(y) + 0.5})
+		}
+		col, ok := sampleGradientAt(e.kind, e.paint.Gradient, lp)
+		if !ok {
+			return Transparent, SRGB(), false
+		}
+		if e.toneMap {
+			col = ToneMapHDR(col, e.hdrPeakNits)
+		}
+		return col.Premul(), SRGB(), true
+	case PaintMesh:
+		var lp Point
+		if e.affine {
+			lp = Point{X: curX, Y: curY}
+		} else {
+			lp = e.paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: float64(y) + 0.5})
+		}
+		col, ok := e.mesh.sample(lp)
+		if !ok {
+			return Transparent, SRGB(), false
+		}
+		if e.toneMap {
+			col = ToneMapHDR(col, e.hdrPeakNits)
+		}
+		return col.Premul(), SRGB(), true
+	case PaintImage:
+		var u, v float64
+		if e.affine {
+			u, v = curX, curY
+		} else {
+			lp := e.paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: float64(y) + 0.5})
+			u, v = lp.X, lp.Y
+		}
+		img := e.paint.Image
+		pm := sampleSurfacePremul(img.Surface, u, v, img.Filter, img.Spread, e.scaleX, e.scaleY)
+		if img.AlphaMask {
+			a := pm.A * e.imgOpacity * e.imgMaskCol.A
+			if a <= 0 {
+				return Transparent, SRGB(), false
+			}
+			return Color{R: e.imgMaskCol.R * a, G: e.imgMaskCol.G * a, B: e.imgMaskCol.B * a, A: a}, SRGB(), true
+		}
 		if pm.A <= 1e-6 {
 			return Transparent, SRGB(), false
 		}
-		invA := 1 / pm.A
-		return Color{R: pm.R * invA, G: pm.G * invA, B: pm.B * invA, A: pm.A}, patSurf.Space, true
-	case PaintShader:
-		if !hasInv || paint.Shader == nil || paint.Shader.Sample == nil {
+		if e.imgOpacity < 1 {
+			pm.R *= e.imgOpacity
+			pm.G *= e.imgOpacity
+			pm.B *= e.imgOpacity
+			pm.A *= e.imgOpacity
+		}
+		if e.toneMap {
+			pm = applyPremulToneMap(pm, e.hdrPeakNits)
+		}
+		return pm, img.Surface.Space, true
+	case PaintPattern:
+		var tx, ty float64
+		if e.affine {
+			tx, ty = curTX, curTY
+		} else {
+			lp := e.paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: float64(y) + 0.5})
+			tx = math.Mod(lp.X-e.patTile.Min.X, e.xStep)
+			if tx < 0 {
+				tx += e.xStep
+			}
+			ty = math.Mod(lp.Y-e.patTile.Min.Y, e.yStep)
+			if ty < 0 {
+				ty += e.yStep
+			}
+		}
+		pm := sampleSurfacePremul(e.patSurf, tx*e.patUScale, ty*e.patVScale, e.paint.Pattern.Filter, e.patSpread, e.scaleX, e.scaleY)
+		if pm.A <= 1e-6 {
 			return Transparent, SRGB(), false
 		}
-		c := paint.Shader.Sample(paintInv.TransformPoint(devPt))
-		return c, SRGB(), c.A > 0
+		if e.toneMap {
+			pm = applyPremulToneMap(pm, e.hdrPeakNits)
+		}
+		return pm, e.patSurf.Space, true
+	case PaintShader:
+		var lp Point
+		if e.affine {
+			lp = Point{X: curX, Y: curY}
+		} else {
+			lp = e.paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: float64(y) + 0.5})
+		}
+		c := e.paint.Shader.Sample(lp)
+		if c.A <= 0 {
+			return Transparent, SRGB(), false
+		}
+		if e.toneMap {
+			c = ToneMapHDR(c, e.hdrPeakNits)
+		}
+		return c.Premul(), SRGB(), true
 	default:
 		return Transparent, SRGB(), false
 	}
+}
+
+// evalGradientLUTAt 在渐变局部坐标点处从预编译1024级预乘RGBA8查找表求值打包像素
+// 入参: kind 渐变类型, g 渐变规格, lut 1024级预乘查找表, bgPx 打包背景像素, hasBg 是否有背景色, lp 渐变局部坐标
+// 返回: uint32 打包预乘RGBA8像素, bool 是否命中有效像素
+func evalGradientLUTAt(kind PaintKind, g *GradientSpec, lut *[1024]uint32, bgPx uint32, hasBg bool, lp Point) (uint32, bool) {
+	const lutMax = 1023
+	var t float64
+	ok := true
+	switch kind {
+	case PaintLinear:
+		d := g.End.Sub(g.Start)
+		lenSq := d.LenSq()
+		if lenSq > 1e-18 {
+			t = lp.Sub(g.Start).Dot(d) / lenSq
+		}
+	case PaintRadial:
+		t, ok = solveTwoCircleRadial(g.Start, g.R0, g.End, g.R1, lp, g.ExtendStart, g.ExtendEnd)
+	case PaintSweep:
+		span := g.EndAngle - g.StartAngle
+		if math.Abs(span) <= 1e-12 {
+			ok = false
+		} else {
+			const twoPi = 2 * math.Pi
+			startAng := math.Mod(g.StartAngle, twoPi)
+			if startAng < 0 {
+				startAng += twoPi
+			}
+			ang := math.Atan2(lp.Y-g.Start.Y, lp.X-g.Start.X) - startAng
+			for ang < 0 {
+				ang += twoPi
+			}
+			for ang >= twoPi {
+				ang -= twoPi
+			}
+			t = ang / span
+		}
+	default:
+		return 0, false
+	}
+	if ok {
+		if mapped, mok := applySpread(t, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd); mok {
+			idx := min(max(int(mapped*float64(lutMax)+0.5), 0), lutMax)
+			return lut[idx], true
+		}
+	}
+	if hasBg {
+		return bgPx, true
+	}
+	return 0, false
 }
 
 // compilePatternSurface 在场景编译阶段按各向异性缩放预光栅化底纹瓷砖（支持重叠平铺周期合并与帧内去重缓存）
@@ -2546,7 +3690,7 @@ func drawTransformedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 	}
 }
 
-// drawTransformedMask 将Alpha掩码着色并合成至目标表面，轴对齐纯色Alpha8优先走可分离快路径
+// drawTransformedMask 将Alpha掩码着色并合成至目标表面，轴对齐纯色Alpha8优先走可分离快路径，渐变着色接入预编译LUT查表
 // 入参: cmd 掩码指令, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 裁剪掩码, ks 可选挖空状态, ng 可选非隔离透明组, tr 可选形状跟踪器, opts 渲染选项
 func drawTransformedMask(cmd *compiledOp, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, ks *knockoutState, ng *nonIsolatedGroup, tr *shapeTracker, opts RenderOptions) {
 	mask := cmd.surface
@@ -2564,19 +3708,100 @@ func drawTransformedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 	if ks == nil && tr == nil && !trackAlpha && solid && drawAxisAlignedMask(cmd, target, origin, tileRect, clipRect, clipMask, solidCol) {
 		return
 	}
-	paintInv, hasPaintInv := cmd.paintInv, cmd.hasPaintInv
-	patternSurf, patternTile := cmd.patternSurf, cmd.patternTile
 	sxToPix := float64(mask.Width) / dstW
 	syToPix := float64(mask.Height) / dstH
 	scaleX := math.Hypot(cmd.invMatrix[0], cmd.invMatrix[3]) * sxToPix
 	scaleY := math.Hypot(cmd.invMatrix[1], cmd.invMatrix[4]) * syToPix
 	tw := tileRect.Dx()
 	blend := cmd.blend
+	maskAffine := cmd.invMatrix.IsAffine()
+	mm0, mm1, mm2, mm3, mm4, mm5 := cmd.invMatrix[0], cmd.invMatrix[1], cmd.invMatrix[2], cmd.invMatrix[3], cmd.invMatrix[4], cmd.invMatrix[5]
+	dux := mm0 * sxToPix
+	dvx := mm3 * syToPix
+	maskWf, maskHf := float64(mask.Width), float64(mask.Height)
+	if ks == nil && tr == nil && !trackAlpha && cmd.gradLUT != nil && cmd.hasPaintInv && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
+		pAffine := cmd.paintInv.IsAffine()
+		pm0, pm1, pm2, pm3, pm4, pm5 := cmd.paintInv[0], cmd.paintInv[1], cmd.paintInv[2], cmd.paintInv[3], cmd.paintInv[4], cmd.paintInv[5]
+		normalBlend := blend == BlendNormal
+		for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+			dy := y - origin.Y
+			dRow := target.Data[dy*target.Stride:]
+			mRow := (y - tileRect.Min.Y) * tw
+			py := float64(y) + 0.5
+			px0 := float64(clipRect.Min.X) + 0.5
+			mu := (mm0*px0 + mm1*py + mm2 - cmd.dstRect.Min.X) * sxToPix
+			mv := (mm3*px0 + mm4*py + mm5 - cmd.dstRect.Min.Y) * syToPix
+			plx := pm0*px0 + pm1*py + pm2
+			ply := pm3*px0 + pm4*py + pm5
+			for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+				curU, curV := mu, mv
+				mu += dux
+				mv += dvx
+				curPLX, curPLY := plx, ply
+				plx += pm0
+				ply += pm3
+				cov := uint8(255)
+				if clipMask != nil {
+					cov = clipMask[mRow+(x-tileRect.Min.X)]
+					if cov == 0 {
+						continue
+					}
+				}
+				if !maskAffine {
+					lp := cmd.invMatrix.TransformPoint(Point{X: float64(x) + 0.5, Y: py})
+					curU = (lp.X - cmd.dstRect.Min.X) * sxToPix
+					curV = (lp.Y - cmd.dstRect.Min.Y) * syToPix
+				}
+				if curU < 0 || curU > maskWf || curV < 0 || curV > maskHf {
+					continue
+				}
+				mpm := sampleSurfacePremul(mask, curU, curV, cmd.filter, SpreadPad, scaleX, scaleY)
+				mAlpha := clampByte(float64(mpm.A) * float64(cov))
+				if mAlpha == 0 {
+					continue
+				}
+				var gp Point
+				if pAffine {
+					gp = Point{X: curPLX, Y: curPLY}
+				} else {
+					gp = cmd.paintInv.TransformPoint(Point{X: float64(x) + 0.5, Y: py})
+				}
+				px, ok := evalGradientLUTAt(cmd.paint.Kind, cmd.paint.Gradient, cmd.gradLUT, cmd.gradBgPx, cmd.gradHasBg, gp)
+				if !ok {
+					continue
+				}
+				a := uint8(px >> 24)
+				if a == 0 && normalBlend {
+					continue
+				}
+				off := (x - origin.X) * 4
+				if normalBlend && mAlpha == 255 && a == 255 {
+					binary.LittleEndian.PutUint32(dRow[off:], px)
+				} else {
+					blendPixelRGBA8(dRow[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, mAlpha, blend)
+				}
+			}
+		}
+		return
+	}
+	pe := initPaintSpanEval(cmd, toneMap, opts.HDRPeakNits)
+	if !pe.valid && ks == nil && tr == nil && blend == BlendNormal {
+		return
+	}
 	const inv255 = float32(1.0 / 255.0)
 	for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
 		dy := y - origin.Y
 		mRow := (y - tileRect.Min.Y) * tw
+		py := float64(y) + 0.5
+		px0 := float64(clipRect.Min.X) + 0.5
+		mu := (mm0*px0 + mm1*py + mm2 - cmd.dstRect.Min.X) * sxToPix
+		mv := (mm3*px0 + mm4*py + mm5 - cmd.dstRect.Min.Y) * syToPix
+		row := pe.beginRow(y, clipRect.Min.X)
 		for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+			curU, curV := mu, mv
+			mu += dux
+			mv += dvx
+			curX, curY, curTX, curTY := row.advance()
 			cov := uint8(255)
 			if clipMask != nil {
 				cov = clipMask[mRow+(x-tileRect.Min.X)]
@@ -2584,31 +3809,23 @@ func drawTransformedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 					continue
 				}
 			}
-			devPt := Point{X: float64(x) + 0.5, Y: float64(y) + 0.5}
-			lp := cmd.invMatrix.TransformPoint(devPt)
-			if lp.X < cmd.dstRect.Min.X || lp.X > cmd.dstRect.Max.X || lp.Y < cmd.dstRect.Min.Y || lp.Y > cmd.dstRect.Max.Y {
+			if !maskAffine {
+				lp := cmd.invMatrix.TransformPoint(Point{X: float64(x) + 0.5, Y: py})
+				curU = (lp.X - cmd.dstRect.Min.X) * sxToPix
+				curV = (lp.Y - cmd.dstRect.Min.Y) * syToPix
+			}
+			if curU < 0 || curU > maskWf || curV < 0 || curV > maskHf {
 				continue
 			}
-			u := (lp.X - cmd.dstRect.Min.X) * sxToPix
-			v := (lp.Y - cmd.dstRect.Min.Y) * syToPix
-			pm := sampleSurfacePremul(mask, u, v, cmd.filter, SpreadPad, scaleX, scaleY)
-			mAlpha := clampByte(float64(pm.A) * float64(cov))
+			mpm := sampleSurfacePremul(mask, curU, curV, cmd.filter, SpreadPad, scaleX, scaleY)
+			mAlpha := clampByte(float64(mpm.A) * float64(cov))
 			if mAlpha == 0 {
 				continue
 			}
-			col := solidCol
-			srcSpace := SRGB()
-			ok := true
-			if !solid {
-				col, srcSpace, ok = evalPaintAt(cmd.paint, cmd.mesh, devPt, paintInv, hasPaintInv, patternSurf, patternTile)
-				if ok && toneMap {
-					col = ToneMapHDR(col, opts.HDRPeakNits)
-				}
-			}
+			cpm, srcSpace, ok := pe.evalPremul(x, y, curX, curY, curTX, curTY)
 			if ks != nil {
-				var cpm Color
-				if ok && col.A > 0 {
-					cpm = col.Premul()
+				if !ok {
+					cpm = Transparent
 				}
 				writeKnockoutPremulPixel(ks, target, x-origin.X, dy, cpm, srcSpace, float32(mAlpha)*inv255, blend)
 				continue
@@ -2616,27 +3833,15 @@ func drawTransformedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 			if tr != nil {
 				tr.record(x, y, float32(mAlpha)*inv255)
 			}
-			if !ok || (col.A <= 0 && blend == BlendNormal) {
+			if !ok || (cpm.A <= 0 && blend == BlendNormal) {
 				continue
 			}
-			if trackAlpha && col.A > 0 {
-				ng.recordAlpha(x, y, col.A*float32(mAlpha)*inv255)
+			if trackAlpha && cpm.A > 0 {
+				ng.recordAlpha(x, y, cpm.A*float32(mAlpha)*inv255)
 			}
-			writeBlendedPixelInSpace(target, x-origin.X, dy, col, srcSpace, mAlpha, blend)
+			writeBlendedPremulPixelInSpace(target, x-origin.X, dy, cpm, srcSpace, mAlpha, blend)
 		}
 	}
-}
-
-// writeBlendedPixelInSpace 将指定源色彩空间的非预乘浮点颜色与覆盖率合成至目标表面
-// 入参: dst 目标表面, x X坐标, y Y坐标, c 非预乘颜色, srcSpace 源色彩空间, cov 覆盖率, mode 混合模式
-func writeBlendedPixelInSpace(dst *Surface, x, y int, c Color, srcSpace ColorSpace, cov uint8, mode BlendMode) {
-	if dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() && (srcSpace.IsSRGB() || srcSpace.IsLinear()) && mode == BlendNormal {
-		px := c.ToRGBA8()
-		o := y*dst.Stride + x*4
-		blendPixelRGBA8(dst.Data[o:], px.R, px.G, px.B, px.A, cov, BlendNormal)
-		return
-	}
-	writeBlendedPremulPixelInSpace(dst, x, y, c.Premul(), srcSpace, cov, mode)
 }
 
 // writeBlendedPremulPixelInSpace 将指定源色彩空间的预乘浮点颜色与覆盖率合成至任意目标表面
@@ -2800,13 +4005,144 @@ func fillSolid32Span(dst []byte, px uint32, count int) {
 	}
 }
 
-// allocTileMask 从复用池或按需分配与瓦片同尺寸的Alpha8裁剪掩码缓冲
-// 入参: b 预算跟踪器, tileRect 瓦片矩形
+// acquireTileWorkspace 从对象池借出单个Worker专用的瓦片工作区并准备解析光栅器
+// 返回: *tileWorkspace 瓦片工作区
+func acquireTileWorkspace() *tileWorkspace {
+	ws := tileWorkspacePool.Get().(*tileWorkspace)
+	if ws.ras == nil {
+		ws.ras = acquireRasterizer(image.Rectangle{})
+	}
+	return ws
+}
+
+// releaseTileWorkspace 清理活跃光栅状态与过量局部缓存后将瓦片工作区归还对象池
+// 入参: ws 瓦片工作区
+func releaseTileWorkspace(ws *tileWorkspace) {
+	if ws == nil {
+		return
+	}
+	if ws.ras != nil {
+		if ws.ras.dense && ws.ras.minY < ws.ras.maxY {
+			ws.ras.clearDenseActive()
+			ws.ras.minY = ws.ras.maxY
+		}
+		if cap(ws.ras.cells) > 1<<18 || cap(ws.ras.rowHead) > 8192 || cap(ws.ras.rowMinX) > 4096 {
+			releaseRasterizer(ws.ras)
+			ws.ras = nil
+		}
+	}
+	for len(ws.rgbaFree) > 4 {
+		n := len(ws.rgbaFree) - 1
+		tileRGBAPool.Put(ws.rgbaFree[n])
+		ws.rgbaFree[n] = nil
+		ws.rgbaFree = ws.rgbaFree[:n]
+	}
+	for len(ws.alphaFree) > 2 {
+		n := len(ws.alphaFree) - 1
+		tileAlphaPool.Put(ws.alphaFree[n])
+		ws.alphaFree[n] = nil
+		ws.alphaFree = ws.alphaFree[:n]
+	}
+	for len(ws.floatFree) > 4 {
+		n := len(ws.floatFree) - 1
+		tileFloatPool.Put(ws.floatFree[n])
+		ws.floatFree[n] = nil
+		ws.floatFree = ws.floatFree[:n]
+	}
+	tileWorkspacePool.Put(ws)
+}
+
+// lookupSoftMask 在瓦片工作区8槽LRU缓存中查询或渲染指定软蒙版表面
+// 入参: b 预算跟踪器, mask 软蒙版配置, mat 图层矩阵, rect 目标像素区域
+// 返回: *Surface 渲染后的软蒙版表面, error 渲染或内存限额错误
+func (ws *tileWorkspace) lookupSoftMask(b *budget, mask *SoftMask, mat Matrix, rect image.Rectangle) (*Surface, error) {
+	if mask == nil || rect.Empty() {
+		return nil, nil
+	}
+	freeIdx := -1
+	victimIdx := 0
+	victimStamp := uint32(math.MaxUint32)
+	for i := range softMaskLRUCap {
+		e := &ws.maskCache[i]
+		if !e.valid {
+			if freeIdx < 0 {
+				freeIdx = i
+			}
+			continue
+		}
+		if e.mat == mat && e.rect == rect &&
+			e.mask.Scene == mask.Scene && e.mask.Surface == mask.Surface &&
+			e.mask.Bounds == mask.Bounds && e.mask.Matrix == mask.Matrix &&
+			e.mask.Backdrop == mask.Backdrop {
+			ws.maskStamp++
+			e.stamp = ws.maskStamp
+			return e.surf, nil
+		}
+		if e.stamp < victimStamp {
+			victimStamp = e.stamp
+			victimIdx = i
+		}
+	}
+	surf, ownBuf, memBytes, err := renderSoftMask(b, ws, mask, mat, rect)
+	if err != nil {
+		return nil, err
+	}
+	slotIdx := freeIdx
+	if slotIdx < 0 {
+		slotIdx = victimIdx
+		old := &ws.maskCache[slotIdx]
+		releaseTileRGBA(ws, old.ownBuf)
+		if old.memBytes > 0 {
+			b.releaseMemory(old.memBytes)
+		}
+		*old = softMaskCacheEntry{}
+	}
+	ws.maskStamp++
+	ws.maskCache[slotIdx] = softMaskCacheEntry{
+		mask:     mask,
+		mat:      mat,
+		rect:     rect,
+		surf:     surf,
+		ownBuf:   ownBuf,
+		memBytes: memBytes,
+		stamp:    ws.maskStamp,
+		valid:    true,
+	}
+	return surf, nil
+}
+
+// clearSoftMasks 归还瓦片工作区LRU缓存中全部软蒙版离屏缓冲并扣减预算记账
+// 入参: b 预算跟踪器
+func (ws *tileWorkspace) clearSoftMasks(b *budget) {
+	for i := range softMaskLRUCap {
+		e := &ws.maskCache[i]
+		if !e.valid {
+			continue
+		}
+		releaseTileRGBA(ws, e.ownBuf)
+		if e.memBytes > 0 {
+			b.releaseMemory(e.memBytes)
+		}
+		*e = softMaskCacheEntry{}
+	}
+	ws.maskStamp = 0
+}
+
+// allocTileMask 从工作区本地栈、复用池或按需分配与瓦片同尺寸的Alpha8裁剪掩码缓冲
+// 入参: b 预算跟踪器, ws 瓦片工作区, tileRect 瓦片矩形
 // 返回: []byte 掩码缓冲, *tileAlphaBuf 若来自复用池则返回缓冲指针, int64 记账字节数, error 内存限额错误
-func allocTileMask(b *budget, tileRect image.Rectangle) ([]byte, *tileAlphaBuf, int64, error) {
+func allocTileMask(b *budget, ws *tileWorkspace, tileRect image.Rectangle) ([]byte, *tileAlphaBuf, int64, error) {
 	size := tileRect.Dx() * tileRect.Dy()
 	if size <= tileSize*tileSize {
-		tb := tileAlphaPool.Get().(*tileAlphaBuf)
+		var tb *tileAlphaBuf
+		if ws != nil && len(ws.alphaFree) > 0 {
+			n := len(ws.alphaFree) - 1
+			tb = ws.alphaFree[n]
+			ws.alphaFree[n] = nil
+			ws.alphaFree = ws.alphaFree[:n]
+		} else {
+			tb = tileAlphaPool.Get().(*tileAlphaBuf)
+		}
 		buf := tb.data[:size]
 		clear(buf)
 		return buf, tb, 0, nil
@@ -2818,13 +4154,34 @@ func allocTileMask(b *budget, tileRect image.Rectangle) ([]byte, *tileAlphaBuf, 
 	return make([]byte, size), nil, mem, nil
 }
 
-// allocTileOffscreen 从复用池或按需分配瓦片级离屏合成表面
-// 入参: b 预算跟踪器, tileRect 瓦片矩形, format 像素格式, space 色彩空间
+// releaseTileAlpha 将瓦片Alpha8掩码缓冲优先归还工作区本地栈或全局复用池
+// 入参: ws 瓦片工作区, buf 掩码缓冲指针
+func releaseTileAlpha(ws *tileWorkspace, buf *tileAlphaBuf) {
+	if buf == nil {
+		return
+	}
+	if ws != nil && len(ws.alphaFree) < 8 {
+		ws.alphaFree = append(ws.alphaFree, buf)
+		return
+	}
+	tileAlphaPool.Put(buf)
+}
+
+// allocTileOffscreen 从工作区本地栈、复用池或按需分配瓦片级离屏合成表面
+// 入参: b 预算跟踪器, ws 瓦片工作区, tileRect 瓦片矩形, format 像素格式, space 色彩空间
 // 返回: *Surface 离屏表面, *tileRGBABuf 若来自复用池则返回缓冲指针, int64 记账字节数, error 内存限额错误
-func allocTileOffscreen(b *budget, tileRect image.Rectangle, format PixelFormat, space ColorSpace) (*Surface, *tileRGBABuf, int64, error) {
+func allocTileOffscreen(b *budget, ws *tileWorkspace, tileRect image.Rectangle, format PixelFormat, space ColorSpace) (*Surface, *tileRGBABuf, int64, error) {
 	w, h := tileRect.Dx(), tileRect.Dy()
 	if format == PixelRGBA8Premul && w*h <= tileSize*tileSize {
-		tb := tileRGBAPool.Get().(*tileRGBABuf)
+		var tb *tileRGBABuf
+		if ws != nil && len(ws.rgbaFree) > 0 {
+			n := len(ws.rgbaFree) - 1
+			tb = ws.rgbaFree[n]
+			ws.rgbaFree[n] = nil
+			ws.rgbaFree = ws.rgbaFree[:n]
+		} else {
+			tb = tileRGBAPool.Get().(*tileRGBABuf)
+		}
 		n := w * h * 4
 		buf := tb.data[:n]
 		clear(buf)
@@ -2843,24 +4200,90 @@ func allocTileOffscreen(b *budget, tileRect image.Rectangle, format PixelFormat,
 	return s, nil, mem, nil
 }
 
-// releaseLayerBuffers 将瓦片图层借用的临时掩码与离屏缓冲归还复用池并扣减内存记账
-// 入参: b 预算跟踪器, st 图层状态
-func releaseLayerBuffers(b *budget, st *tileLayerState) {
+// releaseTileRGBA 将瓦片RGBA8离屏缓冲优先归还工作区本地栈或全局复用池
+// 入参: ws 瓦片工作区, buf 离屏缓冲指针
+func releaseTileRGBA(ws *tileWorkspace, buf *tileRGBABuf) {
+	if buf == nil {
+		return
+	}
+	if ws != nil && len(ws.rgbaFree) < 16 {
+		ws.rgbaFree = append(ws.rgbaFree, buf)
+		return
+	}
+	tileRGBAPool.Put(buf)
+}
+
+// allocTileFloat 从工作区本地栈、复用池或按需分配瓦片级float32形状/透明累计缓冲
+// 入参: b 预算跟踪器, ws 瓦片工作区, n 所需float32元素个数
+// 返回: []float32 已清零缓冲切片, *tileFloatBuf 若来自复用池则返回缓冲指针, int64 记账字节数, error 内存限额错误
+func allocTileFloat(b *budget, ws *tileWorkspace, n int) ([]float32, *tileFloatBuf, int64, error) {
+	if n <= tileSize*tileSize {
+		var tb *tileFloatBuf
+		if ws != nil && len(ws.floatFree) > 0 {
+			k := len(ws.floatFree) - 1
+			tb = ws.floatFree[k]
+			ws.floatFree[k] = nil
+			ws.floatFree = ws.floatFree[:k]
+		} else {
+			tb = tileFloatPool.Get().(*tileFloatBuf)
+		}
+		buf := tb.data[:n]
+		clear(buf)
+		return buf, tb, 0, nil
+	}
+	mem := int64(n) * 4
+	if err := b.addMemory(mem); err != nil {
+		return nil, nil, 0, err
+	}
+	return make([]float32, n), nil, mem, nil
+}
+
+// releaseTileFloat 清空内嵌指针引用并将瓦片float32缓冲优先归还工作区本地栈或全局复用池
+// 入参: ws 瓦片工作区, buf float32缓冲指针
+func releaseTileFloat(ws *tileWorkspace, buf *tileFloatBuf) {
+	if buf == nil {
+		return
+	}
+	buf.knockout = knockoutState{}
+	buf.nonIso = nonIsolatedGroup{}
+	buf.tracker = shapeTracker{}
+	if ws != nil && len(ws.floatFree) < 16 {
+		ws.floatFree = append(ws.floatFree, buf)
+		return
+	}
+	tileFloatPool.Put(buf)
+}
+
+// releaseLayerBuffers 将瓦片图层借用的临时掩码、离屏与float32缓冲归还工作区并扣减内存记账
+// 入参: b 预算跟踪器, ws 瓦片工作区, st 图层状态
+func releaseLayerBuffers(b *budget, ws *tileWorkspace, st *tileLayerState) {
 	if st.memBytes > 0 {
 		b.releaseMemory(st.memBytes)
 		st.memBytes = 0
 	}
 	if st.ownMaskBuf != nil {
-		tileAlphaPool.Put(st.ownMaskBuf)
+		releaseTileAlpha(ws, st.ownMaskBuf)
 		st.ownMaskBuf = nil
 	}
 	if st.ownOffBuf != nil {
-		tileRGBAPool.Put(st.ownOffBuf)
+		releaseTileRGBA(ws, st.ownOffBuf)
 		st.ownOffBuf = nil
 	}
 	if st.ownBackBuf != nil {
-		tileRGBAPool.Put(st.ownBackBuf)
+		releaseTileRGBA(ws, st.ownBackBuf)
 		st.ownBackBuf = nil
+	}
+	if st.ownKnockoutBuf != nil {
+		releaseTileFloat(ws, st.ownKnockoutBuf)
+		st.ownKnockoutBuf = nil
+	}
+	if st.ownAlphaBuf != nil {
+		releaseTileFloat(ws, st.ownAlphaBuf)
+		st.ownAlphaBuf = nil
+	}
+	if st.ownTrackerBuf != nil {
+		releaseTileFloat(ws, st.ownTrackerBuf)
+		st.ownTrackerBuf = nil
 	}
 }
 

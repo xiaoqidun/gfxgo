@@ -45,12 +45,7 @@ type quantPt struct {
 	x, y int64
 }
 
-// atomicEdgeKey 以规范无向端点键合并重合原子边
-type atomicEdgeKey struct {
-	u, v quantPt
-}
-
-// atomicEdge 保存平面划分后互不相交的无向原子边
+// atomicEdge 保存平面划分后互不相交的规范化无向原子边
 type atomicEdge struct {
 	a, b Point
 	u, v quantPt
@@ -70,13 +65,13 @@ type splitEvent struct {
 	t      float64
 }
 
-// windSeg 保存预过滤后的非水平边紧凑几何信息，供Y-Band CSR绕数查询使用
+// windSeg 保存预过滤后的非水平边紧凑几何信息，供Y-Band CSR按minX有序左射线绕数查询使用
 type windSeg struct {
 	ax, ay float64
 	bx, by float64
 	minY   float64
 	maxY   float64
-	maxX   float64
+	minX   float64
 }
 
 // windingIndex 保存按Y轴分带的紧凑CSR边索引，支持单遍双点绕数精确判定
@@ -692,7 +687,7 @@ func simplifyComponent(contours []contourSegs, rule FillRule) Path {
 	})
 }
 
-// runPlanarBool 基于扫描线交点划分与环绕分类执行稳健布尔区域提取
+// runPlanarBool 基于Y桶与X有序活动边表求交、零map切片归并去重与分带环绕分类执行稳健布尔区域提取
 // 入参: leftSegs 左路径边, rightSegs 右路径边, pred 区域归属谓词(左绕数,右绕数)
 // 返回: Path 结果轮廓路径
 func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Path {
@@ -714,33 +709,14 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 	quantize := func(p Point) quantPt {
 		return quantPt{x: int64(math.Round(p.X * gridScale)), y: int64(math.Round(p.Y * gridScale))}
 	}
-	slices.SortFunc(all, func(x, y polySeg) int {
-		if c := cmp.Compare(x.minY, y.minY); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.minX, y.minX)
-	})
-	events := make([]splitEvent, 0, len(all)*2)
-	for i := range all {
-		si := all[i]
-		for j := i + 1; j < len(all); j++ {
-			sj := all[j]
-			if sj.minY > si.maxY+1e-9 {
-				break
-			}
-			if sj.maxX < si.minX-1e-9 || sj.minX > si.maxX+1e-9 {
-				continue
-			}
-			collectSegmentSplits(si, sj, int32(i), int32(j), &events)
-		}
-	}
+	events := collectPlanarIntersections(all)
 	slices.SortFunc(events, func(a, b splitEvent) int {
 		if c := cmp.Compare(a.segIdx, b.segIdx); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.t, b.t)
 	})
-	edges := make(map[atomicEdgeKey]atomicEdge, len(all)*2)
+	rawEdges := make([]atomicEdge, 0, len(all)+len(events))
 	addAtomic := func(s polySeg, t0, t1 float64) {
 		p0 := s.a.Lerp(s.b, t0)
 		p1 := s.a.Lerp(s.b, t1)
@@ -748,13 +724,10 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 		if u == v {
 			return
 		}
-		key := makeAtomicKey(u, v)
-		if _, ok := edges[key]; !ok {
-			if key.u == u {
-				edges[key] = atomicEdge{a: p0, b: p1, u: u, v: v}
-			} else {
-				edges[key] = atomicEdge{a: p1, b: p0, u: v, v: u}
-			}
+		if u.x < v.x || (u.x == v.x && u.y < v.y) {
+			rawEdges = append(rawEdges, atomicEdge{a: p0, b: p1, u: u, v: v})
+		} else {
+			rawEdges = append(rawEdges, atomicEdge{a: p1, b: p0, u: v, v: u})
 		}
 	}
 	evPos := 0
@@ -771,6 +744,24 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 		}
 		if 1.0-prevT > 1e-10 {
 			addAtomic(s, prevT, 1.0)
+		}
+	}
+	slices.SortFunc(rawEdges, func(x, y atomicEdge) int {
+		if c := cmp.Compare(x.u.x, y.u.x); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.u.y, y.u.y); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.v.x, y.v.x); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.v.y, y.v.y)
+	})
+	edges := rawEdges[:0]
+	for i := range rawEdges {
+		if len(edges) == 0 || edges[len(edges)-1].u != rawEdges[i].u || edges[len(edges)-1].v != rawEdges[i].v {
+			edges = append(edges, rawEdges[i])
 		}
 	}
 	leftIdx := buildWindingIndex(leftSegs)
@@ -816,6 +807,223 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 	return stitchDirectedEdges(kept)
 }
 
+// collectPlanarIntersections 使用Y桶分治、桶内X有序活动边表与超长边分流高效收集全部线段交点切分事件
+// 入参: all 全部原始线段切片（会被按minY/minX原地重排）
+// 返回: []splitEvent 扁平交点切分事件表
+func collectPlanarIntersections(all []polySeg) []splitEvent {
+	const eps = 1e-9
+	n := len(all)
+	events := make([]splitEvent, 0, n*2)
+	if n <= 1 {
+		return events
+	}
+	if n <= 64 {
+		slices.SortFunc(all, func(x, y polySeg) int {
+			if c := cmp.Compare(x.minY, y.minY); c != 0 {
+				return c
+			}
+			return cmp.Compare(x.minX, y.minX)
+		})
+		for i := range n {
+			si := all[i]
+			for j := i + 1; j < n; j++ {
+				sj := all[j]
+				if sj.minY > si.maxY+eps {
+					break
+				}
+				if sj.maxX < si.minX-eps || sj.minX > si.maxX+eps {
+					continue
+				}
+				collectSegmentSplits(si, sj, int32(i), int32(j), &events)
+			}
+		}
+		return events
+	}
+	minY, maxY := all[0].minY, all[0].maxY
+	for i := 1; i < n; i++ {
+		if all[i].minY < minY {
+			minY = all[i].minY
+		}
+		if all[i].maxY > maxY {
+			maxY = all[i].maxY
+		}
+	}
+	if maxY-minY <= eps {
+		slices.SortFunc(all, func(x, y polySeg) int {
+			if c := cmp.Compare(x.minX, y.minX); c != 0 {
+				return c
+			}
+			return cmp.Compare(x.minY, y.minY)
+		})
+		for i := range n {
+			si := all[i]
+			for j := i + 1; j < n; j++ {
+				sj := all[j]
+				if sj.minX > si.maxX+eps {
+					break
+				}
+				collectSegmentSplits(si, sj, int32(i), int32(j), &events)
+			}
+		}
+		return events
+	}
+	numBuckets := min(max(n/4, 16), 1024)
+	invBucket := float64(numBuckets) / (maxY - minY)
+	bucketFor := func(y float64) int32 {
+		b := int(math.Floor((y - minY) * invBucket))
+		if b < 0 {
+			return 0
+		}
+		if b >= numBuckets {
+			return int32(numBuckets - 1)
+		}
+		return int32(b)
+	}
+	const longSpanThreshold = 16
+	segB0 := make([]int32, n)
+	segB1 := make([]int32, n)
+	counts := make([]int32, numBuckets)
+	var longSegs []int32
+	totalShort := int32(0)
+	for i := range n {
+		b0 := bucketFor(all[i].minY - eps)
+		b1 := bucketFor(all[i].maxY + eps)
+		segB0[i] = b0
+		segB1[i] = b1
+		if b1-b0 >= longSpanThreshold {
+			longSegs = append(longSegs, int32(i))
+			continue
+		}
+		for b := b0; b <= b1; b++ {
+			counts[b]++
+		}
+		totalShort += b1 - b0 + 1
+	}
+	if totalShort > 0 {
+		offsets := make([]int32, numBuckets+1)
+		for b := range numBuckets {
+			offsets[b+1] = offsets[b] + counts[b]
+		}
+		cursor := make([]int32, numBuckets)
+		copy(cursor, offsets[:numBuckets])
+		flat := make([]int32, totalShort)
+		for i := range n {
+			b0, b1 := segB0[i], segB1[i]
+			if b1-b0 >= longSpanThreshold {
+				continue
+			}
+			for b := b0; b <= b1; b++ {
+				flat[cursor[b]] = int32(i)
+				cursor[b]++
+			}
+		}
+		var active []int32
+		for b := range numBuckets {
+			bucket := flat[offsets[b]:offsets[b+1]]
+			if len(bucket) <= 1 {
+				continue
+			}
+			slices.SortFunc(bucket, func(ia, ib int32) int {
+				if c := cmp.Compare(all[ia].minX, all[ib].minX); c != 0 {
+					return c
+				}
+				return cmp.Compare(ia, ib)
+			})
+			active = active[:0]
+			bi := int32(b)
+			for _, idxA := range bucket {
+				sa := all[idxA]
+				minXA := sa.minX - eps
+				b0A := segB0[idxA]
+				w := 0
+				for _, idxB := range active {
+					sb := all[idxB]
+					if sb.maxX < minXA {
+						continue
+					}
+					active[w] = idxB
+					w++
+					if sa.maxY < sb.minY-eps || sa.minY > sb.maxY+eps {
+						continue
+					}
+					owner := b0A
+					if segB0[idxB] > owner {
+						owner = segB0[idxB]
+					}
+					if owner != bi {
+						continue
+					}
+					collectSegmentSplits(sa, sb, idxA, idxB, &events)
+				}
+				active = append(active[:w], idxA)
+			}
+		}
+	}
+	if len(longSegs) > 0 {
+		slices.SortFunc(longSegs, func(ia, ib int32) int {
+			if c := cmp.Compare(all[ia].minX, all[ib].minX); c != 0 {
+				return c
+			}
+			return cmp.Compare(ia, ib)
+		})
+		for i := range len(longSegs) {
+			idxA := longSegs[i]
+			sa := all[idxA]
+			maxXA := sa.maxX + eps
+			for j := i + 1; j < len(longSegs); j++ {
+				idxB := longSegs[j]
+				sb := all[idxB]
+				if sb.minX > maxXA {
+					break
+				}
+				if sb.maxY < sa.minY-eps || sb.minY > sa.maxY+eps {
+					continue
+				}
+				collectSegmentSplits(sa, sb, idxA, idxB, &events)
+			}
+		}
+		if totalShort > 0 {
+			prefMaxX := make([]float64, len(longSegs))
+			curMax := math.Inf(-1)
+			for i, idx := range longSegs {
+				if all[idx].maxX > curMax {
+					curMax = all[idx].maxX
+				}
+				prefMaxX[i] = curMax
+			}
+			for i := range n {
+				if segB1[i]-segB0[i] >= longSpanThreshold {
+					continue
+				}
+				sa := all[i]
+				qMinX := sa.minX - eps
+				qMaxX := sa.maxX + eps
+				lo, hi := 0, len(longSegs)
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					if all[longSegs[mid]].minX <= qMaxX {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				for k := lo - 1; k >= 0; k-- {
+					if prefMaxX[k] < qMinX {
+						break
+					}
+					idxB := longSegs[k]
+					sb := all[idxB]
+					if sb.maxX < qMinX || sb.maxY < sa.minY-eps || sb.minY > sa.maxY+eps {
+						continue
+					}
+					collectSegmentSplits(sa, sb, int32(i), idxB, &events)
+				}
+			}
+		}
+	}
+	return events
+}
+
 // collectSegmentSplits 计算两线段交点及共线重叠端点参数并追加到扁平切分事件表
 // 入参: s1 线段1, s2 线段2, i1 线段1索引, i2 线段2索引, events 扁平切分事件切片指针
 func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
@@ -857,7 +1065,7 @@ func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
 	}
 }
 
-// buildWindingIndex 预过滤水平边并建立紧凑CSR Y-Band条带绕数索引
+// buildWindingIndex 预过滤水平边并建立宽粒度CSR Y-Band条带绕数索引，带内边按minX升序排列支持左射线二分提前终止
 // 入参: segs 闭合多边形边集
 // 返回: windingIndex 紧凑条带绕数索引
 func buildWindingIndex(segs []polySeg) windingIndex {
@@ -881,7 +1089,7 @@ func buildWindingIndex(segs []polySeg) windingIndex {
 	if cnt == 0 {
 		return windingIndex{}
 	}
-	bands := min(max(cnt/4, 1), 256)
+	bands := min(max(cnt/2, 1), 2048)
 	if cnt <= 16 || maxY <= minY {
 		bands = 1
 	}
@@ -891,23 +1099,35 @@ func buildWindingIndex(segs []polySeg) windingIndex {
 			if s.a.Y == s.b.Y {
 				continue
 			}
-			out = append(out, windSeg{ax: s.a.X, ay: s.a.Y, bx: s.b.X, by: s.b.Y, minY: s.minY, maxY: s.maxY, maxX: s.maxX})
+			out = append(out, windSeg{ax: s.a.X, ay: s.a.Y, bx: s.b.X, by: s.b.Y, minY: s.minY, maxY: s.maxY, minX: s.minX})
 		}
+		slices.SortFunc(out, func(x, y windSeg) int {
+			return cmp.Compare(x.minX, y.minX)
+		})
 		return windingIndex{minY: minY, maxY: maxY, bands: 1, offsets: []int32{0, int32(len(out))}, segs: out}
 	}
-	idx := windingIndex{minY: minY, maxY: maxY, invBand: float64(bands) / (maxY - minY), bands: bands}
-	counts := make([]int32, bands)
-	total := int32(0)
-	for _, s := range segs {
-		if s.a.Y == s.b.Y {
-			continue
+	var idx windingIndex
+	var counts []int32
+	var total int32
+	for {
+		idx = windingIndex{minY: minY, maxY: maxY, invBand: float64(bands) / (maxY - minY), bands: bands}
+		counts = make([]int32, bands)
+		total = 0
+		for _, s := range segs {
+			if s.a.Y == s.b.Y {
+				continue
+			}
+			b0 := idx.bandFor(s.minY)
+			b1 := idx.bandFor(s.maxY)
+			for b := b0; b <= b1; b++ {
+				counts[b]++
+			}
+			total += int32(b1 - b0 + 1)
 		}
-		b0 := idx.bandFor(s.minY)
-		b1 := idx.bandFor(s.maxY)
-		for b := b0; b <= b1; b++ {
-			counts[b]++
+		if bands <= 64 || int(total) <= cnt*16 {
+			break
 		}
-		total += int32(b1 - b0 + 1)
+		bands = max(bands/2, 64)
 	}
 	offsets := make([]int32, bands+1)
 	for b := range bands {
@@ -920,12 +1140,20 @@ func buildWindingIndex(segs []polySeg) windingIndex {
 		if s.a.Y == s.b.Y {
 			continue
 		}
-		ws := windSeg{ax: s.a.X, ay: s.a.Y, bx: s.b.X, by: s.b.Y, minY: s.minY, maxY: s.maxY, maxX: s.maxX}
+		ws := windSeg{ax: s.a.X, ay: s.a.Y, bx: s.b.X, by: s.b.Y, minY: s.minY, maxY: s.maxY, minX: s.minX}
 		b0 := idx.bandFor(s.minY)
 		b1 := idx.bandFor(s.maxY)
 		for b := b0; b <= b1; b++ {
 			flat[cursor[b]] = ws
 			cursor[b]++
+		}
+	}
+	for b := range bands {
+		bandSlice := flat[offsets[b]:offsets[b+1]]
+		if len(bandSlice) > 1 {
+			slices.SortFunc(bandSlice, func(x, y windSeg) int {
+				return cmp.Compare(x.minX, y.minX)
+			})
 		}
 	}
 	idx.offsets = offsets
@@ -950,27 +1178,53 @@ func (w *windingIndex) bandFor(y float64) int {
 	return b
 }
 
-// windingBand 在指定条带内计算单个查询点的精确环绕数
+// windUpperBound 在按minX升序排列的条带边切片上二分查找首个minX大于x的位置
+// 入参: segs 按minX升序排列的边切片, x 查询横坐标上限
+// 返回: int 有效前缀长度
+func windUpperBound(segs []windSeg, x float64) int {
+	lo, hi := 0, len(segs)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if segs[mid].minX <= x {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+// windingBand 在指定条带内按minX有序前缀以左射线计算单个查询点的精确环绕数
 // 入参: band 条带编号, p 查询点
 // 返回: int 环绕数
 func (w *windingIndex) windingBand(band int, p Point) int {
+	bandSegs := w.segs[w.offsets[band]:w.offsets[band+1]]
+	if len(bandSegs) == 0 || bandSegs[0].minX > p.X {
+		return 0
+	}
+	if len(bandSegs) > 32 {
+		bandSegs = bandSegs[:windUpperBound(bandSegs, p.X)]
+	}
 	winding := 0
-	for _, s := range w.segs[w.offsets[band]:w.offsets[band+1]] {
-		if p.Y < s.minY || p.Y > s.maxY || p.X > s.maxX {
+	for _, s := range bandSegs {
+		if s.minX > p.X {
+			break
+		}
+		if p.Y < s.minY || p.Y > s.maxY {
 			continue
 		}
 		if s.ay <= p.Y {
-			if s.by > p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) > 0 {
-				winding++
+			if s.by > p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) < 0 {
+				winding--
 			}
-		} else if s.by <= p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) < 0 {
-			winding--
+		} else if s.by <= p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) > 0 {
+			winding++
 		}
 	}
 	return winding
 }
 
-// windingPair 在同一Y-Band条带内一次遍历同时计算左右两侧偏移点的精确环绕数
+// windingPair 在同一Y-Band条带内按minX二分截断一次遍历同时计算左右两侧偏移点的精确环绕数
 // 入参: p1 左侧点, p2 右侧点
 // 返回: int p1环绕数, int p2环绕数
 func (w *windingIndex) windingPair(p1, p2 Point) (int, int) {
@@ -993,38 +1247,39 @@ func (w *windingIndex) windingPair(p1, p2 Point) (int, int) {
 	if b1 != b2 {
 		return w.windingBand(b1, p1), w.windingBand(b2, p2)
 	}
+	bandSegs := w.segs[w.offsets[b1]:w.offsets[b1+1]]
+	maxPX := max(p1.X, p2.X)
+	if len(bandSegs) == 0 || bandSegs[0].minX > maxPX {
+		return 0, 0
+	}
+	if len(bandSegs) > 32 {
+		bandSegs = bandSegs[:windUpperBound(bandSegs, maxPX)]
+	}
 	w1, w2 := 0, 0
-	for _, s := range w.segs[w.offsets[b1]:w.offsets[b1+1]] {
-		if p1.Y >= s.minY && p1.Y <= s.maxY && p1.X <= s.maxX {
+	for _, s := range bandSegs {
+		if s.minX > maxPX {
+			break
+		}
+		if p1.Y >= s.minY && p1.Y <= s.maxY && s.minX <= p1.X {
 			if s.ay <= p1.Y {
-				if s.by > p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) > 0 {
-					w1++
+				if s.by > p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) < 0 {
+					w1--
 				}
-			} else if s.by <= p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) < 0 {
-				w1--
+			} else if s.by <= p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) > 0 {
+				w1++
 			}
 		}
-		if p2.Y >= s.minY && p2.Y <= s.maxY && p2.X <= s.maxX {
+		if p2.Y >= s.minY && p2.Y <= s.maxY && s.minX <= p2.X {
 			if s.ay <= p2.Y {
-				if s.by > p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) > 0 {
-					w2++
+				if s.by > p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) < 0 {
+					w2--
 				}
-			} else if s.by <= p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) < 0 {
-				w2--
+			} else if s.by <= p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) > 0 {
+				w2++
 			}
 		}
 	}
 	return w1, w2
-}
-
-// makeAtomicKey 构造与方向无关的规范化原子边键
-// 入参: u 端点1, v 端点2
-// 返回: atomicEdgeKey 规范无向键
-func makeAtomicKey(u, v quantPt) atomicEdgeKey {
-	if u.x < v.x || (u.x == v.x && u.y <= v.y) {
-		return atomicEdgeKey{u: u, v: v}
-	}
-	return atomicEdgeKey{u: v, v: u}
 }
 
 // findQuantPtNode 在按(x,y)升序排列的顶点表中二分查找目标顶点索引，未命中返回-1

@@ -229,6 +229,429 @@ func blendSolidSpanRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, count int) {
 	}
 }
 
+// blendHardLightChanU8 以零除法纯整数计算单通道预乘HardLight混合结果
+// 入参: sc 源预乘通道, sa 源Alpha, dc 目标预乘通道, da 目标Alpha, invS 255-sa, invD 255-da
+// 返回: uint8 合成后预乘通道值
+func blendHardLightChanU8(sc, sa, dc, da, invS, invD uint32) uint8 {
+	base := sc*invD + dc*invS
+	if sc*2 <= sa {
+		return uint8(div255(base + 2*sc*dc))
+	}
+	return uint8(div255(base + sa*da - 2*(sa-sc)*(da-dc)))
+}
+
+// blendPackedRGBA8Pure 对已按覆盖率缩放后的预乘RGBA8通道执行纯整数混合，返回是否命中纯整数快路径
+// 入参: dst 目标4字节切片, cr/cg/cb/ca 缩放后源预乘通道, mode 混合模式
+// 返回: bool 是否已由纯整数路径完成混合
+func blendPackedRGBA8Pure(dst []byte, cr, cg, cb, ca uint32, mode BlendMode) bool {
+	switch mode {
+	case BlendClear:
+		binary.LittleEndian.PutUint32(dst, 0)
+		return true
+	case BlendSrc:
+		binary.LittleEndian.PutUint32(dst, cr|cg<<8|cb<<16|ca<<24)
+		return true
+	case BlendDst:
+		return true
+	case BlendDstOver:
+		da := uint32(dst[3])
+		if da == 255 || ca == 0 {
+			return true
+		}
+		if da == 0 {
+			binary.LittleEndian.PutUint32(dst, cr|cg<<8|cb<<16|ca<<24)
+			return true
+		}
+		invD := 255 - da
+		dst[0] = uint8(min(255, uint32(dst[0])+div255(cr*invD)))
+		dst[1] = uint8(min(255, uint32(dst[1])+div255(cg*invD)))
+		dst[2] = uint8(min(255, uint32(dst[2])+div255(cb*invD)))
+		dst[3] = uint8(min(255, da+div255(ca*invD)))
+		return true
+	case BlendSrcIn:
+		da := uint32(dst[3])
+		if da == 0 || ca == 0 {
+			binary.LittleEndian.PutUint32(dst, 0)
+			return true
+		}
+		dst[0] = uint8(div255(cr * da))
+		dst[1] = uint8(div255(cg * da))
+		dst[2] = uint8(div255(cb * da))
+		dst[3] = uint8(div255(ca * da))
+		return true
+	case BlendDstIn:
+		if ca == 0 {
+			binary.LittleEndian.PutUint32(dst, 0)
+			return true
+		}
+		if ca == 255 {
+			return true
+		}
+		dst[0] = uint8(div255(uint32(dst[0]) * ca))
+		dst[1] = uint8(div255(uint32(dst[1]) * ca))
+		dst[2] = uint8(div255(uint32(dst[2]) * ca))
+		dst[3] = uint8(div255(uint32(dst[3]) * ca))
+		return true
+	case BlendSrcOut:
+		invD := 255 - uint32(dst[3])
+		if invD == 0 || ca == 0 {
+			binary.LittleEndian.PutUint32(dst, 0)
+			return true
+		}
+		dst[0] = uint8(div255(cr * invD))
+		dst[1] = uint8(div255(cg * invD))
+		dst[2] = uint8(div255(cb * invD))
+		dst[3] = uint8(div255(ca * invD))
+		return true
+	case BlendDstOut:
+		if ca == 0 {
+			return true
+		}
+		if ca == 255 {
+			binary.LittleEndian.PutUint32(dst, 0)
+			return true
+		}
+		invS := 255 - ca
+		dst[0] = uint8(div255(uint32(dst[0]) * invS))
+		dst[1] = uint8(div255(uint32(dst[1]) * invS))
+		dst[2] = uint8(div255(uint32(dst[2]) * invS))
+		dst[3] = uint8(div255(uint32(dst[3]) * invS))
+		return true
+	case BlendSrcAtop:
+		da := uint32(dst[3])
+		if da == 0 {
+			return true
+		}
+		if ca == 0 {
+			return true
+		}
+		invS := 255 - ca
+		dst[0] = uint8(min(255, div255(cr*da+uint32(dst[0])*invS)))
+		dst[1] = uint8(min(255, div255(cg*da+uint32(dst[1])*invS)))
+		dst[2] = uint8(min(255, div255(cb*da+uint32(dst[2])*invS)))
+		return true
+	case BlendDstAtop:
+		if ca == 0 {
+			binary.LittleEndian.PutUint32(dst, 0)
+			return true
+		}
+		invD := 255 - uint32(dst[3])
+		dst[0] = uint8(min(255, div255(uint32(dst[0])*ca+cr*invD)))
+		dst[1] = uint8(min(255, div255(uint32(dst[1])*ca+cg*invD)))
+		dst[2] = uint8(min(255, div255(uint32(dst[2])*ca+cb*invD)))
+		dst[3] = uint8(ca)
+		return true
+	case BlendXor:
+		if ca == 0 {
+			return true
+		}
+		da := uint32(dst[3])
+		if da == 0 {
+			binary.LittleEndian.PutUint32(dst, cr|cg<<8|cb<<16|ca<<24)
+			return true
+		}
+		invS, invD := 255-ca, 255-da
+		dst[0] = uint8(min(255, div255(cr*invD+uint32(dst[0])*invS)))
+		dst[1] = uint8(min(255, div255(cg*invD+uint32(dst[1])*invS)))
+		dst[2] = uint8(min(255, div255(cb*invD+uint32(dst[2])*invS)))
+		dst[3] = uint8(min(255, div255(ca*invD+da*invS)))
+		return true
+	case BlendPlus:
+		if ca == 0 {
+			return true
+		}
+		dst[0] = uint8(min(255, cr+uint32(dst[0])))
+		dst[1] = uint8(min(255, cg+uint32(dst[1])))
+		dst[2] = uint8(min(255, cb+uint32(dst[2])))
+		dst[3] = uint8(min(255, ca+uint32(dst[3])))
+		return true
+	case BlendMultiply, BlendScreen, BlendDarken, BlendLighten, BlendDifference, BlendExclusion, BlendOverlay, BlendHardLight:
+		if ca == 0 {
+			return true
+		}
+		dr, dg, db, da := uint32(dst[0]), uint32(dst[1]), uint32(dst[2]), uint32(dst[3])
+		if da == 0 {
+			binary.LittleEndian.PutUint32(dst, cr|cg<<8|cb<<16|ca<<24)
+			return true
+		}
+		if cr > ca || cg > ca || cb > ca || dr > da || dg > da || db > da {
+			return false
+		}
+		outA := ca + da - div255(ca*da)
+		switch mode {
+		case BlendMultiply:
+			if ca == 255 && da == 255 {
+				dst[0] = uint8(div255(cr * dr))
+				dst[1] = uint8(div255(cg * dg))
+				dst[2] = uint8(div255(cb * db))
+			} else {
+				invS, invD := 255-ca, 255-da
+				dst[0] = uint8(div255(cr*invD + dr*invS + cr*dr))
+				dst[1] = uint8(div255(cg*invD + dg*invS + cg*dg))
+				dst[2] = uint8(div255(cb*invD + db*invS + cb*db))
+			}
+		case BlendScreen:
+			dst[0] = uint8(cr + dr - div255(cr*dr))
+			dst[1] = uint8(cg + dg - div255(cg*dg))
+			dst[2] = uint8(cb + db - div255(cb*db))
+		case BlendDarken:
+			if ca == 255 && da == 255 {
+				dst[0] = uint8(min(cr, dr))
+				dst[1] = uint8(min(cg, dg))
+				dst[2] = uint8(min(cb, db))
+			} else {
+				dst[0] = uint8(cr + dr - div255(max(cr*da, dr*ca)))
+				dst[1] = uint8(cg + dg - div255(max(cg*da, dg*ca)))
+				dst[2] = uint8(cb + db - div255(max(cb*da, db*ca)))
+			}
+		case BlendLighten:
+			if ca == 255 && da == 255 {
+				dst[0] = uint8(max(cr, dr))
+				dst[1] = uint8(max(cg, dg))
+				dst[2] = uint8(max(cb, db))
+			} else {
+				dst[0] = uint8(cr + dr - div255(min(cr*da, dr*ca)))
+				dst[1] = uint8(cg + dg - div255(min(cg*da, dg*ca)))
+				dst[2] = uint8(cb + db - div255(min(cb*da, db*ca)))
+			}
+		case BlendDifference:
+			if ca == 255 && da == 255 {
+				if cr >= dr {
+					dst[0] = uint8(cr - dr)
+				} else {
+					dst[0] = uint8(dr - cr)
+				}
+				if cg >= dg {
+					dst[1] = uint8(cg - dg)
+				} else {
+					dst[1] = uint8(dg - cg)
+				}
+				if cb >= db {
+					dst[2] = uint8(cb - db)
+				} else {
+					dst[2] = uint8(db - cb)
+				}
+			} else {
+				s0 := div255(2 * min(cr*da, dr*ca))
+				s1 := div255(2 * min(cg*da, dg*ca))
+				s2 := div255(2 * min(cb*da, db*ca))
+				if cr+dr > s0 {
+					dst[0] = uint8(cr + dr - s0)
+				} else {
+					dst[0] = 0
+				}
+				if cg+dg > s1 {
+					dst[1] = uint8(cg + dg - s1)
+				} else {
+					dst[1] = 0
+				}
+				if cb+db > s2 {
+					dst[2] = uint8(cb + db - s2)
+				} else {
+					dst[2] = 0
+				}
+			}
+		case BlendExclusion:
+			s0 := div255(2 * cr * dr)
+			s1 := div255(2 * cg * dg)
+			s2 := div255(2 * cb * db)
+			if cr+dr > s0 {
+				dst[0] = uint8(cr + dr - s0)
+			} else {
+				dst[0] = 0
+			}
+			if cg+dg > s1 {
+				dst[1] = uint8(cg + dg - s1)
+			} else {
+				dst[1] = 0
+			}
+			if cb+db > s2 {
+				dst[2] = uint8(cb + db - s2)
+			} else {
+				dst[2] = 0
+			}
+		case BlendHardLight:
+			invS, invD := 255-ca, 255-da
+			dst[0] = blendHardLightChanU8(cr, ca, dr, da, invS, invD)
+			dst[1] = blendHardLightChanU8(cg, ca, dg, da, invS, invD)
+			dst[2] = blendHardLightChanU8(cb, ca, db, da, invS, invD)
+		case BlendOverlay:
+			invS, invD := 255-ca, 255-da
+			dst[0] = blendHardLightChanU8(dr, da, cr, ca, invD, invS)
+			dst[1] = blendHardLightChanU8(dg, da, cg, ca, invD, invS)
+			dst[2] = blendHardLightChanU8(db, da, cb, ca, invD, invS)
+		}
+		dst[3] = uint8(outA)
+		return true
+	}
+	return false
+}
+
+// blendRowRGBA8Mode 对整行预乘RGBA8像素按不透明度opByte与非Normal混合模式执行外提分支纯整数合成
+// 入参: dst 目标行起始切片, src 源行起始切片, count 像素数, opByte 缩放透明度[1..255], mode 混合模式
+func blendRowRGBA8Mode(dst, src []byte, count int, opByte uint32, mode BlendMode) {
+	if count <= 0 {
+		return
+	}
+	n := count * 4
+	_ = dst[n-1]
+	_ = src[n-1]
+	if mode == BlendDst {
+		return
+	}
+	if mode == BlendClear {
+		clear(dst[:n])
+		return
+	}
+	skipZero := blendPreservesZeroSrc(mode)
+	if opByte == 0 {
+		if !skipZero {
+			clear(dst[:n])
+		}
+		return
+	}
+	if mode == BlendSrc && opByte == 255 {
+		copy(dst[:n], src[:n])
+		return
+	}
+	if opByte == 255 {
+		switch mode {
+		case BlendMultiply:
+			for i := 0; i < n; i += 4 {
+				sa := uint32(src[i+3])
+				if sa == 0 {
+					continue
+				}
+				sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+				da := uint32(dst[i+3])
+				if da == 0 {
+					dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+					continue
+				}
+				dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+				if sa == 255 && da == 255 {
+					dst[i] = uint8(div255(sr * dr))
+					dst[i+1] = uint8(div255(sg * dg))
+					dst[i+2] = uint8(div255(sb * db))
+					dst[i+3] = 255
+					continue
+				}
+				if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+					invS, invD := 255-sa, 255-da
+					dst[i] = uint8(div255(sr*invD + dr*invS + sr*dr))
+					dst[i+1] = uint8(div255(sg*invD + dg*invS + sg*dg))
+					dst[i+2] = uint8(div255(sb*invD + db*invS + sb*db))
+					dst[i+3] = uint8(sa + da - div255(sa*da))
+					continue
+				}
+				blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+			}
+			return
+		case BlendScreen:
+			for i := 0; i < n; i += 4 {
+				sa := uint32(src[i+3])
+				if sa == 0 {
+					continue
+				}
+				sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+				da := uint32(dst[i+3])
+				if da == 0 {
+					dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+					continue
+				}
+				dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+				if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+					dst[i] = uint8(sr + dr - div255(sr*dr))
+					dst[i+1] = uint8(sg + dg - div255(sg*dg))
+					dst[i+2] = uint8(sb + db - div255(sb*db))
+					dst[i+3] = uint8(sa + da - div255(sa*da))
+					continue
+				}
+				blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+			}
+			return
+		case BlendDarken:
+			for i := 0; i < n; i += 4 {
+				sa := uint32(src[i+3])
+				if sa == 0 {
+					continue
+				}
+				sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+				da := uint32(dst[i+3])
+				if da == 0 {
+					dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+					continue
+				}
+				dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+				if sa == 255 && da == 255 {
+					dst[i] = uint8(min(sr, dr))
+					dst[i+1] = uint8(min(sg, dg))
+					dst[i+2] = uint8(min(sb, db))
+					dst[i+3] = 255
+					continue
+				}
+				if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+					dst[i] = uint8(sr + dr - div255(max(sr*da, dr*sa)))
+					dst[i+1] = uint8(sg + dg - div255(max(sg*da, dg*sa)))
+					dst[i+2] = uint8(sb + db - div255(max(sb*da, db*sa)))
+					dst[i+3] = uint8(sa + da - div255(sa*da))
+					continue
+				}
+				blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+			}
+			return
+		case BlendLighten:
+			for i := 0; i < n; i += 4 {
+				sa := uint32(src[i+3])
+				if sa == 0 {
+					continue
+				}
+				sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+				da := uint32(dst[i+3])
+				if da == 0 {
+					dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+					continue
+				}
+				dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+				if sa == 255 && da == 255 {
+					dst[i] = uint8(max(sr, dr))
+					dst[i+1] = uint8(max(sg, dg))
+					dst[i+2] = uint8(max(sb, db))
+					dst[i+3] = 255
+					continue
+				}
+				if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+					dst[i] = uint8(sr + dr - div255(min(sr*da, dr*sa)))
+					dst[i+1] = uint8(sg + dg - div255(min(sg*da, dg*sa)))
+					dst[i+2] = uint8(sb + db - div255(min(sb*da, db*sa)))
+					dst[i+3] = uint8(sa + da - div255(sa*da))
+					continue
+				}
+				blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+			}
+			return
+		}
+	}
+	for i := 0; i < n; i += 4 {
+		sa := uint32(src[i+3])
+		if skipZero && sa == 0 {
+			continue
+		}
+		var cr, cg, cb, ca uint32
+		if opByte == 255 {
+			cr, cg, cb, ca = uint32(src[i]), uint32(src[i+1]), uint32(src[i+2]), sa
+		} else {
+			cr = div255(uint32(src[i]) * opByte)
+			cg = div255(uint32(src[i+1]) * opByte)
+			cb = div255(uint32(src[i+2]) * opByte)
+			ca = div255(sa * opByte)
+		}
+		if !blendPackedRGBA8Pure(dst[i:], cr, cg, cb, ca, mode) {
+			blendPixelRGBA8(dst[i:], src[i], src[i+1], src[i+2], src[i+3], uint8(opByte), mode)
+		}
+	}
+}
+
 // blendPixelRGBA8 将单个预乘RGBA8像素按覆盖率与混合模式合成到目标位置
 // 入参: dst 目标四字节起始切片, sr 源预乘红, sg 源预乘绿, sb 源预乘蓝, sa 源透明度, cov 覆盖率, mode 混合模式
 func blendPixelRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, mode BlendMode) {
@@ -272,53 +695,18 @@ func blendPixelRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, mode BlendMode) {
 		dst[3] = uint8(min(255, ca+div255(uint32(dst[3])*inv)))
 		return
 	}
-	switch mode {
-	case BlendMultiply, BlendScreen, BlendDarken, BlendLighten:
-		if sa == 0 {
-			return
-		}
-		var cr, cg, cb, ca uint32
-		if cov == 255 {
-			cr, cg, cb, ca = uint32(sr), uint32(sg), uint32(sb), uint32(sa)
-		} else {
-			c := uint32(cov)
-			cr = div255(uint32(sr) * c)
-			cg = div255(uint32(sg) * c)
-			cb = div255(uint32(sb) * c)
-			ca = div255(uint32(sa) * c)
-		}
-		if ca == 0 {
-			return
-		}
-		dr, dg, db, da := uint32(dst[0]), uint32(dst[1]), uint32(dst[2]), uint32(dst[3])
-		if da == 0 {
-			dst[0], dst[1], dst[2], dst[3] = uint8(cr), uint8(cg), uint8(cb), uint8(ca)
-			return
-		}
-		if cr <= ca && cg <= ca && cb <= ca && dr <= da && dg <= da && db <= da {
-			outA := ca + da - div255(ca*da)
-			switch mode {
-			case BlendMultiply:
-				invS, invD := 255-ca, 255-da
-				dst[0] = uint8(div255(cr*invD + dr*invS + cr*dr))
-				dst[1] = uint8(div255(cg*invD + dg*invS + cg*dg))
-				dst[2] = uint8(div255(cb*invD + db*invS + cb*db))
-			case BlendScreen:
-				dst[0] = uint8(cr + dr - div255(cr*dr))
-				dst[1] = uint8(cg + dg - div255(cg*dg))
-				dst[2] = uint8(cb + db - div255(cb*db))
-			case BlendDarken:
-				dst[0] = uint8(cr + dr - div255(max(cr*da, dr*ca)))
-				dst[1] = uint8(cg + dg - div255(max(cg*da, dg*ca)))
-				dst[2] = uint8(cb + db - div255(max(cb*da, db*ca)))
-			case BlendLighten:
-				dst[0] = uint8(cr + dr - div255(min(cr*da, dr*ca)))
-				dst[1] = uint8(cg + dg - div255(min(cg*da, dg*ca)))
-				dst[2] = uint8(cb + db - div255(min(cb*da, db*ca)))
-			}
-			dst[3] = uint8(outA)
-			return
-		}
+	var cr, cg, cb, ca uint32
+	if cov == 255 {
+		cr, cg, cb, ca = uint32(sr), uint32(sg), uint32(sb), uint32(sa)
+	} else {
+		c := uint32(cov)
+		cr = div255(uint32(sr) * c)
+		cg = div255(uint32(sg) * c)
+		cb = div255(uint32(sb) * c)
+		ca = div255(uint32(sa) * c)
+	}
+	if blendPackedRGBA8Pure(dst, cr, cg, cb, ca, mode) {
+		return
 	}
 	c := float32(cov) / 255.0
 	src := Color{R: float32(sr) / 255.0 * c, G: float32(sg) / 255.0 * c, B: float32(sb) / 255.0 * c, A: float32(sa) / 255.0 * c}

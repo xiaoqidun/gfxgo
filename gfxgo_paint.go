@@ -540,7 +540,10 @@ func buildMeshBVH(m *MeshSpec, tol float64) *meshBVH {
 	for i, tri := range m.Triangles {
 		if m.SampleTriangle != nil {
 			emitted := 0
-			triangulateSampledTriangle(bvh, i, tri, m.SampleTriangle, 0, 0, 1, 0, 0, 1, 0, &emitted)
+			ca := m.SampleTriangle(i, 0, 0)
+			cb := m.SampleTriangle(i, 1, 0)
+			cc := m.SampleTriangle(i, 0, 1)
+			triangulateSampledTriangle(bvh, i, tri.A.Pos, tri.B.Pos, tri.C.Pos, ca, cb, cc, m.SampleTriangle, 0, 0, 1, 0, 0, 1, 0, &emitted)
 			continue
 		}
 		bvh.appendTriangle(tri.A, tri.B, tri.C)
@@ -548,7 +551,14 @@ func buildMeshBVH(m *MeshSpec, tol float64) *meshBVH {
 	flatLimit := tol * 8
 	for i, patch := range m.Patches {
 		emitted := 0
-		triangulateMeshPatch(bvh, i, patch.Points, patch.Colors, m.SamplePatch, 0, 1, 0, 1, flatLimit, 0, &emitted)
+		cols := patch.Colors
+		if m.SamplePatch != nil {
+			cols = [2][2]Color{
+				{m.SamplePatch(i, 0, 0), m.SamplePatch(i, 0, 1)},
+				{m.SamplePatch(i, 1, 0), m.SamplePatch(i, 1, 1)},
+			}
+		}
+		triangulateMeshPatch(bvh, i, patch.Points, cols, m.SamplePatch, 0, 1, 0, 1, flatLimit, 0, &emitted)
 	}
 	if len(bvh.tris) > 8 {
 		bvh.nodes = make([]meshBVHNode, 0, len(bvh.tris)/4+2)
@@ -706,12 +716,9 @@ func (t *meshTriAccel) sample(x, y float64) (Color, bool) {
 	}, true
 }
 
-// triangulateSampledTriangle 对带参数采样回调的三角形按颜色误差自适应细分并输出有序三角形
-// 入参: dst 网格加速构造器, triIdx 源三角形索引, tri 源三角形, sampleFn 参数采样回调, ua/va/ub/vb/uc/vc 三顶点参数坐标, depth 递归深度, emitted 已输出计数
-func triangulateSampledTriangle(dst *meshBVH, triIdx int, tri MeshTriangle, sampleFn func(int, float64, float64) Color, ua, va, ub, vb, uc, vc float64, depth int, emitted *int) {
-	ca := sampleFn(triIdx, ua, va)
-	cb := sampleFn(triIdx, ub, vb)
-	cc := sampleFn(triIdx, uc, vc)
+// triangulateSampledTriangle 对带参数采样回调的三角形递归透传已求值顶点与中点颜色并按颜色误差自适应细分
+// 入参: dst 网格加速构造器, triIdx 源三角形索引, pa/pb/pc 三顶点位置, ca/cb/cc 已求值顶点颜色, sampleFn 参数采样回调, ua/va/ub/vb/uc/vc 三顶点参数坐标, depth 递归深度, emitted 已输出计数
+func triangulateSampledTriangle(dst *meshBVH, triIdx int, pa, pb, pc Point, ca, cb, cc Color, sampleFn func(int, float64, float64) Color, ua, va, ub, vb, uc, vc float64, depth int, emitted *int) {
 	if depth < 4 && *emitted < 16384 {
 		uab, vab := (ua+ub)*0.5, (va+vb)*0.5
 		ubc, vbc := (ub+uc)*0.5, (vb+vc)*0.5
@@ -727,30 +734,26 @@ func triangulateSampledTriangle(dst *meshBVH, triIdx int, tri MeshTriangle, samp
 			colorMaxDiff(cbc, cb.Lerp(cc, 0.5)) > colorTol ||
 			colorMaxDiff(cca, cc.Lerp(ca, 0.5)) > colorTol ||
 			colorMaxDiff(ccen, linCen) > colorTol {
-			triangulateSampledTriangle(dst, triIdx, tri, sampleFn, ua, va, uab, vab, uca, vca, depth+1, emitted)
-			triangulateSampledTriangle(dst, triIdx, tri, sampleFn, uab, vab, ub, vb, ubc, vbc, depth+1, emitted)
-			triangulateSampledTriangle(dst, triIdx, tri, sampleFn, uca, vca, ubc, vbc, uc, vc, depth+1, emitted)
-			triangulateSampledTriangle(dst, triIdx, tri, sampleFn, uab, vab, ubc, vbc, uca, vca, depth+1, emitted)
+			pab := Point{X: (pa.X + pb.X) * 0.5, Y: (pa.Y + pb.Y) * 0.5}
+			pbc := Point{X: (pb.X + pc.X) * 0.5, Y: (pb.Y + pc.Y) * 0.5}
+			pca := Point{X: (pc.X + pa.X) * 0.5, Y: (pc.Y + pa.Y) * 0.5}
+			triangulateSampledTriangle(dst, triIdx, pa, pab, pca, ca, cab, cca, sampleFn, ua, va, uab, vab, uca, vca, depth+1, emitted)
+			triangulateSampledTriangle(dst, triIdx, pab, pb, pbc, cab, cb, cbc, sampleFn, uab, vab, ub, vb, ubc, vbc, depth+1, emitted)
+			triangulateSampledTriangle(dst, triIdx, pca, pbc, pc, cca, cbc, cc, sampleFn, uca, vca, ubc, vbc, uc, vc, depth+1, emitted)
+			triangulateSampledTriangle(dst, triIdx, pab, pbc, pca, cab, cbc, cca, sampleFn, uab, vab, ubc, vbc, uca, vca, depth+1, emitted)
 			return
 		}
 	}
-	evalPos := func(u, v float64) Point {
-		w := 1 - u - v
-		return Point{
-			X: w*tri.A.Pos.X + u*tri.B.Pos.X + v*tri.C.Pos.X,
-			Y: w*tri.A.Pos.Y + u*tri.B.Pos.Y + v*tri.C.Pos.Y,
-		}
-	}
 	dst.appendTriangle(
-		MeshVertex{Pos: evalPos(ua, va), Color: ca},
-		MeshVertex{Pos: evalPos(ub, vb), Color: cb},
-		MeshVertex{Pos: evalPos(uc, vc), Color: cc},
+		MeshVertex{Pos: pa, Color: ca},
+		MeshVertex{Pos: pb, Color: cb},
+		MeshVertex{Pos: pc, Color: cc},
 	)
 	*emitted++
 }
 
-// triangulateMeshPatch 按二阶导数平直度与可选函数颜色误差自适应细分双三次曲面片并输出有序三角形
-// 入参: dst 网格加速构造器, patchIdx 曲面片索引, pts 4x4控制点网格, cols 四角颜色, sampleFn 可选参数颜色回调, u0 起始u, u1 结束u, v0 起始v, v1 结束v, flatLimit 平直度阈值, depth 递归深度, emitted 已输出计数
+// triangulateMeshPatch 按二阶导数平直度与可选函数颜色误差自适应细分双三次曲面片并递归透传已求值角点与中点颜色
+// 入参: dst 网格加速构造器, patchIdx 曲面片索引, pts 4x4控制点网格, cols 四角颜色（sampleFn非nil时为当前子片已求值四角颜色）, sampleFn 可选参数颜色回调, u0 起始u, u1 结束u, v0 起始v, v1 结束v, flatLimit 平直度阈值, depth 递归深度, emitted 已输出计数
 func triangulateMeshPatch(dst *meshBVH, patchIdx int, pts [4][4]Point, cols [2][2]Color, sampleFn func(int, float64, float64) Color, u0, u1, v0, v1, flatLimit float64, depth int, emitted *int) {
 	needU, needV := false, false
 	if depth < 10 && *emitted < 65536 {
@@ -787,48 +790,46 @@ func triangulateMeshPatch(dst *meshBVH, patchIdx int, pts [4][4]Point, cols [2][
 		needU = duu+duv > flatLimit
 		needV = dvv+duv > flatLimit
 	}
-	var c00, c10, c01, c11 Color
-	hasCornerColors := false
+	um, vm := (u0+u1)*0.5, (v0+v1)*0.5
+	var cm0, cm1, c0m, c1m, cmm Color
+	hasU, hasV, hasMid := false, false, false
 	if sampleFn != nil && depth < 6 && *emitted < 65536 && (!needU || !needV) {
-		c00 = sampleFn(patchIdx, u0, v0)
-		c10 = sampleFn(patchIdx, u1, v0)
-		c01 = sampleFn(patchIdx, u0, v1)
-		c11 = sampleFn(patchIdx, u1, v1)
-		hasCornerColors = true
-		um, vm := (u0+u1)*0.5, (v0+v1)*0.5
+		c00, c01, c10, c11 := cols[0][0], cols[0][1], cols[1][0], cols[1][1]
 		const colorTol = float32(0.015)
 		if !needU {
-			if colorMaxDiff(sampleFn(patchIdx, um, v0), c00.Lerp(c10, 0.5)) > colorTol ||
-				colorMaxDiff(sampleFn(patchIdx, um, v1), c01.Lerp(c11, 0.5)) > colorTol {
+			cm0 = sampleFn(patchIdx, um, v0)
+			cm1 = sampleFn(patchIdx, um, v1)
+			hasU = true
+			if colorMaxDiff(cm0, c00.Lerp(c10, 0.5)) > colorTol || colorMaxDiff(cm1, c01.Lerp(c11, 0.5)) > colorTol {
 				needU = true
 			}
 		}
 		if !needV {
-			if colorMaxDiff(sampleFn(patchIdx, u0, vm), c00.Lerp(c01, 0.5)) > colorTol ||
-				colorMaxDiff(sampleFn(patchIdx, u1, vm), c10.Lerp(c11, 0.5)) > colorTol {
+			c0m = sampleFn(patchIdx, u0, vm)
+			c1m = sampleFn(patchIdx, u1, vm)
+			hasV = true
+			if colorMaxDiff(c0m, c00.Lerp(c01, 0.5)) > colorTol || colorMaxDiff(c1m, c10.Lerp(c11, 0.5)) > colorTol {
 				needV = true
 			}
 		}
 		if !needU && !needV {
+			cmm = sampleFn(patchIdx, um, vm)
+			hasMid = true
 			linMid := c00.Lerp(c10, 0.5).Lerp(c01.Lerp(c11, 0.5), 0.5)
-			if colorMaxDiff(sampleFn(patchIdx, um, vm), linMid) > colorTol {
+			if colorMaxDiff(cmm, linMid) > colorTol {
 				needU, needV = true, true
 			}
 		}
 	}
 	if !needU && !needV {
-		if !hasCornerColors {
-			if sampleFn != nil {
-				c00 = sampleFn(patchIdx, u0, v0)
-				c10 = sampleFn(patchIdx, u1, v0)
-				c01 = sampleFn(patchIdx, u0, v1)
-				c11 = sampleFn(patchIdx, u1, v1)
-			} else {
-				c00 = bilerpPatchColor(cols, u0, v0)
-				c10 = bilerpPatchColor(cols, u1, v0)
-				c01 = bilerpPatchColor(cols, u0, v1)
-				c11 = bilerpPatchColor(cols, u1, v1)
-			}
+		var c00, c10, c01, c11 Color
+		if sampleFn != nil {
+			c00, c01, c10, c11 = cols[0][0], cols[0][1], cols[1][0], cols[1][1]
+		} else {
+			c00 = bilerpPatchColor(cols, u0, v0)
+			c10 = bilerpPatchColor(cols, u1, v0)
+			c01 = bilerpPatchColor(cols, u0, v1)
+			c11 = bilerpPatchColor(cols, u1, v1)
 		}
 		v00 := MeshVertex{Pos: pts[0][0], Color: c00}
 		v10 := MeshVertex{Pos: pts[3][0], Color: c10}
@@ -840,27 +841,60 @@ func triangulateMeshPatch(dst *meshBVH, patchIdx int, pts [4][4]Point, cols [2][
 		return
 	}
 	if needU && needV {
-		um, vm := (u0+u1)*0.5, (v0+v1)*0.5
 		left, right := splitMeshPatchU(pts)
 		lb, lt := splitMeshPatchV(left)
 		rb, rt := splitMeshPatchV(right)
-		triangulateMeshPatch(dst, patchIdx, lb, cols, sampleFn, u0, um, v0, vm, flatLimit, depth+1, emitted)
-		triangulateMeshPatch(dst, patchIdx, rb, cols, sampleFn, um, u1, v0, vm, flatLimit, depth+1, emitted)
-		triangulateMeshPatch(dst, patchIdx, lt, cols, sampleFn, u0, um, vm, v1, flatLimit, depth+1, emitted)
-		triangulateMeshPatch(dst, patchIdx, rt, cols, sampleFn, um, u1, vm, v1, flatLimit, depth+1, emitted)
+		if sampleFn != nil {
+			if !hasU {
+				cm0 = sampleFn(patchIdx, um, v0)
+				cm1 = sampleFn(patchIdx, um, v1)
+			}
+			if !hasV {
+				c0m = sampleFn(patchIdx, u0, vm)
+				c1m = sampleFn(patchIdx, u1, vm)
+			}
+			if !hasMid {
+				cmm = sampleFn(patchIdx, um, vm)
+			}
+			triangulateMeshPatch(dst, patchIdx, lb, [2][2]Color{{cols[0][0], c0m}, {cm0, cmm}}, sampleFn, u0, um, v0, vm, flatLimit, depth+1, emitted)
+			triangulateMeshPatch(dst, patchIdx, rb, [2][2]Color{{cm0, cmm}, {cols[1][0], c1m}}, sampleFn, um, u1, v0, vm, flatLimit, depth+1, emitted)
+			triangulateMeshPatch(dst, patchIdx, lt, [2][2]Color{{c0m, cols[0][1]}, {cmm, cm1}}, sampleFn, u0, um, vm, v1, flatLimit, depth+1, emitted)
+			triangulateMeshPatch(dst, patchIdx, rt, [2][2]Color{{cmm, cm1}, {c1m, cols[1][1]}}, sampleFn, um, u1, vm, v1, flatLimit, depth+1, emitted)
+			return
+		}
+		triangulateMeshPatch(dst, patchIdx, lb, cols, nil, u0, um, v0, vm, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, patchIdx, rb, cols, nil, um, u1, v0, vm, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, patchIdx, lt, cols, nil, u0, um, vm, v1, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, patchIdx, rt, cols, nil, um, u1, vm, v1, flatLimit, depth+1, emitted)
 		return
 	}
 	if needU {
-		um := (u0 + u1) * 0.5
 		left, right := splitMeshPatchU(pts)
-		triangulateMeshPatch(dst, patchIdx, left, cols, sampleFn, u0, um, v0, v1, flatLimit, depth+1, emitted)
-		triangulateMeshPatch(dst, patchIdx, right, cols, sampleFn, um, u1, v0, v1, flatLimit, depth+1, emitted)
+		if sampleFn != nil {
+			if !hasU {
+				cm0 = sampleFn(patchIdx, um, v0)
+				cm1 = sampleFn(patchIdx, um, v1)
+			}
+			triangulateMeshPatch(dst, patchIdx, left, [2][2]Color{{cols[0][0], cols[0][1]}, {cm0, cm1}}, sampleFn, u0, um, v0, v1, flatLimit, depth+1, emitted)
+			triangulateMeshPatch(dst, patchIdx, right, [2][2]Color{{cm0, cm1}, {cols[1][0], cols[1][1]}}, sampleFn, um, u1, v0, v1, flatLimit, depth+1, emitted)
+			return
+		}
+		triangulateMeshPatch(dst, patchIdx, left, cols, nil, u0, um, v0, v1, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, patchIdx, right, cols, nil, um, u1, v0, v1, flatLimit, depth+1, emitted)
 		return
 	}
-	vm := (v0 + v1) * 0.5
 	bottom, top := splitMeshPatchV(pts)
-	triangulateMeshPatch(dst, patchIdx, bottom, cols, sampleFn, u0, u1, v0, vm, flatLimit, depth+1, emitted)
-	triangulateMeshPatch(dst, patchIdx, top, cols, sampleFn, u0, u1, vm, v1, flatLimit, depth+1, emitted)
+	if sampleFn != nil {
+		if !hasV {
+			c0m = sampleFn(patchIdx, u0, vm)
+			c1m = sampleFn(patchIdx, u1, vm)
+		}
+		triangulateMeshPatch(dst, patchIdx, bottom, [2][2]Color{{cols[0][0], c0m}, {cols[1][0], c1m}}, sampleFn, u0, u1, v0, vm, flatLimit, depth+1, emitted)
+		triangulateMeshPatch(dst, patchIdx, top, [2][2]Color{{c0m, cols[0][1]}, {c1m, cols[1][1]}}, sampleFn, u0, u1, vm, v1, flatLimit, depth+1, emitted)
+		return
+	}
+	triangulateMeshPatch(dst, patchIdx, bottom, cols, nil, u0, u1, v0, vm, flatLimit, depth+1, emitted)
+	triangulateMeshPatch(dst, patchIdx, top, cols, nil, u0, u1, vm, v1, flatLimit, depth+1, emitted)
 }
 
 // colorMaxDiff 返回两个颜色在四个通道上的最大绝对差值
