@@ -16,15 +16,17 @@ package gfxgo
 
 import (
 	"image"
+	"image/color"
 	"math"
 	"sync"
 )
 
-// 解析面积抗锯齿亚像素定点常量（256级精度）
+// 解析面积抗锯齿亚像素定点常量与稠密光栅化像素阈值
 const (
-	aaShift = 8
-	aaScale = 1 << aaShift
-	aaMask  = aaScale - 1
+	aaShift        = 8
+	aaScale        = 1 << aaShift
+	aaMask         = aaScale - 1
+	denseMaxPixels = 4096
 )
 
 // aaCell 保存单个像素在当前扫描行内的累计穿行高度与二倍面积
@@ -35,6 +37,14 @@ type aaCell struct {
 	next  int32
 }
 
+// aaSpan 表示单条水平覆盖率跨度，供栈上批量回调复用
+type aaSpan struct {
+	y   int
+	x0  int
+	x1  int
+	cov uint8
+}
+
 // analyticRasterizer 实现基于256级解析面积覆盖的单遍零分配光栅化器
 type analyticRasterizer struct {
 	clip       image.Rectangle
@@ -42,6 +52,11 @@ type analyticRasterizer struct {
 	rowHead    []int32
 	activeRows []int32
 	rowCells   []aaCell
+	dense      bool
+	denseW     int
+	denseCover [denseMaxPixels]int32
+	denseArea  [denseMaxPixels]int32
+	edgeCells  int
 	minY       int
 	maxY       int
 }
@@ -72,6 +87,13 @@ func releaseRasterizer(r *analyticRasterizer) {
 	if r == nil {
 		return
 	}
+	if r.dense && r.minY < r.maxY {
+		lo := r.minY * r.denseW
+		hi := r.maxY * r.denseW
+		clear(r.denseCover[lo:hi])
+		clear(r.denseArea[lo:hi])
+		r.minY = r.maxY
+	}
 	if cap(r.cells) > 1<<18 {
 		r.cells = make([]aaCell, 0, 4096)
 	}
@@ -81,26 +103,55 @@ func releaseRasterizer(r *analyticRasterizer) {
 	rasterizerPool.Put(r)
 }
 
-// reset 重置光栅器至新的像素裁剪区域并清空上次活跃行索引
+// cellCount 返回当前帧光栅化累计写入的单元格数，供预算限额记账
+// 返回: int 单元格总数
+func (r *analyticRasterizer) cellCount() int {
+	if r.dense {
+		return r.edgeCells
+	}
+	return len(r.cells)
+}
+
+// reset 重置光栅器至新的像素裁剪区域并仅清空上次脏区间
 // 入参: clip 目标裁剪矩形
 func (r *analyticRasterizer) reset(clip image.Rectangle) {
-	for _, row := range r.activeRows {
-		if int(row) < len(r.rowHead) {
-			r.rowHead[row] = -1
+	if r.dense {
+		if r.minY < r.maxY {
+			lo := r.minY * r.denseW
+			hi := r.maxY * r.denseW
+			clear(r.denseCover[lo:hi])
+			clear(r.denseArea[lo:hi])
 		}
+	} else {
+		for _, row := range r.activeRows {
+			if int(row) < len(r.rowHead) {
+				r.rowHead[row] = -1
+			}
+		}
+		r.activeRows = r.activeRows[:0]
+		r.cells = r.cells[:0]
 	}
-	r.activeRows = r.activeRows[:0]
-	r.cells = r.cells[:0]
+	r.edgeCells = 0
 	r.clip = clip
-	h := clip.Dy()
+	w, h := clip.Dx(), clip.Dy()
+	if w < 0 {
+		w = 0
+	}
 	if h < 0 {
 		h = 0
 	}
-	if len(r.rowHead) < h {
-		oldLen := len(r.rowHead)
-		r.rowHead = append(r.rowHead, make([]int32, h-oldLen)...)
-		for i := oldLen; i < h; i++ {
-			r.rowHead[i] = -1
+	if w > 0 && h > 0 && w*h <= denseMaxPixels {
+		r.dense = true
+		r.denseW = w
+	} else {
+		r.dense = false
+		r.denseW = 0
+		if len(r.rowHead) < h {
+			oldLen := len(r.rowHead)
+			r.rowHead = append(r.rowHead, make([]int32, h-oldLen)...)
+			for i := oldLen; i < h; i++ {
+				r.rowHead[i] = -1
+			}
 		}
 	}
 	r.minY = h
@@ -120,8 +171,7 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 	verbs, pts, weights := d.verbs, d.points, d.weights
 	var cur, start, srcCur, srcStart Point
 	hasOpen := false
-	isAffine := m.IsAffine()
-	if isAffine {
+	if m.IsAffine() {
 		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
 		pi, wi := 0, 0
 		for _, v := range verbs {
@@ -149,11 +199,7 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 				pi += 2
 				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
 				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
-				prev := cur
-				FlattenQuad(cur, p1, p2, tol, func(next Point) {
-					r.addLine(prev, next)
-					prev = next
-				})
+				r.addQuad(cur, p1, p2, tol)
 				cur = p2
 			case VerbCubic:
 				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
@@ -161,11 +207,7 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
 				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
 				p3 := Point{X: m0*q2.X + m1*q2.Y + m2, Y: m3*q2.X + m4*q2.Y + m5}
-				prev := cur
-				FlattenCubic(cur, p1, p2, p3, tol, func(next Point) {
-					r.addLine(prev, next)
-					prev = next
-				})
+				r.addCubic(cur, p1, p2, p3, tol)
 				cur = p3
 			case VerbConic:
 				q0, q1 := pts[pi], pts[pi+1]
@@ -258,6 +300,120 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 	}
 }
 
+// addQuad 内联分段重锚定前向差分将二次贝塞尔直接离散写入光栅器，消除闭包开销
+// 入参: p0 起点, p1 控制点, p2 终点, tol 弦高容差
+func (r *analyticRasterizer) addQuad(p0, p1, p2 Point, tol float64) {
+	ax := p0.X - 2*p1.X + p2.X
+	ay := p0.Y - 2*p1.Y + p2.Y
+	dSq := ax*ax + ay*ay
+	thresh := 4 * tol
+	if dSq <= thresh*thresh {
+		r.addLine(p0, p2)
+		return
+	}
+	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		n = 2048
+	}
+	if n <= 1 {
+		r.addLine(p0, p2)
+		return
+	}
+	dt := 1.0 / float64(n)
+	dt2 := dt * dt
+	bx := 2 * (p1.X - p0.X)
+	by := 2 * (p1.Y - p0.Y)
+	x, y := p0.X, p0.Y
+	dx := bx*dt + ax*dt2
+	dy := by*dt + ay*dt2
+	ddx := 2 * ax * dt2
+	ddy := 2 * ay * dt2
+	prev := p0
+	for i := 1; i < n; i++ {
+		if i&31 == 0 {
+			t := float64(i) * dt
+			u := 1 - t
+			x = u*u*p0.X + 2*u*t*p1.X + t*t*p2.X
+			y = u*u*p0.Y + 2*u*t*p1.Y + t*t*p2.Y
+			dx = (bx+2*ax*t)*dt + ax*dt2
+			dy = (by+2*ay*t)*dt + ay*dt2
+		} else {
+			x += dx
+			y += dy
+			dx += ddx
+			dy += ddy
+		}
+		next := Point{X: x, Y: y}
+		r.addLine(prev, next)
+		prev = next
+	}
+	r.addLine(prev, p2)
+}
+
+// addCubic 内联分段重锚定前向差分将三次贝塞尔直接离散写入光栅器，消除闭包开销
+// 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, tol 弦高容差
+func (r *analyticRasterizer) addCubic(p0, p1, p2, p3 Point, tol float64) {
+	d1x := p0.X - 2*p1.X + p2.X
+	d1y := p0.Y - 2*p1.Y + p2.Y
+	d2x := p1.X - 2*p2.X + p3.X
+	d2y := p1.Y - 2*p2.Y + p3.Y
+	dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
+	thresh := tol * (4.0 / 3.0)
+	if dSq <= thresh*thresh {
+		r.addLine(p0, p3)
+		return
+	}
+	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		n = 2048
+	}
+	if n <= 1 {
+		r.addLine(p0, p3)
+		return
+	}
+	dt := 1.0 / float64(n)
+	dt2 := dt * dt
+	dt3 := dt2 * dt
+	ax := -p0.X + 3*p1.X - 3*p2.X + p3.X
+	ay := -p0.Y + 3*p1.Y - 3*p2.Y + p3.Y
+	bx := 3 * d1x
+	by := 3 * d1y
+	cx := 3 * (p1.X - p0.X)
+	cy := 3 * (p1.Y - p0.Y)
+	x, y := p0.X, p0.Y
+	dx := ax*dt3 + bx*dt2 + cx*dt
+	dy := ay*dt3 + by*dt2 + cy*dt
+	dddx := 6 * ax * dt3
+	dddy := 6 * ay * dt3
+	ddx := dddx + 2*bx*dt2
+	ddy := dddy + 2*by*dt2
+	prev := p0
+	for i := 1; i < n; i++ {
+		if i&31 == 0 {
+			t := float64(i) * dt
+			u := 1 - t
+			uu, tt := u*u, t*t
+			x = uu*u*p0.X + 3*uu*t*p1.X + 3*u*tt*p2.X + tt*t*p3.X
+			y = uu*u*p0.Y + 3*uu*t*p1.Y + 3*u*tt*p2.Y + tt*t*p3.Y
+			dx = (3*ax*tt+2*bx*t+cx)*dt + (3*ax*t+bx)*dt2 + ax*dt3
+			dy = (3*ay*tt+2*by*t+cy)*dt + (3*ay*t+by)*dt2 + ay*dt3
+			ddx = (6*ax*t+2*bx)*dt2 + dddx
+			ddy = (6*ay*t+2*by)*dt2 + dddy
+		} else {
+			x += dx
+			y += dy
+			dx += ddx
+			dy += ddy
+			ddx += dddx
+			ddy += dddy
+		}
+		next := Point{X: x, Y: y}
+		r.addLine(prev, next)
+		prev = next
+	}
+	r.addLine(prev, p3)
+}
+
 // addLine 将单条浮点有向线段转换为256级亚像素精确面积与覆盖单元格
 // 入参: p0 起点, p1 终点
 func (r *analyticRasterizer) addLine(p0, p1 Point) {
@@ -320,19 +476,56 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 			r.addCell(ey0, 0, int32(fy1-fy0)*dir, 0)
 			return
 		}
-		curY := fy0
-		for row := ey0; row <= ey1; row++ {
-			nextY := int64(row+1) << aaShift
-			if nextY > fy1 {
-				nextY = fy1
-			}
-			r.addCell(row, 0, int32(nextY-curY)*dir, 0)
-			curY = nextY
+		cov0 := int32((int64(ey0+1)<<aaShift)-fy0) * dir
+		r.addCell(ey0, 0, cov0, 0)
+		fullCov := int32(aaScale) * dir
+		for row := ey0 + 1; row < ey1; row++ {
+			r.addCell(row, 0, fullCov, 0)
 		}
+		cov1 := int32(fy1-(int64(ey1)<<aaShift)) * dir
+		r.addCell(ey1, 0, cov1, 0)
 		return
 	}
 	fx0 := fastRoundInt64((x0 - minXf) * aaScale)
 	fx1 := fastRoundInt64((x1 - minXf) * aaScale)
+	if fx0 == fx1 {
+		w := int32(r.clip.Dx())
+		ex := int32(fx0 >> aaShift)
+		if ex >= w {
+			return
+		}
+		rx2 := int32(0)
+		if ex < 0 {
+			ex = 0
+		} else {
+			rx2 = int32(fx0&aaMask) * 2
+		}
+		if ey0 == ey1 {
+			c := int32(fy1-fy0) * dir
+			r.addCell(ey0, ex, c, c*rx2)
+			return
+		}
+		cov0 := int32((int64(ey0+1)<<aaShift)-fy0) * dir
+		r.addCell(ey0, ex, cov0, cov0*rx2)
+		fullCov := int32(aaScale) * dir
+		fullArea := fullCov * rx2
+		if r.dense {
+			idx := (ey0+1)*r.denseW + int(ex)
+			for row := ey0 + 1; row < ey1; row++ {
+				r.denseCover[idx] += fullCov
+				r.denseArea[idx] += fullArea
+				idx += r.denseW
+			}
+			r.edgeCells += ey1 - ey0 - 1
+		} else {
+			for row := ey0 + 1; row < ey1; row++ {
+				r.addCell(row, ex, fullCov, fullArea)
+			}
+		}
+		cov1 := int32(fy1-(int64(ey1)<<aaShift)) * dir
+		r.addCell(ey1, ex, cov1, cov1*rx2)
+		return
+	}
 	if ey0 == ey1 {
 		r.addScanlineSeg(ey0, fx0, fx1, int32(fy1-fy0)*dir)
 		return
@@ -372,29 +565,9 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 	if fx0 >= maxFX && fx1 >= maxFX {
 		return
 	}
-	if fx0 == fx1 {
-		ex := int32(fx0 >> aaShift)
-		if ex < 0 {
-			r.addCell(row, 0, cover, 0)
-			return
-		}
-		if ex >= w {
-			return
-		}
-		rx := int32(fx0 & aaMask)
-		r.addCell(row, ex, cover, cover*(rx*2))
-		return
-	}
 	ex0 := int32(fx0 >> aaShift)
 	ex1 := int32(fx1 >> aaShift)
 	if ex0 == ex1 {
-		if ex0 < 0 {
-			r.addCell(row, 0, cover, 0)
-			return
-		}
-		if ex0 >= w {
-			return
-		}
 		rx0 := int32(fx0 & aaMask)
 		rx1 := int32(fx1 & aaMask)
 		r.addCell(row, ex0, cover, cover*(rx0+rx1))
@@ -475,9 +648,16 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 	}
 }
 
-// addCell 向指定扫描行的单元格链表追加单条面积覆盖记录，相邻同坐标单元格原地合并
+// addCell 向稠密数组或扫描行单元格链表累加单条面积覆盖记录
 // 入参: row 相对行号, x 相对像素X, cover 高度覆盖, area 二倍梯形面积
 func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
+	if r.dense {
+		idx := row*r.denseW + int(x)
+		r.denseCover[idx] += cover
+		r.denseArea[idx] += area
+		r.edgeCells++
+		return
+	}
 	head := r.rowHead[row]
 	if head == -1 {
 		r.activeRows = append(r.activeRows, int32(row))
@@ -491,15 +671,80 @@ func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
 	r.rowHead[row] = idx
 }
 
-// sweep 扫描全部活跃行并按填充规则合并同坐标单元格，以连续Run-Length Span形式回调输出覆盖率
-// 入参: rule 填充规则, emit 跨度回调(设备行Y, 起始设备X, 结束设备X(不含), 覆盖率[1..255])
-func (r *analyticRasterizer) sweep(rule FillRule, emit func(y, x0, x1 int, cov uint8)) {
+// sweepBatch 扫描全部活跃行并以64项栈上批缓冲批量回调输出覆盖率跨度
+// 入参: rule 填充规则, emit 跨度批回调
+func (r *analyticRasterizer) sweepBatch(rule FillRule, emit func(spans []aaSpan)) {
 	if r.minY >= r.maxY {
 		return
 	}
 	w := r.clip.Dx()
 	minX := r.clip.Min.X
 	minY := r.clip.Min.Y
+	var batch [64]aaSpan
+	nb := 0
+	push := func(y, x0, x1 int, cov uint8) {
+		batch[nb] = aaSpan{y: y, x0: x0, x1: x1, cov: cov}
+		nb++
+		if nb == len(batch) {
+			emit(batch[:nb])
+			nb = 0
+		}
+	}
+	if r.dense {
+		for row := r.minY; row < r.maxY; row++ {
+			base := row * w
+			covRow := r.denseCover[base : base+w]
+			areaRow := r.denseArea[base : base+w]
+			y := minY + row
+			cover := int32(0)
+			x := 0
+			for x < w {
+				cCov := covRow[x]
+				cArea := areaRow[x]
+				if cCov == 0 && cArea == 0 {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					x0 := x
+					x++
+					for x < w && covRow[x] == 0 && areaRow[x] == 0 {
+						x++
+					}
+					if spanA > 0 {
+						push(y, minX+x0, minX+x, spanA)
+					}
+					continue
+				}
+				area := (cover << (aaShift + 1)) + (cCov << (aaShift + 1)) - cArea
+				a := calcCoverage(area, rule)
+				cover += cCov
+				x0 := x
+				x++
+				if x < w && covRow[x] == 0 && areaRow[x] == 0 {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					spanStart := x
+					x++
+					for x < w && covRow[x] == 0 && areaRow[x] == 0 {
+						x++
+					}
+					if a > 0 {
+						if a == spanA {
+							push(y, minX+x0, minX+x, a)
+							continue
+						}
+						push(y, minX+x0, minX+x0+1, a)
+					}
+					if spanA > 0 {
+						push(y, minX+spanStart, minX+x, spanA)
+					}
+				} else if a > 0 {
+					push(y, minX+x0, minX+x0+1, a)
+				}
+			}
+		}
+		if nb > 0 {
+			emit(batch[:nb])
+		}
+		return
+	}
 	for row := r.minY; row < r.maxY; row++ {
 		head := r.rowHead[row]
 		if head == -1 {
@@ -539,16 +784,197 @@ func (r *analyticRasterizer) sweep(rule FillRule, emit func(y, x0, x1 int, cov u
 				spanA := calcCoverage(cover<<(aaShift+1), rule)
 				if a > 0 && x >= 0 && x < w {
 					if a == spanA {
-						emit(y, minX+x, minX+spanEnd, a)
+						push(y, minX+x, minX+spanEnd, a)
 						continue
 					}
-					emit(y, minX+x, minX+x+1, a)
+					push(y, minX+x, minX+x+1, a)
 				}
 				if spanA > 0 {
-					emit(y, minX+spanStart, minX+spanEnd, spanA)
+					push(y, minX+spanStart, minX+spanEnd, spanA)
 				}
 			} else if a > 0 && x >= 0 && x < w {
-				emit(y, minX+x, minX+x+1, a)
+				push(y, minX+x, minX+x+1, a)
+			}
+		}
+	}
+	if nb > 0 {
+		emit(batch[:nb])
+	}
+}
+
+// blendSolidClippedSpanRGBA8 将纯色预乘RGBA8跨度结合可选裁剪掩码与混合模式写入目标行
+// 入参: rowData 目标行字节切片, px 预乘RGBA8像素, blend 混合模式, origin 目标原点, tileRect 瓦片矩形, tw 瓦片宽度, clipMask 可选裁剪掩码, y 设备行Y, x0 起始X, x1 结束X, cov 覆盖率
+func blendSolidClippedSpanRGBA8(rowData []byte, px color.RGBA, blend BlendMode, origin image.Point, tileRect image.Rectangle, tw int, clipMask []byte, y, x0, x1 int, cov uint8) {
+	if cov == 0 || x0 >= x1 {
+		return
+	}
+	if clipMask == nil && blend == BlendNormal {
+		off := (x0 - origin.X) * 4
+		if x1-x0 == 1 {
+			blendPixelRGBA8(rowData[off:], px.R, px.G, px.B, px.A, cov, BlendNormal)
+			return
+		}
+		blendSolidSpanRGBA8(rowData[off:], px.R, px.G, px.B, px.A, cov, x1-x0)
+		return
+	}
+	mRow := (y - tileRect.Min.Y) * tw
+	if clipMask != nil && blend == BlendNormal {
+		x := x0
+		for x < x1 {
+			mc := clipMask[mRow+(x-tileRect.Min.X)]
+			if mc == 0 {
+				x++
+				continue
+			}
+			if mc == 255 {
+				runStart := x
+				x++
+				for x < x1 && clipMask[mRow+(x-tileRect.Min.X)] == 255 {
+					x++
+				}
+				blendSolidSpanRGBA8(rowData[(runStart-origin.X)*4:], px.R, px.G, px.B, px.A, cov, x-runStart)
+				continue
+			}
+			c := uint8(div255(uint32(cov) * uint32(mc)))
+			if c != 0 {
+				blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, c, BlendNormal)
+			}
+			x++
+		}
+		return
+	}
+	for x := x0; x < x1; x++ {
+		c := cov
+		if clipMask != nil {
+			mc := clipMask[mRow+(x-tileRect.Min.X)]
+			if mc == 0 {
+				continue
+			}
+			c = uint8(div255(uint32(cov) * uint32(mc)))
+			if c == 0 {
+				continue
+			}
+		}
+		blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, c, blend)
+	}
+}
+
+// sweepSolidRGBA8 零闭包将解析光栅器覆盖率直接合成纯色到RGBA8 sRGB表面
+// 入参: rule 填充规则, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码, px 预乘纯色, blend 混合模式
+func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte, px color.RGBA, blend BlendMode) {
+	if r.minY >= r.maxY {
+		return
+	}
+	w := r.clip.Dx()
+	minX := r.clip.Min.X
+	minY := r.clip.Min.Y
+	tw := tileRect.Dx()
+	drawSpan := func(rowData []byte, y, x0, x1 int, cov uint8) {
+		blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, x0, x1, cov)
+	}
+	if r.dense {
+		for row := r.minY; row < r.maxY; row++ {
+			base := row * w
+			covRow := r.denseCover[base : base+w]
+			areaRow := r.denseArea[base : base+w]
+			y := minY + row
+			rowData := target.Data[(y-origin.Y)*target.Stride:]
+			cover := int32(0)
+			x := 0
+			for x < w {
+				cCov := covRow[x]
+				cArea := areaRow[x]
+				if cCov == 0 && cArea == 0 {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					x0 := x
+					x++
+					for x < w && covRow[x] == 0 && areaRow[x] == 0 {
+						x++
+					}
+					if spanA > 0 {
+						drawSpan(rowData, y, minX+x0, minX+x, spanA)
+					}
+					continue
+				}
+				area := (cover << (aaShift + 1)) + (cCov << (aaShift + 1)) - cArea
+				a := calcCoverage(area, rule)
+				cover += cCov
+				x0 := x
+				x++
+				if x < w && covRow[x] == 0 && areaRow[x] == 0 {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					spanStart := x
+					x++
+					for x < w && covRow[x] == 0 && areaRow[x] == 0 {
+						x++
+					}
+					if a > 0 {
+						if a == spanA {
+							drawSpan(rowData, y, minX+x0, minX+x, a)
+							continue
+						}
+						drawSpan(rowData, y, minX+x0, minX+x0+1, a)
+					}
+					if spanA > 0 {
+						drawSpan(rowData, y, minX+spanStart, minX+x, spanA)
+					}
+				} else if a > 0 {
+					drawSpan(rowData, y, minX+x0, minX+x0+1, a)
+				}
+			}
+		}
+		return
+	}
+	for row := r.minY; row < r.maxY; row++ {
+		head := r.rowHead[row]
+		if head == -1 {
+			continue
+		}
+		rc := r.rowCells[:0]
+		for idx := head; idx != -1; idx = r.cells[idx].next {
+			rc = append(rc, r.cells[idx])
+		}
+		r.rowCells = rc
+		sortAACells(rc)
+		y := minY + row
+		rowData := target.Data[(y-origin.Y)*target.Stride:]
+		cover := int32(0)
+		i := 0
+		n := len(rc)
+		for i < n {
+			x := int(rc[i].x)
+			cellCov := rc[i].cover
+			cellArea := rc[i].area
+			i++
+			for i < n && int(rc[i].x) == x {
+				cellCov += rc[i].cover
+				cellArea += rc[i].area
+				i++
+			}
+			area := (cover << (aaShift + 1)) + (cellCov << (aaShift + 1)) - cellArea
+			a := calcCoverage(area, rule)
+			cover += cellCov
+			spanEnd := w
+			if i < n {
+				if nx := int(rc[i].x); nx < spanEnd {
+					spanEnd = nx
+				}
+			}
+			spanStart := x + 1
+			if spanStart < spanEnd {
+				spanA := calcCoverage(cover<<(aaShift+1), rule)
+				if a > 0 && x >= 0 && x < w {
+					if a == spanA {
+						drawSpan(rowData, y, minX+x, minX+spanEnd, a)
+						continue
+					}
+					drawSpan(rowData, y, minX+x, minX+x+1, a)
+				}
+				if spanA > 0 {
+					drawSpan(rowData, y, minX+spanStart, minX+spanEnd, spanA)
+				}
+			} else if a > 0 && x >= 0 && x < w {
+				drawSpan(rowData, y, minX+x, minX+x+1, a)
 			}
 		}
 	}

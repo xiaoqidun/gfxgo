@@ -86,7 +86,16 @@ func (p Point) LenSq() float64 {
 // Norm 返回单位方向向量，零向量返回原点
 // 返回: Point 单位向量
 func (p Point) Norm() Point {
-	l := p.Len()
+	ax, ay := math.Abs(p.X), math.Abs(p.Y)
+	if ax < 1e150 && ay < 1e150 {
+		sq := p.X*p.X + p.Y*p.Y
+		if sq > DefaultEpsilon*DefaultEpsilon {
+			inv := 1.0 / math.Sqrt(sq)
+			return Point{X: p.X * inv, Y: p.Y * inv}
+		}
+		return Point{}
+	}
+	l := math.Hypot(p.X, p.Y)
 	if !(l > DefaultEpsilon && l-l == 0) {
 		return Point{}
 	}

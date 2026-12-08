@@ -531,7 +531,7 @@ func flattenSubpathsInto(path Path, tol float64, subs *[]flatSubpath, pts *[]Poi
 			pi += 2
 			if curIdx >= 0 {
 				before := len(pOut)
-				FlattenQuad(last, p1, p2, tol, func(p Point) { pOut = append(pOut, p) })
+				pOut = appendFlatQuad(pOut, last, p1, p2, tol)
 				sOut[curIdx].count += len(pOut) - before
 				sOut[curIdx].drawn = true
 				last = p2
@@ -541,7 +541,7 @@ func flattenSubpathsInto(path Path, tol float64, subs *[]flatSubpath, pts *[]Poi
 			pi += 3
 			if curIdx >= 0 {
 				before := len(pOut)
-				FlattenCubic(last, p1, p2, p3, tol, func(p Point) { pOut = append(pOut, p) })
+				pOut = appendFlatCubic(pOut, last, p1, p2, p3, tol)
 				sOut[curIdx].count += len(pOut) - before
 				sOut[curIdx].drawn = true
 				last = p3
@@ -787,25 +787,35 @@ func emitLineCap(out *PathBuilder, pivot, dir, from, to Point, halfW float64, ca
 	}
 }
 
-// emitArcToBuilder 沿圆心从法线n0向n1按弦高容差直接向PathBuilder写入中间圆弧点，避免临时切片逃逸分配
+// emitArcToBuilder 沿圆心从法线n0向n1以复数旋转递推向PathBuilder写入中间圆弧点
 // 入参: out 输出路径构造器, center 圆心, n0 起始单位法线, n1 终止单位法线, radius 半径, cw 是否按正角度方向旋转, tol 容差
 func emitArcToBuilder(out *PathBuilder, center, n0, n1 Point, radius float64, cw bool, tol float64) {
 	a0, da, steps := computeArcSweep(n0, n1, radius, cw, tol)
+	if steps <= 1 {
+		return
+	}
+	sin0, cos0 := math.Sincos(a0)
+	sinD, cosD := math.Sincos(da / float64(steps))
+	vx, vy := radius*cos0, radius*sin0
 	for i := 1; i < steps; i++ {
-		ang := a0 + da*float64(i)/float64(steps)
-		s, c := math.Sincos(ang)
-		out.LineTo(Point{X: center.X + radius*c, Y: center.Y + radius*s})
+		vx, vy = vx*cosD-vy*sinD, vx*sinD+vy*cosD
+		out.LineTo(Point{X: center.X + vx, Y: center.Y + vy})
 	}
 }
 
-// appendArcPoints 沿圆心从法线n0向n1按弦高容差插入中间圆弧点
+// appendArcPoints 沿圆心从法线n0向n1以复数旋转递推插入中间圆弧点
 // 入参: dst 目标链指针, center 圆心, n0 起始单位法线, n1 终止单位法线, radius 半径, cw 是否按正角度方向旋转, tol 容差
 func appendArcPoints(dst *[]Point, center, n0, n1 Point, radius float64, cw bool, tol float64) {
 	a0, da, steps := computeArcSweep(n0, n1, radius, cw, tol)
+	if steps <= 1 {
+		return
+	}
+	sin0, cos0 := math.Sincos(a0)
+	sinD, cosD := math.Sincos(da / float64(steps))
+	vx, vy := radius*cos0, radius*sin0
 	for i := 1; i < steps; i++ {
-		ang := a0 + da*float64(i)/float64(steps)
-		s, c := math.Sincos(ang)
-		*dst = append(*dst, Point{X: center.X + radius*c, Y: center.Y + radius*s})
+		vx, vy = vx*cosD-vy*sinD, vx*sinD+vy*cosD
+		*dst = append(*dst, Point{X: center.X + vx, Y: center.Y + vy})
 	}
 }
 

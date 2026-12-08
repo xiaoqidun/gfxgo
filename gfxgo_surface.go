@@ -20,6 +20,17 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"math/bits"
+	"sync"
+	"sync/atomic"
+)
+
+// 像素缓冲分档池配置常量（64KB至64MB半倍步长共21档，总预算上限256MB）
+const (
+	surfacePoolMinShift = 16
+	surfacePoolMaxShift = 26
+	surfacePoolTiers    = (surfacePoolMaxShift-surfacePoolMinShift)*2 + 1
+	surfacePoolMaxBytes = 256 << 20
 )
 
 // PixelFormat 定义统一像素表面的通道排列与位深格式
@@ -36,7 +47,22 @@ const (
 	PixelGray16
 )
 
-// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深及image.Image零拷贝互操作
+// pooledSurfaceBuf 持有池化表面底层切片与幂等归还标记，支持Surface值拷贝而不复制锁
+type pooledSurfaceBuf struct {
+	buf      []byte
+	tier     int
+	released atomic.Bool
+}
+
+// surfaceBufPool 按半倍步长21档缓存大像素表面字节切片并严格限制总驻留字节数
+type surfaceBufPool struct {
+	mu       sync.Mutex
+	tiers    [surfacePoolTiers][][]byte
+	curBytes int64
+	maxBytes int64
+}
+
+// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深、不透明元数据及image.Image零拷贝互操作
 type Surface struct {
 	ID       uint64
 	Width    int
@@ -45,7 +71,116 @@ type Surface struct {
 	Channels int
 	Format   PixelFormat
 	Space    ColorSpace
+	Opaque   bool
 	Data     []byte
+	pooled   *pooledSurfaceBuf
+}
+
+// ycbcrCrToR、ycbcrCbToG、ycbcrCrToG、ycbcrCbToB与globalSurfacePool分别保存YCbCr查找表与全局像素缓冲池
+var (
+	ycbcrCrToR        [256]int32
+	ycbcrCbToG        [256]int32
+	ycbcrCrToG        [256]int32
+	ycbcrCbToB        [256]int32
+	globalSurfacePool = surfaceBufPool{maxBytes: surfacePoolMaxBytes}
+)
+
+// init 预计算YCbCr到RGB精确整数查找表
+func init() {
+	for i := range 256 {
+		c := int32(i) - 128
+		ycbcrCrToR[i] = 91881 * c
+		ycbcrCbToG[i] = -22554 * c
+		ycbcrCrToG[i] = -46802 * c
+		ycbcrCbToB[i] = 116130 * c
+	}
+}
+
+// surfacePoolTier 返回满足所需字节数的最小半倍步长分档编号与档位容量，超出池范围返回-1
+// 入参: size 所需字节数
+// 返回: int 分档索引, int 档位容量
+func surfacePoolTier(size int) (int, int) {
+	if size < 1<<surfacePoolMinShift || size > 1<<surfacePoolMaxShift {
+		return -1, size
+	}
+	shift := bits.Len(uint(size - 1))
+	if shift <= surfacePoolMinShift {
+		return 0, 1 << surfacePoolMinShift
+	}
+	base := (shift - surfacePoolMinShift) * 2
+	mid := 3 << (shift - 2)
+	if size <= mid {
+		return base - 1, mid
+	}
+	return base, 1 << shift
+}
+
+// get 从分档缓冲池借出满足所需字节数的底层缓冲切片与归还句柄
+// 入参: size 所需字节数
+// 返回: []byte 像素切片, *pooledSurfaceBuf 池归还句柄
+func (p *surfaceBufPool) get(size int) ([]byte, *pooledSurfaceBuf) {
+	tier, allocCap := surfacePoolTier(size)
+	if tier < 0 {
+		return make([]byte, size), nil
+	}
+	p.mu.Lock()
+	list := p.tiers[tier]
+	if n := len(list); n > 0 {
+		buf := list[n-1]
+		list[n-1] = nil
+		p.tiers[tier] = list[:n-1]
+		p.curBytes -= int64(cap(buf))
+		p.mu.Unlock()
+		return buf[:size], &pooledSurfaceBuf{buf: buf, tier: tier}
+	}
+	p.mu.Unlock()
+	buf := make([]byte, allocCap)
+	return buf[:size], &pooledSurfaceBuf{buf: buf, tier: tier}
+}
+
+// put 在总字节预算上限内回收分档缓冲切片，超限缓冲直接丢弃交由GC回收
+// 入参: h 池归还句柄
+func (p *surfaceBufPool) put(h *pooledSurfaceBuf) {
+	if h == nil || !h.released.CompareAndSwap(false, true) {
+		return
+	}
+	buf := h.buf
+	tier := h.tier
+	h.buf = nil
+	if len(buf) == 0 {
+		return
+	}
+	sz := int64(cap(buf))
+	p.mu.Lock()
+	if p.curBytes+sz <= p.maxBytes {
+		p.tiers[tier] = append(p.tiers[tier], buf[:cap(buf)])
+		p.curBytes += sz
+	}
+	p.mu.Unlock()
+}
+
+// validImagePixBuffer 校验标准库平面图像底层切片与行跨度足以安全覆盖矩形区域
+// 入参: pix 像素字节切片, offset 起点偏移, stride 行字节跨度, rowBytes 有效行字节数, height 行数
+// 返回: bool 底层切片布局是否合法
+func validImagePixBuffer(pix []byte, offset, stride, rowBytes, height int) bool {
+	if offset < 0 || stride < rowBytes || height <= 0 || rowBytes <= 0 || offset >= len(pix) {
+		return false
+	}
+	need := int64(height-1)*int64(stride) + int64(rowBytes)
+	return int64(len(pix)-offset) >= need
+}
+
+// validYCbCrImage 校验标准库*image.YCbCr的亮度与色度平面底层切片足以覆盖边界矩形
+// 入参: src YCbCr源图像, b 有效边界矩形
+// 返回: bool 平面布局是否合法
+func validYCbCrImage(src *image.YCbCr, b image.Rectangle) bool {
+	w, h := b.Dx(), b.Dy()
+	if !validImagePixBuffer(src.Y, src.YOffset(b.Min.X, b.Min.Y), src.YStride, w, h) {
+		return false
+	}
+	c0 := src.COffset(b.Min.X, b.Min.Y)
+	cLast := src.COffset(b.Max.X-1, b.Max.Y-1)
+	return c0 >= 0 && cLast >= c0 && cLast < len(src.Cb) && cLast < len(src.Cr)
 }
 
 // Channels 返回像素格式对应的颜色或掩码通道数
@@ -78,22 +213,32 @@ func (f PixelFormat) BytesPerPixel() int {
 	}
 }
 
+// surfaceByteLayout 校验表面尺寸并计算行步幅与总字节数
+// 入参: w 宽度, h 高度, format 像素格式
+// 返回: int 行步幅, int 总字节数, error 参数错误
+func surfaceByteLayout(w, h int, format PixelFormat) (int, int, error) {
+	if w <= 0 || h <= 0 {
+		return 0, 0, ErrInvalid
+	}
+	bpp := format.BytesPerPixel()
+	if int64(w) > int64(math.MaxInt)/int64(bpp) {
+		return 0, 0, ErrInvalid
+	}
+	stride := w * bpp
+	if int64(h) > int64(math.MaxInt)/int64(stride) {
+		return 0, 0, ErrInvalid
+	}
+	return stride, stride * h, nil
+}
+
 // NewSurface 分配指定尺寸、格式与色彩空间的新像素表面
 // 入参: w 宽度, h 高度, format 像素格式, space 色彩空间
 // 返回: *Surface 像素表面, error 参数错误
 func NewSurface(w, h int, format PixelFormat, space ColorSpace) (*Surface, error) {
-	if w <= 0 || h <= 0 {
-		return nil, ErrInvalid
+	stride, total, err := surfaceByteLayout(w, h, format)
+	if err != nil {
+		return nil, err
 	}
-	bpp := format.BytesPerPixel()
-	if int64(w) > int64(math.MaxInt)/int64(bpp) {
-		return nil, ErrInvalid
-	}
-	stride := w * bpp
-	if int64(h) > int64(math.MaxInt)/int64(stride) {
-		return nil, ErrInvalid
-	}
-	total := stride * h
 	return &Surface{
 		ID:       allocResourceID(),
 		Width:    w,
@@ -102,8 +247,59 @@ func NewSurface(w, h int, format PixelFormat, space ColorSpace) (*Surface, error
 		Channels: format.Channels(),
 		Format:   format,
 		Space:    space,
+		Opaque:   format == PixelGray8 || format == PixelGray16,
 		Data:     make([]byte, total),
 	}, nil
+}
+
+// AcquireSurface 从受总字节预算管控的分档池获取清零后的像素表面，使用完毕后可调用Release归还
+// 入参: w 宽度, h 高度, format 像素格式, space 色彩空间
+// 返回: *Surface 像素表面, error 参数错误
+func AcquireSurface(w, h int, format PixelFormat, space ColorSpace) (*Surface, error) {
+	s, err := acquireSurfaceRaw(w, h, format, space)
+	if err != nil {
+		return nil, err
+	}
+	clear(s.Data)
+	return s, nil
+}
+
+// acquireSurfaceRaw 从分档池获取未清零像素表面供全覆盖写入路径使用
+// 入参: w 宽度, h 高度, format 像素格式, space 色彩空间
+// 返回: *Surface 像素表面, error 参数错误
+func acquireSurfaceRaw(w, h int, format PixelFormat, space ColorSpace) (*Surface, error) {
+	stride, total, err := surfaceByteLayout(w, h, format)
+	if err != nil {
+		return nil, err
+	}
+	data, handle := globalSurfacePool.get(total)
+	return &Surface{
+		ID:       allocResourceID(),
+		Width:    w,
+		Height:   h,
+		Stride:   stride,
+		Channels: format.Channels(),
+		Format:   format,
+		Space:    space,
+		Opaque:   format == PixelGray8 || format == PixelGray16,
+		Data:     data,
+		pooled:   handle,
+	}, nil
+}
+
+// Release 幂等归还由池借用的像素表面底层缓冲，普通Surface调用为空操作
+func (s *Surface) Release() {
+	if s == nil || s.pooled == nil {
+		return
+	}
+	h := s.pooled
+	s.pooled = nil
+	s.Data = nil
+	s.Width = 0
+	s.Height = 0
+	s.Stride = 0
+	s.Opaque = false
+	globalSurfacePool.put(h)
 }
 
 // SurfaceFromRGBA 零拷贝包装标准库*image.RGBA为PixelRGBA8Premul表面
@@ -134,6 +330,7 @@ func SurfaceFromRGBA(img *image.RGBA, space ColorSpace) (*Surface, error) {
 		Channels: 4,
 		Format:   PixelRGBA8Premul,
 		Space:    space,
+		Opaque:   false,
 		Data:     img.Pix[offset:],
 	}, nil
 }
@@ -142,13 +339,27 @@ func SurfaceFromRGBA(img *image.RGBA, space ColorSpace) (*Surface, error) {
 // 入参: img 源图像, space 色彩空间
 // 返回: *Surface 像素表面, error 转换错误
 func SurfaceFromImage(img image.Image, space ColorSpace) (*Surface, error) {
-	return SurfaceFromImageContext(context.Background(), img, space)
+	return surfaceFromImageInternal(context.Background(), img, space, false)
 }
 
 // SurfaceFromImageContext 将任意标准库image.Image高速转换为Surface并响应Context取消
 // 入参: ctx 取消Context, img 源图像, space 色彩空间
 // 返回: *Surface 像素表面, error 转换或取消错误
 func SurfaceFromImageContext(ctx context.Context, img image.Image, space ColorSpace) (*Surface, error) {
+	return surfaceFromImageInternal(ctx, img, space, false)
+}
+
+// SurfaceFromImagePooledContext 将标准库image.Image高速转换为池化Surface并在完毕后支持Release归还，*image.RGBA仍走零拷贝路径（不占池，Release为空操作）
+// 入参: ctx 取消Context, img 源图像, space 色彩空间
+// 返回: *Surface 像素表面, error 转换或取消错误
+func SurfaceFromImagePooledContext(ctx context.Context, img image.Image, space ColorSpace) (*Surface, error) {
+	return surfaceFromImageInternal(ctx, img, space, true)
+}
+
+// surfaceFromImageInternal 执行各标准图像格式到Surface的高速精确转换与不透明性追踪
+// 入参: ctx 取消Context, img 源图像, space 色彩空间, pooled 是否从分档池分配缓冲
+// 返回: *Surface 像素表面, error 转换或取消错误
+func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorSpace, pooled bool) (*Surface, error) {
 	if img == nil {
 		return nil, ErrInvalid
 	}
@@ -166,79 +377,166 @@ func SurfaceFromImageContext(ctx context.Context, img image.Image, space ColorSp
 	if w <= 0 || h <= 0 {
 		return nil, ErrInvalid
 	}
+	alloc := func(format PixelFormat) (*Surface, error) {
+		if pooled {
+			return acquireSurfaceRaw(w, h, format, space)
+		}
+		return NewSurface(w, h, format, space)
+	}
 	switch src := img.(type) {
 	case *image.NRGBA:
-		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		rowBytes := w * 4
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, rowBytes, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA8Premul)
 		if err != nil {
 			return nil, err
 		}
+		const alphaMask64 = uint64(0xFF000000FF000000)
+		allOpaque := true
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
-			dOff := y * s.Stride
-			for range w {
-				sr, sg, sb, sa := src.Pix[sOff], src.Pix[sOff+1], src.Pix[sOff+2], src.Pix[sOff+3]
-				if sa == 255 {
-					s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = sr, sg, sb, 255
-				} else if sa > 0 {
-					a := uint32(sa)
-					s.Data[dOff] = uint8(div255(uint32(sr) * a))
-					s.Data[dOff+1] = uint8(div255(uint32(sg) * a))
-					s.Data[dOff+2] = uint8(div255(uint32(sb) * a))
-					s.Data[dOff+3] = sa
+			sRow := src.Pix[sOff : sOff+rowBytes]
+			dRow := s.Data[y*s.Stride : y*s.Stride+rowBytes]
+			rowOpaque := true
+			i := 0
+			for ; i+32 <= rowBytes; i += 32 {
+				a := binary.LittleEndian.Uint64(sRow[i:]) &
+					binary.LittleEndian.Uint64(sRow[i+8:]) &
+					binary.LittleEndian.Uint64(sRow[i+16:]) &
+					binary.LittleEndian.Uint64(sRow[i+24:])
+				if a&alphaMask64 != alphaMask64 {
+					rowOpaque = false
+					break
 				}
-				sOff += 4
-				dOff += 4
+			}
+			if rowOpaque {
+				for ; i+8 <= rowBytes; i += 8 {
+					if binary.LittleEndian.Uint64(sRow[i:])&alphaMask64 != alphaMask64 {
+						rowOpaque = false
+						break
+					}
+				}
+			}
+			if rowOpaque {
+				for ; i < rowBytes; i += 4 {
+					if sRow[i+3] != 255 {
+						rowOpaque = false
+						break
+					}
+				}
+			}
+			if rowOpaque {
+				copy(dRow, sRow)
+				continue
+			}
+			allOpaque = false
+			if i > 0 {
+				copy(dRow[:i], sRow[:i])
+			}
+			for ; i < rowBytes; i += 4 {
+				sa := sRow[i+3]
+				if sa == 255 {
+					dRow[i], dRow[i+1], dRow[i+2], dRow[i+3] = sRow[i], sRow[i+1], sRow[i+2], 255
+				} else if sa == 0 {
+					binary.LittleEndian.PutUint32(dRow[i:], 0)
+				} else {
+					a := uint32(sa)
+					dRow[i] = uint8(div255(uint32(sRow[i]) * a))
+					dRow[i+1] = uint8(div255(uint32(sRow[i+1]) * a))
+					dRow[i+2] = uint8(div255(uint32(sRow[i+2]) * a))
+					dRow[i+3] = sa
+				}
 			}
 		}
+		s.Opaque = allOpaque
 		return s, nil
 	case *image.Alpha:
-		s, err := NewSurface(w, h, PixelAlpha8, space)
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelAlpha8)
 		if err != nil {
 			return nil, err
 		}
+		allOpaque := true
 		for y := range h {
 			if y&63 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
-			copy(s.Data[y*s.Stride:y*s.Stride+w], src.Pix[sOff:sOff+w])
+			sRow := src.Pix[sOff : sOff+w]
+			copy(s.Data[y*s.Stride:y*s.Stride+w], sRow)
+			if allOpaque {
+				for _, v := range sRow {
+					if v != 255 {
+						allOpaque = false
+						break
+					}
+				}
+			}
 		}
+		s.Opaque = allOpaque
 		return s, nil
 	case *image.Gray:
-		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA8Premul)
 		if err != nil {
 			return nil, err
 		}
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
-			dOff := y * s.Stride
-			for x := range w {
-				v := src.Pix[sOff+x]
-				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = v, v, v, 255
-				dOff += 4
+			sRow := src.Pix[sOff : sOff+w]
+			dRow := s.Data[y*s.Stride : y*s.Stride+w*4]
+			x, do := 0, 0
+			for ; x+4 <= w; x += 4 {
+				v0, v1, v2, v3 := uint32(sRow[x]), uint32(sRow[x+1]), uint32(sRow[x+2]), uint32(sRow[x+3])
+				p0 := v0*0x010101 | 0xFF000000
+				p1 := v1*0x010101 | 0xFF000000
+				p2 := v2*0x010101 | 0xFF000000
+				p3 := v3*0x010101 | 0xFF000000
+				binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
+				binary.LittleEndian.PutUint64(dRow[do+8:], uint64(p2)|uint64(p3)<<32)
+				do += 16
+			}
+			for ; x < w; x++ {
+				v := uint32(sRow[x])
+				binary.LittleEndian.PutUint32(dRow[do:], v*0x010101|0xFF000000)
+				do += 4
 			}
 		}
+		s.Opaque = true
 		return s, nil
 	case *image.Gray16:
-		s, err := NewSurface(w, h, PixelRGBA16Premul, space)
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w*2, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA16Premul)
 		if err != nil {
 			return nil, err
 		}
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
@@ -254,38 +552,34 @@ func SurfaceFromImageContext(ctx context.Context, img image.Image, space ColorSp
 				dOff += 8
 			}
 		}
+		s.Opaque = true
 		return s, nil
 	case *image.YCbCr:
-		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if !validYCbCrImage(src, b) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA8Premul)
 		if err != nil {
 			return nil, err
 		}
-		for y := range h {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sy := b.Min.Y + y
-			dOff := y * s.Stride
-			for x := range w {
-				sx := b.Min.X + x
-				yi := src.YOffset(sx, sy)
-				ci := src.COffset(sx, sy)
-				r, g, bl := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
-				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = r, g, bl, 255
-				dOff += 4
-			}
+		if err := convertYCbCrToSurface(ctx, src, b, s); err != nil {
+			s.Release()
+			return nil, err
 		}
+		s.Opaque = true
 		return s, nil
 	case *image.CMYK:
-		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w*4, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA8Premul)
 		if err != nil {
 			return nil, err
 		}
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
@@ -298,66 +592,102 @@ func SurfaceFromImageContext(ctx context.Context, img image.Image, space ColorSp
 				dOff += 4
 			}
 		}
+		s.Opaque = true
 		return s, nil
 	case *image.Paletted:
-		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA8Premul)
 		if err != nil {
 			return nil, err
 		}
-		var pal [256][4]uint8
+		var pal [256]uint32
+		palOpaque := len(src.Palette) >= 256
 		for i, c := range src.Palette {
 			if i >= 256 {
 				break
 			}
 			r, g, bl, a := c.RGBA()
-			pal[i] = [4]uint8{uint8(r >> 8), uint8(g >> 8), uint8(bl >> 8), uint8(a >> 8)}
+			a8 := uint8(a >> 8)
+			if a8 != 255 {
+				palOpaque = false
+			}
+			pal[i] = uint32(uint8(r>>8)) | uint32(uint8(g>>8))<<8 | uint32(uint8(bl>>8))<<16 | uint32(a8)<<24
 		}
+		allOpaque := true
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
-			dOff := y * s.Stride
-			for x := range w {
-				p := pal[src.Pix[sOff+x]]
-				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = p[0], p[1], p[2], p[3]
-				dOff += 4
+			sRow := src.Pix[sOff : sOff+w]
+			dRow := s.Data[y*s.Stride : y*s.Stride+w*4]
+			if palOpaque {
+				for x, idx := range sRow {
+					binary.LittleEndian.PutUint32(dRow[x*4:], pal[idx])
+				}
+			} else {
+				for x, idx := range sRow {
+					p := pal[idx]
+					if p>>24 != 255 {
+						allOpaque = false
+					}
+					binary.LittleEndian.PutUint32(dRow[x*4:], p)
+				}
 			}
 		}
+		s.Opaque = allOpaque
 		return s, nil
 	case *image.RGBA64:
-		s, err := NewSurface(w, h, PixelRGBA16Premul, space)
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w*8, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA16Premul)
 		if err != nil {
 			return nil, err
 		}
+		allOpaque := true
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			dOff := y * s.Stride
 			for range w {
+				a := binary.BigEndian.Uint16(src.Pix[sOff+6:])
+				if a != 65535 {
+					allOpaque = false
+				}
 				binary.LittleEndian.PutUint16(s.Data[dOff:], binary.BigEndian.Uint16(src.Pix[sOff:]))
 				binary.LittleEndian.PutUint16(s.Data[dOff+2:], binary.BigEndian.Uint16(src.Pix[sOff+2:]))
 				binary.LittleEndian.PutUint16(s.Data[dOff+4:], binary.BigEndian.Uint16(src.Pix[sOff+4:]))
-				binary.LittleEndian.PutUint16(s.Data[dOff+6:], binary.BigEndian.Uint16(src.Pix[sOff+6:]))
+				binary.LittleEndian.PutUint16(s.Data[dOff+6:], a)
 				sOff += 8
 				dOff += 8
 			}
 		}
+		s.Opaque = allOpaque
 		return s, nil
 	case *image.NRGBA64:
-		s, err := NewSurface(w, h, PixelRGBA16Premul, space)
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w*8, h) {
+			return nil, ErrInvalid
+		}
+		s, err := alloc(PixelRGBA16Premul)
 		if err != nil {
 			return nil, err
 		}
+		allOpaque := true
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
@@ -374,24 +704,31 @@ func SurfaceFromImageContext(ctx context.Context, img image.Image, space ColorSp
 					binary.LittleEndian.PutUint16(s.Data[dOff+4:], uint16(bl))
 					binary.LittleEndian.PutUint16(s.Data[dOff+6:], 65535)
 				} else if a > 0 {
+					allOpaque = false
 					binary.LittleEndian.PutUint16(s.Data[dOff:], uint16((r*a+32767)/65535))
 					binary.LittleEndian.PutUint16(s.Data[dOff+2:], uint16((g*a+32767)/65535))
 					binary.LittleEndian.PutUint16(s.Data[dOff+4:], uint16((bl*a+32767)/65535))
 					binary.LittleEndian.PutUint16(s.Data[dOff+6:], uint16(a))
+				} else {
+					allOpaque = false
+					binary.LittleEndian.PutUint64(s.Data[dOff:], 0)
 				}
 				sOff += 8
 				dOff += 8
 			}
 		}
+		s.Opaque = allOpaque
 		return s, nil
 	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
-		s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+		s, err := alloc(PixelRGBA8Premul)
 		if err != nil {
 			return nil, err
 		}
+		allOpaque := true
 		for y := range h {
 			if y&15 == 0 {
 				if err := ctx.Err(); err != nil {
+					s.Release()
 					return nil, err
 				}
 			}
@@ -403,41 +740,283 @@ func SurfaceFromImageContext(ctx context.Context, img image.Image, space ColorSp
 				if sa == 255 {
 					s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), 255
 				} else if sa > 0 {
+					allOpaque = false
 					a := uint32(sa)
 					s.Data[dOff] = uint8(div255(uint32(c.R>>8) * a))
 					s.Data[dOff+1] = uint8(div255(uint32(c.G>>8) * a))
 					s.Data[dOff+2] = uint8(div255(uint32(c.B>>8) * a))
 					s.Data[dOff+3] = sa
+				} else {
+					allOpaque = false
+					binary.LittleEndian.PutUint32(s.Data[dOff:], 0)
 				}
 				dOff += 4
 			}
 		}
+		s.Opaque = allOpaque
 		return s, nil
 	}
-	s, err := NewSurface(w, h, PixelRGBA8Premul, space)
+	s, err := alloc(PixelRGBA8Premul)
 	if err != nil {
 		return nil, err
 	}
+	allOpaque := true
 	for y := range h {
 		if y&15 == 0 {
 			if err := ctx.Err(); err != nil {
+				s.Release()
 				return nil, err
 			}
 		}
 		dOff := y * s.Stride
 		for x := range w {
 			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			a8 := uint8(a >> 8)
+			if a8 != 255 {
+				allOpaque = false
+			}
 			s.Data[dOff] = uint8(r >> 8)
 			s.Data[dOff+1] = uint8(g >> 8)
 			s.Data[dOff+2] = uint8(bl >> 8)
-			s.Data[dOff+3] = uint8(a >> 8)
+			s.Data[dOff+3] = a8
 			dOff += 4
 		}
 	}
+	s.Opaque = allOpaque
 	return s, nil
 }
 
+// ycbcrPixelPack 按与标准库color.YCbCrToRGB逐bit等价的定点查表将单像素打包为小端RGBA8
+// 入参: yv 亮度, crR 红色色度分量, cbcrG 绿色色度分量, cbB 蓝色色度分量
+// 返回: uint32 小端打包不透明RGBA8像素
+func ycbcrPixelPack(yv uint8, crR, cbcrG, cbB int32) uint32 {
+	yy1 := int32(yv) * 0x10101
+	r := yy1 + crR
+	if uint32(r)&0xff000000 == 0 {
+		r >>= 16
+	} else {
+		r = ^(r >> 31)
+	}
+	g := yy1 + cbcrG
+	if uint32(g)&0xff000000 == 0 {
+		g >>= 16
+	} else {
+		g = ^(g >> 31)
+	}
+	b := yy1 + cbB
+	if uint32(b)&0xff000000 == 0 {
+		b >>= 16
+	} else {
+		b = ^(b >> 31)
+	}
+	return uint32(uint8(r)) | uint32(uint8(g))<<8 | uint32(uint8(b))<<16 | 0xFF000000
+}
+
+// convertYCbCrToSurface 外提子采样比并通过4x256查找表与2像素色度共享将*image.YCbCr高速精确转入Surface
+// 入参: ctx 取消Context, src 源YCbCr图像, b 源边界矩形, dst 目标RGBA8表面
+// 返回: error 取消错误
+func convertYCbCrToSurface(ctx context.Context, src *image.YCbCr, b image.Rectangle, dst *Surface) error {
+	w, h := b.Dx(), b.Dy()
+	ratio := src.SubsampleRatio
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	if b.Min.X >= 0 && (ratio == image.YCbCrSubsampleRatio420 || ratio == image.YCbCrSubsampleRatio422) {
+		oddStart := b.Min.X&1 == 1
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sy := b.Min.Y + y
+			yBase := src.YOffset(b.Min.X, sy)
+			yRow := src.Y[yBase : yBase+w]
+			cBase := src.COffset(b.Min.X, sy)
+			cbRow := src.Cb[cBase:]
+			crRow := src.Cr[cBase:]
+			dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
+			x, ci, do := 0, 0, 0
+			if oddStart {
+				cb, cr := cbRow[0], crRow[0]
+				binary.LittleEndian.PutUint32(dRow[0:], ycbcrPixelPack(yRow[0], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
+				x, ci, do = 1, 1, 4
+			}
+			pairs := (w - x) >> 1
+			if pairs > 0 {
+				_ = cbRow[ci+pairs-1]
+				_ = crRow[ci+pairs-1]
+				for range pairs {
+					cb, cr := cbRow[ci], crRow[ci]
+					ci++
+					crR := crRTab[cr]
+					cbcrG := cbGTab[cb] + crGTab[cr]
+					cbB := cbBTab[cb]
+					yy0 := int32(yRow[x]) * 0x10101
+					r0 := yy0 + crR
+					if uint32(r0)&0xff000000 == 0 {
+						r0 >>= 16
+					} else {
+						r0 = ^(r0 >> 31)
+					}
+					g0 := yy0 + cbcrG
+					if uint32(g0)&0xff000000 == 0 {
+						g0 >>= 16
+					} else {
+						g0 = ^(g0 >> 31)
+					}
+					b0 := yy0 + cbB
+					if uint32(b0)&0xff000000 == 0 {
+						b0 >>= 16
+					} else {
+						b0 = ^(b0 >> 31)
+					}
+					p0 := uint32(uint8(r0)) | uint32(uint8(g0))<<8 | uint32(uint8(b0))<<16 | 0xFF000000
+					yy1 := int32(yRow[x+1]) * 0x10101
+					r1 := yy1 + crR
+					if uint32(r1)&0xff000000 == 0 {
+						r1 >>= 16
+					} else {
+						r1 = ^(r1 >> 31)
+					}
+					g1 := yy1 + cbcrG
+					if uint32(g1)&0xff000000 == 0 {
+						g1 >>= 16
+					} else {
+						g1 = ^(g1 >> 31)
+					}
+					b1 := yy1 + cbB
+					if uint32(b1)&0xff000000 == 0 {
+						b1 >>= 16
+					} else {
+						b1 = ^(b1 >> 31)
+					}
+					p1 := uint32(uint8(r1)) | uint32(uint8(g1))<<8 | uint32(uint8(b1))<<16 | 0xFF000000
+					binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
+					x += 2
+					do += 8
+				}
+			}
+			if x < w {
+				cb, cr := cbRow[ci], crRow[ci]
+				binary.LittleEndian.PutUint32(dRow[do:], ycbcrPixelPack(yRow[x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
+			}
+		}
+		return nil
+	}
+	if ratio == image.YCbCrSubsampleRatio444 {
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sy := b.Min.Y + y
+			yBase := src.YOffset(b.Min.X, sy)
+			yRow := src.Y[yBase : yBase+w]
+			cBase := src.COffset(b.Min.X, sy)
+			cbRow := src.Cb[cBase : cBase+w]
+			crRow := src.Cr[cBase : cBase+w]
+			dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
+			do := 0
+			for x := range w {
+				cb, cr := cbRow[x], crRow[x]
+				yy1 := int32(yRow[x]) * 0x10101
+				r := yy1 + crRTab[cr]
+				if uint32(r)&0xff000000 == 0 {
+					r >>= 16
+				} else {
+					r = ^(r >> 31)
+				}
+				g := yy1 + cbGTab[cb] + crGTab[cr]
+				if uint32(g)&0xff000000 == 0 {
+					g >>= 16
+				} else {
+					g = ^(g >> 31)
+				}
+				bl := yy1 + cbBTab[cb]
+				if uint32(bl)&0xff000000 == 0 {
+					bl >>= 16
+				} else {
+					bl = ^(bl >> 31)
+				}
+				binary.LittleEndian.PutUint32(dRow[do:], uint32(uint8(r))|uint32(uint8(g))<<8|uint32(uint8(bl))<<16|0xFF000000)
+				do += 4
+			}
+		}
+		return nil
+	}
+	for y := range h {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		sy := b.Min.Y + y
+		yRow := src.Y[src.YOffset(b.Min.X, sy):]
+		dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
+		for x := range w {
+			ci := src.COffset(b.Min.X+x, sy)
+			cb, cr := src.Cb[ci], src.Cr[ci]
+			binary.LittleEndian.PutUint32(dRow[x*4:], ycbcrPixelPack(yRow[x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
+		}
+	}
+	return nil
+}
+
+// copyGrayBytesToAlphaMask 将单字节灰度或Alpha平面复制或反相写入PixelAlpha8表面
+// 入参: ctx 取消Context, pix 源字节切片, startOff 起始偏移, stride 源行跨度, dst 目标表面, w 宽度, h 高度, invert 是否255反相
+// 返回: error 取消或参数错误
+func copyGrayBytesToAlphaMask(ctx context.Context, pix []byte, startOff, stride int, dst *Surface, w, h int, invert bool) error {
+	if !validImagePixBuffer(pix, startOff, stride, w, h) {
+		return ErrInvalid
+	}
+	for y := range h {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		sRow := pix[startOff+y*stride:]
+		dRow := dst.Data[y*dst.Stride:]
+		if !invert {
+			copy(dRow[:w], sRow[:w])
+			continue
+		}
+		for x := range w {
+			dRow[x] = sRow[x] ^ 255
+		}
+	}
+	return nil
+}
+
+// copyRGBA8LumaToAlphaMask 按BT.601亮度将RGBA或NRGBA平面提取并可选反相写入PixelAlpha8表面
+// 入参: ctx 取消Context, pix 源字节切片, startOff 起始偏移, stride 源行跨度, dst 目标表面, w 宽度, h 高度, xor 掩码异或值(0或255)
+// 返回: error 取消或参数错误
+func copyRGBA8LumaToAlphaMask(ctx context.Context, pix []byte, startOff, stride int, dst *Surface, w, h int, xor uint8) error {
+	if !validImagePixBuffer(pix, startOff, stride, w*4, h) {
+		return ErrInvalid
+	}
+	for y := range h {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		sRow := pix[startOff+y*stride:]
+		dRow := dst.Data[y*dst.Stride:]
+		for x := range w {
+			off := x * 4
+			luma := uint8((19595*uint32(sRow[off]) + 38470*uint32(sRow[off+1]) + 7471*uint32(sRow[off+2]) + 32768) >> 16)
+			dRow[x] = luma ^ xor
+		}
+	}
+	return nil
+}
+
 // AlphaMaskFromImageContext 将标准库图像提取为PixelAlpha8覆盖掩码并支持反相与Context取消
+// *image.Alpha取Alpha通道，*image.Gray与*image.Gray16取灰度，其余彩色图像按BT.601亮度提取并忽略Alpha通道
 // 入参: ctx 取消Context, img 源图像, invert 是否对通道值执行255反相
 // 返回: *Surface Alpha8掩码表面, error 转换或取消错误
 func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool) (*Surface, error) {
@@ -465,40 +1044,17 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 	}
 	switch s := img.(type) {
 	case *image.Alpha:
-		for y := range h {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			if !invert {
-				copy(dRow[:w], sRow[:w])
-				continue
-			}
-			for x := range w {
-				dRow[x] = sRow[x] ^ 255
-			}
+		if err := copyGrayBytesToAlphaMask(ctx, s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, dst, w, h, invert); err != nil {
+			return nil, err
 		}
 	case *image.Gray:
-		for y := range h {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			if !invert {
-				copy(dRow[:w], sRow[:w])
-				continue
-			}
-			for x := range w {
-				dRow[x] = sRow[x] ^ 255
-			}
+		if err := copyGrayBytesToAlphaMask(ctx, s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, dst, w, h, invert); err != nil {
+			return nil, err
 		}
 	case *image.Gray16:
+		if !validImagePixBuffer(s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, w*2, h) {
+			return nil, ErrInvalid
+		}
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -512,36 +1068,17 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 			}
 		}
 	case *image.NRGBA:
-		for y := range h {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := range w {
-				off := x * 4
-				luma := uint8((19595*uint32(sRow[off]) + 38470*uint32(sRow[off+1]) + 7471*uint32(sRow[off+2]) + 32768) >> 16)
-				dRow[x] = luma ^ xor
-			}
+		if err := copyRGBA8LumaToAlphaMask(ctx, s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, dst, w, h, xor); err != nil {
+			return nil, err
 		}
 	case *image.RGBA:
-		for y := range h {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := s.Pix[s.PixOffset(b.Min.X, b.Min.Y+y):]
-			dRow := dst.Data[y*dst.Stride:]
-			for x := range w {
-				off := x * 4
-				luma := uint8((19595*uint32(sRow[off]) + 38470*uint32(sRow[off+1]) + 7471*uint32(sRow[off+2]) + 32768) >> 16)
-				dRow[x] = luma ^ xor
-			}
+		if err := copyRGBA8LumaToAlphaMask(ctx, s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, dst, w, h, xor); err != nil {
+			return nil, err
 		}
 	case *image.Paletted:
+		if !validImagePixBuffer(s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, w, h) {
+			return nil, ErrInvalid
+		}
 		var pal [256]uint8
 		for i, c := range s.Palette {
 			if i >= 256 {
@@ -597,100 +1134,86 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 	return dst, nil
 }
 
-// Clear 用指定非预乘颜色高速清空整个像素表面
+// fillRepeatedBytes 将已写入首像素的前elemBytes字节按倍增复制高速铺满整个表面
+// 入参: data 目标像素字节切片, stride 行跨度, rowBytes 有效行字节数, height 行数, elemBytes 单像素字节数
+func fillRepeatedBytes(data []byte, stride, rowBytes, height, elemBytes int) {
+	if stride == rowBytes {
+		total := rowBytes * height
+		dst := data[:total]
+		for filled := elemBytes; filled < total; filled <<= 1 {
+			copy(dst[filled:total], dst[:filled])
+		}
+		return
+	}
+	first := data[:rowBytes]
+	for filled := elemBytes; filled < rowBytes; filled <<= 1 {
+		copy(first[filled:rowBytes], first[:filled])
+	}
+	for y := 1; y < height; y++ {
+		copy(data[y*stride:y*stride+rowBytes], first)
+	}
+}
+
+// Clear 用指定非预乘颜色高速清空整个像素表面并同步更新Opaque元数据
 // 入参: c 背景颜色
 func (s *Surface) Clear(c Color) {
 	if !s.valid() {
 		return
 	}
+	bpp := s.Format.BytesPerPixel()
+	rowBytes := s.Width * bpp
 	if c.A <= 0 {
-		rowBytes := s.Width * s.Format.BytesPerPixel()
+		s.Opaque = s.Format == PixelGray8 || s.Format == PixelGray16
+		if s.Stride == rowBytes {
+			clear(s.Data[:rowBytes*s.Height])
+			return
+		}
 		for y := range s.Height {
-			row := s.Data[y*s.Stride : y*s.Stride+rowBytes]
-			clear(row)
+			clear(s.Data[y*s.Stride : y*s.Stride+rowBytes])
 		}
 		return
 	}
 	switch s.Format {
 	case PixelRGBA8Premul, PixelBGRA8Premul:
 		px := c.ToRGBA8()
+		s.Opaque = px.A == 255
 		var v uint32
 		if s.Format == PixelBGRA8Premul {
 			v = uint32(px.B) | uint32(px.G)<<8 | uint32(px.R)<<16 | uint32(px.A)<<24
 		} else {
 			v = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
 		}
-		rowBytes := s.Width * 4
-		first := s.Data[:rowBytes]
-		binary.LittleEndian.PutUint32(first[0:], v)
-		for filled := 4; filled < rowBytes; filled <<= 1 {
-			copy(first[filled:rowBytes], first[:filled])
-		}
-		for y := 1; y < s.Height; y++ {
-			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
-		}
+		binary.LittleEndian.PutUint32(s.Data[0:], v)
 	case PixelRGBA16Premul:
 		px := c.ToRGBA64()
-		rowBytes := s.Width * 8
-		first := s.Data[:rowBytes]
-		binary.LittleEndian.PutUint16(first[0:], px.R)
-		binary.LittleEndian.PutUint16(first[2:], px.G)
-		binary.LittleEndian.PutUint16(first[4:], px.B)
-		binary.LittleEndian.PutUint16(first[6:], px.A)
-		for filled := 8; filled < rowBytes; filled <<= 1 {
-			copy(first[filled:rowBytes], first[:filled])
-		}
-		for y := 1; y < s.Height; y++ {
-			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
-		}
+		s.Opaque = px.A == 65535
+		binary.LittleEndian.PutUint16(s.Data[0:], px.R)
+		binary.LittleEndian.PutUint16(s.Data[2:], px.G)
+		binary.LittleEndian.PutUint16(s.Data[4:], px.B)
+		binary.LittleEndian.PutUint16(s.Data[6:], px.A)
 	case PixelRGBA32FPremul:
 		pm := c.Premul()
-		rowBytes := s.Width * 16
-		first := s.Data[:rowBytes]
-		binary.LittleEndian.PutUint32(first[0:], math.Float32bits(pm.R))
-		binary.LittleEndian.PutUint32(first[4:], math.Float32bits(pm.G))
-		binary.LittleEndian.PutUint32(first[8:], math.Float32bits(pm.B))
-		binary.LittleEndian.PutUint32(first[12:], math.Float32bits(pm.A))
-		for filled := 16; filled < rowBytes; filled <<= 1 {
-			copy(first[filled:rowBytes], first[:filled])
-		}
-		for y := 1; y < s.Height; y++ {
-			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
-		}
+		s.Opaque = pm.A >= 1
+		binary.LittleEndian.PutUint32(s.Data[0:], math.Float32bits(pm.R))
+		binary.LittleEndian.PutUint32(s.Data[4:], math.Float32bits(pm.G))
+		binary.LittleEndian.PutUint32(s.Data[8:], math.Float32bits(pm.B))
+		binary.LittleEndian.PutUint32(s.Data[12:], math.Float32bits(pm.A))
 	case PixelAlpha8:
 		a := clampByte(float64(c.A) * 255.0)
-		first := s.Data[:s.Width]
-		first[0] = a
-		for filled := 1; filled < s.Width; filled <<= 1 {
-			copy(first[filled:s.Width], first[:filled])
-		}
-		for y := 1; y < s.Height; y++ {
-			copy(s.Data[y*s.Stride:y*s.Stride+s.Width], first)
-		}
+		s.Opaque = a == 255
+		s.Data[0] = a
 	case PixelGray8:
+		s.Opaque = true
 		pm := c.Premul()
-		g := clampByte((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 255.0)
-		first := s.Data[:s.Width]
-		first[0] = g
-		for filled := 1; filled < s.Width; filled <<= 1 {
-			copy(first[filled:s.Width], first[:filled])
-		}
-		for y := 1; y < s.Height; y++ {
-			copy(s.Data[y*s.Stride:y*s.Stride+s.Width], first)
-		}
+		s.Data[0] = clampByte((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 255.0)
 	case PixelGray16:
+		s.Opaque = true
 		pm := c.Premul()
-		g := clampUint16((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 65535.0)
-		rowBytes := s.Width * 2
-		first := s.Data[:rowBytes]
-		binary.LittleEndian.PutUint16(first[0:], g)
-		for filled := 2; filled < rowBytes; filled <<= 1 {
-			copy(first[filled:rowBytes], first[:filled])
-		}
-		for y := 1; y < s.Height; y++ {
-			copy(s.Data[y*s.Stride:y*s.Stride+rowBytes], first)
-		}
+		binary.LittleEndian.PutUint16(s.Data[0:], clampUint16((0.2126*float64(pm.R)+0.7152*float64(pm.G)+0.0722*float64(pm.B))*65535.0))
+	default:
+		return
 	}
+	fillRepeatedBytes(s.Data, s.Stride, rowBytes, s.Height, bpp)
 }
 
 // AsRGBA 在格式为PixelRGBA8Premul时零拷贝返回*image.RGBA视图，否则返回nil
@@ -808,39 +1331,60 @@ func (s *Surface) SetPixelPremul(x, y int, c Color) {
 	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
 		return
 	}
+	if !s.setPixelPremulRaw(x, y, c) {
+		s.Opaque = false
+	}
+}
+
+// setPixelPremulRaw 仅写入指定坐标的预乘浮点像素而不修改Opaque元数据，供多线程瓦片渲染并发调用
+// 入参: x 横坐标, y 纵坐标, c 预乘浮点像素
+// 返回: bool 写入像素是否全不透明
+func (s *Surface) setPixelPremulRaw(x, y int, c Color) bool {
 	switch s.Format {
 	case PixelRGBA8Premul:
 		o := y*s.Stride + x*4
+		a := clampByte(float64(c.A) * 255.0)
 		s.Data[o] = clampByte(float64(c.R) * 255.0)
 		s.Data[o+1] = clampByte(float64(c.G) * 255.0)
 		s.Data[o+2] = clampByte(float64(c.B) * 255.0)
-		s.Data[o+3] = clampByte(float64(c.A) * 255.0)
+		s.Data[o+3] = a
+		return a == 255
 	case PixelBGRA8Premul:
 		o := y*s.Stride + x*4
+		a := clampByte(float64(c.A) * 255.0)
 		s.Data[o] = clampByte(float64(c.B) * 255.0)
 		s.Data[o+1] = clampByte(float64(c.G) * 255.0)
 		s.Data[o+2] = clampByte(float64(c.R) * 255.0)
-		s.Data[o+3] = clampByte(float64(c.A) * 255.0)
+		s.Data[o+3] = a
+		return a == 255
 	case PixelRGBA16Premul:
 		o := y*s.Stride + x*8
+		a := clampUint16(float64(c.A) * 65535.0)
 		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16(float64(c.R)*65535.0))
 		binary.LittleEndian.PutUint16(s.Data[o+2:], clampUint16(float64(c.G)*65535.0))
 		binary.LittleEndian.PutUint16(s.Data[o+4:], clampUint16(float64(c.B)*65535.0))
-		binary.LittleEndian.PutUint16(s.Data[o+6:], clampUint16(float64(c.A)*65535.0))
+		binary.LittleEndian.PutUint16(s.Data[o+6:], a)
+		return a == 65535
 	case PixelRGBA32FPremul:
 		o := y*s.Stride + x*16
 		binary.LittleEndian.PutUint32(s.Data[o:], math.Float32bits(c.R))
 		binary.LittleEndian.PutUint32(s.Data[o+4:], math.Float32bits(c.G))
 		binary.LittleEndian.PutUint32(s.Data[o+8:], math.Float32bits(c.B))
 		binary.LittleEndian.PutUint32(s.Data[o+12:], math.Float32bits(c.A))
+		return c.A >= 1
 	case PixelAlpha8:
-		s.Data[y*s.Stride+x] = clampByte(float64(c.A) * 255.0)
+		a := clampByte(float64(c.A) * 255.0)
+		s.Data[y*s.Stride+x] = a
+		return a == 255
 	case PixelGray8:
 		s.Data[y*s.Stride+x] = clampByte((0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)) * 255.0)
+		return true
 	case PixelGray16:
 		o := y*s.Stride + x*2
 		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16((0.2126*float64(c.R)+0.7152*float64(c.G)+0.0722*float64(c.B))*65535.0))
+		return true
 	}
+	return true
 }
 
 // RGBA8At 高速读取RGBA8表面的预乘八位像素

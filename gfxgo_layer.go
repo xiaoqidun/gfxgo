@@ -575,7 +575,7 @@ func copySurfaceRegion(dst, src *Surface, rect image.Rectangle, srcOrigin image.
 	for y := range h {
 		sy := rect.Min.Y + y - srcOrigin.Y
 		for x := range w {
-			dst.SetPixelPremul(x, y, src.PixelPremulAt(rect.Min.X+x-srcOrigin.X, sy))
+			dst.setPixelPremulRaw(x, y, src.PixelPremulAt(rect.Min.X+x-srcOrigin.X, sy))
 		}
 	}
 }
@@ -719,11 +719,11 @@ func compositeNonIsolatedGroup(src *Surface, offRect image.Rectangle, ng *nonIso
 			dx := x - dstOrigin.X
 			if mode == BlendNormal {
 				if m >= 1-1e-6 {
-					dst.SetPixelPremul(dx, dy, cn)
+					dst.setPixelPremulRaw(dx, dy, cn)
 					continue
 				}
 				inv := 1 - m
-				dst.SetPixelPremul(dx, dy, Color{
+				dst.setPixelPremulRaw(dx, dy, Color{
 					R: b0.R*inv + cn.R*m,
 					G: b0.G*inv + cn.G*m,
 					B: b0.B*inv + cn.B*m,
@@ -770,7 +770,7 @@ func writeKnockoutPremulPixel(ks *knockoutState, target *Surface, dstX, dstY int
 	}
 	prev := target.PixelPremulAt(dstX, dstY)
 	inv := 1 - shape
-	target.SetPixelPremul(dstX, dstY, Color{
+	target.setPixelPremulRaw(dstX, dstY, Color{
 		R: prev.R*inv + r.R*shape,
 		G: prev.G*inv + r.G*shape,
 		B: prev.B*inv + r.B*shape,
@@ -869,11 +869,11 @@ func compositeNonIsolatedKnockout(src *Surface, offRect image.Rectangle, ks *kno
 			dx := x - dstOrigin.X
 			if mode == BlendNormal {
 				if m >= 1-1e-6 {
-					dst.SetPixelPremul(dx, dy, cg)
+					dst.setPixelPremulRaw(dx, dy, cg)
 					continue
 				}
 				inv := 1 - m
-				dst.SetPixelPremul(dx, dy, Color{
+				dst.setPixelPremulRaw(dx, dy, Color{
 					R: b0.R*inv + cg.R*m,
 					G: b0.G*inv + cg.G*m,
 					B: b0.B*inv + cg.B*m,

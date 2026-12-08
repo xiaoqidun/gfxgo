@@ -109,15 +109,15 @@ func ConicBounds(p0, p1, p2 Point, w float64) Rect {
 	return r
 }
 
-// FlattenQuad 使用二阶差分弦高估算公式零分配将二次贝塞尔细分为折线点流
+// FlattenQuad 使用二阶差分弦高估算与分段重锚定前向差分零分配将二次贝塞尔细分为折线点流
 // 入参: p0 起点, p1 控制点, p2 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
 func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	if tol <= 0 {
 		tol = DefaultTolerance
 	}
-	dx := p0.X - 2*p1.X + p2.X
-	dy := p0.Y - 2*p1.Y + p2.Y
-	dSq := dx*dx + dy*dy
+	ax := p0.X - 2*p1.X + p2.X
+	ay := p0.Y - 2*p1.Y + p2.Y
+	dSq := ax*ax + ay*ay
 	thresh := 4 * tol
 	if dSq <= thresh*thresh {
 		emit(p2)
@@ -131,14 +131,35 @@ func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 		emit(p2)
 		return
 	}
-	inv := 1.0 / float64(n)
+	dt := 1.0 / float64(n)
+	dt2 := dt * dt
+	bx := 2 * (p1.X - p0.X)
+	by := 2 * (p1.Y - p0.Y)
+	x, y := p0.X, p0.Y
+	dx := bx*dt + ax*dt2
+	dy := by*dt + ay*dt2
+	ddx := 2 * ax * dt2
+	ddy := 2 * ay * dt2
 	for i := 1; i < n; i++ {
-		emit(EvalQuad(p0, p1, p2, float64(i)*inv))
+		if i&31 == 0 {
+			t := float64(i) * dt
+			u := 1 - t
+			x = u*u*p0.X + 2*u*t*p1.X + t*t*p2.X
+			y = u*u*p0.Y + 2*u*t*p1.Y + t*t*p2.Y
+			dx = (bx+2*ax*t)*dt + ax*dt2
+			dy = (by+2*ay*t)*dt + ay*dt2
+		} else {
+			x += dx
+			y += dy
+			dx += ddx
+			dy += ddy
+		}
+		emit(Point{X: x, Y: y})
 	}
 	emit(p2)
 }
 
-// FlattenCubic 使用Wang估算公式零分配将三次贝塞尔细分为折线点流
+// FlattenCubic 使用Wang估算公式与分段重锚定前向差分零分配将三次贝塞尔细分为折线点流
 // 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
 func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 	if tol <= 0 {
@@ -162,11 +183,150 @@ func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 		emit(p3)
 		return
 	}
-	inv := 1.0 / float64(n)
+	dt := 1.0 / float64(n)
+	dt2 := dt * dt
+	dt3 := dt2 * dt
+	ax := -p0.X + 3*p1.X - 3*p2.X + p3.X
+	ay := -p0.Y + 3*p1.Y - 3*p2.Y + p3.Y
+	bx := 3 * d1x
+	by := 3 * d1y
+	cx := 3 * (p1.X - p0.X)
+	cy := 3 * (p1.Y - p0.Y)
+	x, y := p0.X, p0.Y
+	dx := ax*dt3 + bx*dt2 + cx*dt
+	dy := ay*dt3 + by*dt2 + cy*dt
+	dddx := 6 * ax * dt3
+	dddy := 6 * ay * dt3
+	ddx := dddx + 2*bx*dt2
+	ddy := dddy + 2*by*dt2
 	for i := 1; i < n; i++ {
-		emit(EvalCubic(p0, p1, p2, p3, float64(i)*inv))
+		if i&31 == 0 {
+			t := float64(i) * dt
+			u := 1 - t
+			uu, tt := u*u, t*t
+			x = uu*u*p0.X + 3*uu*t*p1.X + 3*u*tt*p2.X + tt*t*p3.X
+			y = uu*u*p0.Y + 3*uu*t*p1.Y + 3*u*tt*p2.Y + tt*t*p3.Y
+			dx = (3*ax*tt+2*bx*t+cx)*dt + (3*ax*t+bx)*dt2 + ax*dt3
+			dy = (3*ay*tt+2*by*t+cy)*dt + (3*ay*t+by)*dt2 + ay*dt3
+			ddx = (6*ax*t+2*bx)*dt2 + dddx
+			ddy = (6*ay*t+2*by)*dt2 + dddy
+		} else {
+			x += dx
+			y += dy
+			dx += ddx
+			dy += ddy
+			ddx += dddx
+			ddy += dddy
+		}
+		emit(Point{X: x, Y: y})
 	}
 	emit(p3)
+}
+
+// appendFlatQuad 无闭包将二次贝塞尔前向差分细分顶点追加至目标切片
+// 入参: out 目标顶点切片, p0 起点, p1 控制点, p2 终点, tol 弦高容差
+// 返回: []Point 追加后的顶点切片
+func appendFlatQuad(out []Point, p0, p1, p2 Point, tol float64) []Point {
+	ax := p0.X - 2*p1.X + p2.X
+	ay := p0.Y - 2*p1.Y + p2.Y
+	dSq := ax*ax + ay*ay
+	thresh := 4 * tol
+	if dSq <= thresh*thresh {
+		return append(out, p2)
+	}
+	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		n = 2048
+	}
+	if n <= 1 {
+		return append(out, p2)
+	}
+	dt := 1.0 / float64(n)
+	dt2 := dt * dt
+	bx := 2 * (p1.X - p0.X)
+	by := 2 * (p1.Y - p0.Y)
+	x, y := p0.X, p0.Y
+	dx := bx*dt + ax*dt2
+	dy := by*dt + ay*dt2
+	ddx := 2 * ax * dt2
+	ddy := 2 * ay * dt2
+	for i := 1; i < n; i++ {
+		if i&31 == 0 {
+			t := float64(i) * dt
+			u := 1 - t
+			x = u*u*p0.X + 2*u*t*p1.X + t*t*p2.X
+			y = u*u*p0.Y + 2*u*t*p1.Y + t*t*p2.Y
+			dx = (bx+2*ax*t)*dt + ax*dt2
+			dy = (by+2*ay*t)*dt + ay*dt2
+		} else {
+			x += dx
+			y += dy
+			dx += ddx
+			dy += ddy
+		}
+		out = append(out, Point{X: x, Y: y})
+	}
+	return append(out, p2)
+}
+
+// appendFlatCubic 无闭包将三次贝塞尔前向差分细分顶点追加至目标切片
+// 入参: out 目标顶点切片, p0 起点, p1 控制点1, p2 控制点2, p3 终点, tol 弦高容差
+// 返回: []Point 追加后的顶点切片
+func appendFlatCubic(out []Point, p0, p1, p2, p3 Point, tol float64) []Point {
+	d1x := p0.X - 2*p1.X + p2.X
+	d1y := p0.Y - 2*p1.Y + p2.Y
+	d2x := p1.X - 2*p2.X + p3.X
+	d2y := p1.Y - 2*p2.Y + p3.Y
+	dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
+	thresh := tol * (4.0 / 3.0)
+	if dSq <= thresh*thresh {
+		return append(out, p3)
+	}
+	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		n = 2048
+	}
+	if n <= 1 {
+		return append(out, p3)
+	}
+	dt := 1.0 / float64(n)
+	dt2 := dt * dt
+	dt3 := dt2 * dt
+	ax := -p0.X + 3*p1.X - 3*p2.X + p3.X
+	ay := -p0.Y + 3*p1.Y - 3*p2.Y + p3.Y
+	bx := 3 * d1x
+	by := 3 * d1y
+	cx := 3 * (p1.X - p0.X)
+	cy := 3 * (p1.Y - p0.Y)
+	x, y := p0.X, p0.Y
+	dx := ax*dt3 + bx*dt2 + cx*dt
+	dy := ay*dt3 + by*dt2 + cy*dt
+	dddx := 6 * ax * dt3
+	dddy := 6 * ay * dt3
+	ddx := dddx + 2*bx*dt2
+	ddy := dddy + 2*by*dt2
+	for i := 1; i < n; i++ {
+		if i&31 == 0 {
+			t := float64(i) * dt
+			u := 1 - t
+			uu, tt := u*u, t*t
+			x = uu*u*p0.X + 3*uu*t*p1.X + 3*u*tt*p2.X + tt*t*p3.X
+			y = uu*u*p0.Y + 3*uu*t*p1.Y + 3*u*tt*p2.Y + tt*t*p3.Y
+			dx = (3*ax*tt+2*bx*t+cx)*dt + (3*ax*t+bx)*dt2 + ax*dt3
+			dy = (3*ay*tt+2*by*t+cy)*dt + (3*ay*t+by)*dt2 + ay*dt3
+			ddx = (6*ax*t+2*bx)*dt2 + dddx
+			ddy = (6*ay*t+2*by)*dt2 + dddy
+		} else {
+			x += dx
+			y += dy
+			dx += ddx
+			dy += ddy
+			ddx += dddx
+			ddy += dddy
+		}
+		out = append(out, Point{X: x, Y: y})
+	}
+	return append(out, p3)
 }
 
 // FlattenConic 将有理二次曲线按误差容限自适应细分为折线点流
@@ -270,7 +430,7 @@ func flattenConicRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Poin
 		return
 	}
 	if depth == 0 && w >= 0.5 && w <= 2.0 {
-		scale := max(1.0, max(w, 1.0/w))
+		scale := max(w, 1.0/w)
 		steps := int(math.Ceil(math.Sqrt(scale * math.Sqrt(d2) / tol)))
 		if steps >= 2 && steps <= 256 {
 			dt := 1.0 / float64(steps)
