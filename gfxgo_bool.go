@@ -18,18 +18,29 @@ import (
 	"cmp"
 	"math"
 	"slices"
+	"sync"
 )
 
-// BoolOp 定义二维闭合区域布尔集合运算类型
-type BoolOp uint8
-
-// 路径布尔运算枚举
+// 路径布尔运算枚举与平面布尔复用缓冲上限常量
 const (
 	BoolUnion BoolOp = iota
 	BoolIntersect
 	BoolSubtract
 	BoolXor
+	planarBoolMaxSegCap   = 16384
+	planarBoolMaxEventCap = 32768
+	planarBoolMaxBandCap  = 4096
 )
+
+// planarBoolScratchPool 池化平面布尔运算临时边、交点事件、绕数索引与轮廓缝合工作切片
+var planarBoolScratchPool = sync.Pool{
+	New: func() any {
+		return &planarBoolScratch{}
+	},
+}
+
+// BoolOp 定义二维闭合区域布尔集合运算类型
+type BoolOp uint8
 
 // polySeg 表示平面划分前的原始有向边段
 type polySeg struct {
@@ -90,6 +101,33 @@ type contourSegs struct {
 	segs      []polySeg
 	bounds    Rect
 	fromRight bool
+}
+
+// planarBoolScratch 复用runPlanarBool所需的全部中间工作切片以消除复杂布尔运算堆分配
+type planarBoolScratch struct {
+	all           []polySeg
+	events        []splitEvent
+	segB0         []int32
+	segB1         []int32
+	counts        []int32
+	offsets       []int32
+	cursor        []int32
+	flat          []int32
+	longSegs      []int32
+	active        []int32
+	prefMaxX      []float64
+	rawEdges      []atomicEdge
+	leftOffsets   []int32
+	rightOffsets  []int32
+	leftWindSegs  []windSeg
+	rightWindSegs []windSeg
+	windCounts    []int32
+	windCursor    []int32
+	kept          []directedEdge
+	nodes         []quantPt
+	nodeOff       []int32
+	loop          []Point
+	cleaned       []Point
 }
 
 // Simplify 按指定填充规则归整自交或重叠路径为无自交标准定向闭合轮廓
@@ -501,6 +539,17 @@ func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs
 	sc := acquireStrokeScratch()
 	defer releaseStrokeScratch(sc)
 	flattenSubpathsInto(path, tol, &sc.subs, &sc.flatPts)
+	totalPts := 0
+	for _, sp := range sc.subs {
+		if sp.count >= 3 {
+			totalPts += sp.count
+		}
+	}
+	if totalPts == 0 {
+		return nil
+	}
+	allPts := make([]Point, 0, totalPts)
+	allSegs := make([]polySeg, 0, totalPts)
 	out := make([]contourSegs, 0, len(sc.subs))
 	for _, sp := range sc.subs {
 		pts := compactPolylineInto(sc.flatPts[sp.start:sp.start+sp.count], true, sc.compact[:0])
@@ -508,7 +557,7 @@ func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs
 		if len(pts) < 3 {
 			continue
 		}
-		segs := make([]polySeg, 0, len(pts))
+		segStart := len(allSegs)
 		minX, minY := math.Inf(1), math.Inf(1)
 		maxX, maxY := math.Inf(-1), math.Inf(-1)
 		for i := range pts {
@@ -521,7 +570,7 @@ func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs
 			sMinY, sMaxY := min(a.Y, b.Y), max(a.Y, b.Y)
 			minX, minY = min(minX, sMinX), min(minY, sMinY)
 			maxX, maxY = max(maxX, sMaxX), max(maxY, sMaxY)
-			segs = append(segs, polySeg{
+			allSegs = append(allSegs, polySeg{
 				a:    a,
 				b:    b,
 				minX: sMinX,
@@ -530,12 +579,15 @@ func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs
 				maxY: sMaxY,
 			})
 		}
-		if len(segs) < 3 {
+		if len(allSegs)-segStart < 3 {
+			allSegs = allSegs[:segStart]
 			continue
 		}
+		ptStart := len(allPts)
+		allPts = append(allPts, pts...)
 		out = append(out, contourSegs{
-			pts:       slices.Clone(pts),
-			segs:      segs,
+			pts:       allPts[ptStart:len(allPts):len(allPts)],
+			segs:      allSegs[segStart:len(allSegs):len(allSegs)],
 			bounds:    Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}},
 			fromRight: fromRight,
 		})
@@ -687,16 +739,103 @@ func simplifyComponent(contours []contourSegs, rule FillRule) Path {
 	})
 }
 
+// acquirePlanarBoolScratch 从复用池借出平面布尔临时工作区
+// 返回: *planarBoolScratch 工作区实例
+func acquirePlanarBoolScratch() *planarBoolScratch {
+	return planarBoolScratchPool.Get().(*planarBoolScratch)
+}
+
+// releasePlanarBoolScratch 按容量上限截断超大工作切片后归还平面布尔工作区
+// 入参: sc 待归还工作区
+func releasePlanarBoolScratch(sc *planarBoolScratch) {
+	if cap(sc.all) > planarBoolMaxSegCap {
+		sc.all = nil
+	}
+	if cap(sc.events) > planarBoolMaxEventCap {
+		sc.events = nil
+	}
+	if cap(sc.segB0) > planarBoolMaxSegCap {
+		sc.segB0 = nil
+	}
+	if cap(sc.segB1) > planarBoolMaxSegCap {
+		sc.segB1 = nil
+	}
+	if cap(sc.counts) > planarBoolMaxBandCap {
+		sc.counts = nil
+	}
+	if cap(sc.offsets) > planarBoolMaxBandCap {
+		sc.offsets = nil
+	}
+	if cap(sc.cursor) > planarBoolMaxBandCap {
+		sc.cursor = nil
+	}
+	if cap(sc.flat) > planarBoolMaxEventCap {
+		sc.flat = nil
+	}
+	if cap(sc.longSegs) > planarBoolMaxSegCap {
+		sc.longSegs = nil
+	}
+	if cap(sc.active) > planarBoolMaxSegCap {
+		sc.active = nil
+	}
+	if cap(sc.prefMaxX) > planarBoolMaxSegCap {
+		sc.prefMaxX = nil
+	}
+	if cap(sc.rawEdges) > planarBoolMaxEventCap {
+		sc.rawEdges = nil
+	}
+	if cap(sc.leftOffsets) > planarBoolMaxBandCap {
+		sc.leftOffsets = nil
+	}
+	if cap(sc.rightOffsets) > planarBoolMaxBandCap {
+		sc.rightOffsets = nil
+	}
+	if cap(sc.leftWindSegs) > planarBoolMaxEventCap {
+		sc.leftWindSegs = nil
+	}
+	if cap(sc.rightWindSegs) > planarBoolMaxEventCap {
+		sc.rightWindSegs = nil
+	}
+	if cap(sc.windCounts) > planarBoolMaxBandCap {
+		sc.windCounts = nil
+	}
+	if cap(sc.windCursor) > planarBoolMaxBandCap {
+		sc.windCursor = nil
+	}
+	if cap(sc.kept) > planarBoolMaxEventCap {
+		sc.kept = nil
+	}
+	if cap(sc.nodes) > planarBoolMaxEventCap {
+		sc.nodes = nil
+	}
+	if cap(sc.nodeOff) > planarBoolMaxEventCap {
+		sc.nodeOff = nil
+	}
+	if cap(sc.loop) > planarBoolMaxSegCap {
+		sc.loop = nil
+	}
+	if cap(sc.cleaned) > planarBoolMaxSegCap {
+		sc.cleaned = nil
+	}
+	planarBoolScratchPool.Put(sc)
+}
+
 // runPlanarBool 基于Y桶与X有序活动边表求交、零map切片归并去重与分带环绕分类执行稳健布尔区域提取
 // 入参: leftSegs 左路径边, rightSegs 右路径边, pred 区域归属谓词(左绕数,右绕数)
 // 返回: Path 结果轮廓路径
 func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Path {
-	all := make([]polySeg, 0, len(leftSegs)+len(rightSegs))
-	all = append(all, leftSegs...)
-	all = append(all, rightSegs...)
-	if len(all) == 0 {
+	totalSegs := len(leftSegs) + len(rightSegs)
+	if totalSegs == 0 {
 		return Path{}
 	}
+	sc := acquirePlanarBoolScratch()
+	defer releasePlanarBoolScratch(sc)
+	if cap(sc.all) < totalSegs {
+		sc.all = make([]polySeg, 0, totalSegs)
+	}
+	all := append(sc.all[:0], leftSegs...)
+	all = append(all, rightSegs...)
+	sc.all = all
 	maxCoord := 1.0
 	for _, s := range all {
 		maxCoord = max(maxCoord, max(math.Abs(s.a.X), math.Abs(s.a.Y)))
@@ -709,14 +848,19 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 	quantize := func(p Point) quantPt {
 		return quantPt{x: int64(math.Round(p.X * gridScale)), y: int64(math.Round(p.Y * gridScale))}
 	}
-	events := collectPlanarIntersections(all)
+	events := collectPlanarIntersections(all, sc)
+	sc.events = events
 	slices.SortFunc(events, func(a, b splitEvent) int {
 		if c := cmp.Compare(a.segIdx, b.segIdx); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.t, b.t)
 	})
-	rawEdges := make([]atomicEdge, 0, len(all)+len(events))
+	needEdges := len(all) + len(events)
+	if cap(sc.rawEdges) < needEdges {
+		sc.rawEdges = make([]atomicEdge, 0, needEdges)
+	}
+	rawEdges := sc.rawEdges[:0]
 	addAtomic := func(s polySeg, t0, t1 float64) {
 		p0 := s.a.Lerp(s.b, t0)
 		p1 := s.a.Lerp(s.b, t1)
@@ -746,6 +890,7 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 			addAtomic(s, prevT, 1.0)
 		}
 	}
+	sc.rawEdges = rawEdges
 	slices.SortFunc(rawEdges, func(x, y atomicEdge) int {
 		if c := cmp.Compare(x.u.x, y.u.x); c != 0 {
 			return c
@@ -764,10 +909,13 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 			edges = append(edges, rawEdges[i])
 		}
 	}
-	leftIdx := buildWindingIndex(leftSegs)
-	rightIdx := buildWindingIndex(rightSegs)
+	leftIdx := buildWindingIndex(leftSegs, &sc.leftOffsets, &sc.leftWindSegs, &sc.windCounts, &sc.windCursor)
+	rightIdx := buildWindingIndex(rightSegs, &sc.rightOffsets, &sc.rightWindSegs, &sc.windCounts, &sc.windCursor)
 	probeEps := max(1.0/gridScale*4.0, maxCoord*1e-8)
-	kept := make([]directedEdge, 0, len(edges))
+	if cap(sc.kept) < len(edges) {
+		sc.kept = make([]directedEdge, 0, len(edges))
+	}
+	kept := sc.kept[:0]
 	for _, e := range edges {
 		dir := e.b.Sub(e.a)
 		length := dir.Len()
@@ -792,6 +940,7 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 			kept = append(kept, directedEdge{u: e.v, v: e.u, a: e.b, b: e.a, angle: math.Atan2(e.a.Y-e.b.Y, e.a.X-e.b.X)})
 		}
 	}
+	sc.kept = kept
 	slices.SortFunc(kept, func(x, y directedEdge) int {
 		if c := cmp.Compare(x.u.x, y.u.x); c != 0 {
 			return c
@@ -804,16 +953,19 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 		}
 		return cmp.Compare(x.v.y, y.v.y)
 	})
-	return stitchDirectedEdges(kept)
+	return stitchDirectedEdges(kept, sc)
 }
 
 // collectPlanarIntersections 使用Y桶分治、桶内X有序活动边表与超长边分流高效收集全部线段交点切分事件
-// 入参: all 全部原始线段切片（会被按minY/minX原地重排）
+// 入参: all 全部原始线段切片（会被按minY/minX原地重排）, sc 复用工作区
 // 返回: []splitEvent 扁平交点切分事件表
-func collectPlanarIntersections(all []polySeg) []splitEvent {
+func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEvent {
 	const eps = 1e-9
 	n := len(all)
-	events := make([]splitEvent, 0, n*2)
+	if cap(sc.events) < n*2 {
+		sc.events = make([]splitEvent, 0, n*2)
+	}
+	events := sc.events[:0]
 	if n <= 1 {
 		return events
 	}
@@ -880,10 +1032,20 @@ func collectPlanarIntersections(all []polySeg) []splitEvent {
 		return int32(b)
 	}
 	const longSpanThreshold = 16
-	segB0 := make([]int32, n)
-	segB1 := make([]int32, n)
-	counts := make([]int32, numBuckets)
-	var longSegs []int32
+	if cap(sc.segB0) < n {
+		sc.segB0 = make([]int32, n)
+	}
+	if cap(sc.segB1) < n {
+		sc.segB1 = make([]int32, n)
+	}
+	if cap(sc.counts) < numBuckets {
+		sc.counts = make([]int32, numBuckets)
+	}
+	segB0 := sc.segB0[:n]
+	segB1 := sc.segB1[:n]
+	counts := sc.counts[:numBuckets]
+	clear(counts)
+	longSegs := sc.longSegs[:0]
 	totalShort := int32(0)
 	for i := range n {
 		b0 := bucketFor(all[i].minY - eps)
@@ -899,14 +1061,25 @@ func collectPlanarIntersections(all []polySeg) []splitEvent {
 		}
 		totalShort += b1 - b0 + 1
 	}
+	sc.longSegs = longSegs
 	if totalShort > 0 {
-		offsets := make([]int32, numBuckets+1)
+		if cap(sc.offsets) < numBuckets+1 {
+			sc.offsets = make([]int32, numBuckets+1)
+		}
+		offsets := sc.offsets[:numBuckets+1]
+		offsets[0] = 0
 		for b := range numBuckets {
 			offsets[b+1] = offsets[b] + counts[b]
 		}
-		cursor := make([]int32, numBuckets)
+		if cap(sc.cursor) < numBuckets {
+			sc.cursor = make([]int32, numBuckets)
+		}
+		cursor := sc.cursor[:numBuckets]
 		copy(cursor, offsets[:numBuckets])
-		flat := make([]int32, totalShort)
+		if cap(sc.flat) < int(totalShort) {
+			sc.flat = make([]int32, totalShort)
+		}
+		flat := sc.flat[:totalShort]
 		for i := range n {
 			b0, b1 := segB0[i], segB1[i]
 			if b1-b0 >= longSpanThreshold {
@@ -917,7 +1090,7 @@ func collectPlanarIntersections(all []polySeg) []splitEvent {
 				cursor[b]++
 			}
 		}
-		var active []int32
+		active := sc.active[:0]
 		for b := range numBuckets {
 			bucket := flat[offsets[b]:offsets[b+1]]
 			if len(bucket) <= 1 {
@@ -958,6 +1131,7 @@ func collectPlanarIntersections(all []polySeg) []splitEvent {
 				active = append(active[:w], idxA)
 			}
 		}
+		sc.active = active
 	}
 	if len(longSegs) > 0 {
 		slices.SortFunc(longSegs, func(ia, ib int32) int {
@@ -983,7 +1157,10 @@ func collectPlanarIntersections(all []polySeg) []splitEvent {
 			}
 		}
 		if totalShort > 0 {
-			prefMaxX := make([]float64, len(longSegs))
+			if cap(sc.prefMaxX) < len(longSegs) {
+				sc.prefMaxX = make([]float64, len(longSegs))
+			}
+			prefMaxX := sc.prefMaxX[:len(longSegs)]
 			curMax := math.Inf(-1)
 			for i, idx := range longSegs {
 				if all[idx].maxX > curMax {
@@ -1065,10 +1242,10 @@ func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
 	}
 }
 
-// buildWindingIndex 预过滤水平边并建立宽粒度CSR Y-Band条带绕数索引，带内边按minX升序排列支持左射线二分提前终止
-// 入参: segs 闭合多边形边集
+// buildWindingIndex 预过滤水平边并建立宽粒度CSR Y-Band条带绕数索引，复用工作切片并按minX升序支持左射线二分提前终止
+// 入参: segs 闭合多边形边集, offsetsBuf 复用偏移缓冲指针, segsBuf 复用边缓冲指针, countsBuf 复用计数缓冲指针, cursorBuf 复用游标缓冲指针
 // 返回: windingIndex 紧凑条带绕数索引
-func buildWindingIndex(segs []polySeg) windingIndex {
+func buildWindingIndex(segs []polySeg, offsetsBuf *[]int32, segsBuf *[]windSeg, countsBuf, cursorBuf *[]int32) windingIndex {
 	if len(segs) == 0 {
 		return windingIndex{}
 	}
@@ -1094,24 +1271,37 @@ func buildWindingIndex(segs []polySeg) windingIndex {
 		bands = 1
 	}
 	if bands == 1 {
-		out := make([]windSeg, 0, cnt)
+		if cap(*segsBuf) < cnt {
+			*segsBuf = make([]windSeg, 0, cnt)
+		}
+		out := (*segsBuf)[:0]
 		for _, s := range segs {
 			if s.a.Y == s.b.Y {
 				continue
 			}
 			out = append(out, windSeg{ax: s.a.X, ay: s.a.Y, bx: s.b.X, by: s.b.Y, minY: s.minY, maxY: s.maxY, minX: s.minX})
 		}
+		*segsBuf = out
 		slices.SortFunc(out, func(x, y windSeg) int {
 			return cmp.Compare(x.minX, y.minX)
 		})
-		return windingIndex{minY: minY, maxY: maxY, bands: 1, offsets: []int32{0, int32(len(out))}, segs: out}
+		if cap(*offsetsBuf) < 2 {
+			*offsetsBuf = make([]int32, 2)
+		}
+		offs := (*offsetsBuf)[:2]
+		offs[0], offs[1] = 0, int32(len(out))
+		return windingIndex{minY: minY, maxY: maxY, bands: 1, offsets: offs, segs: out}
 	}
 	var idx windingIndex
 	var counts []int32
 	var total int32
 	for {
 		idx = windingIndex{minY: minY, maxY: maxY, invBand: float64(bands) / (maxY - minY), bands: bands}
-		counts = make([]int32, bands)
+		if cap(*countsBuf) < bands {
+			*countsBuf = make([]int32, bands)
+		}
+		counts = (*countsBuf)[:bands]
+		clear(counts)
 		total = 0
 		for _, s := range segs {
 			if s.a.Y == s.b.Y {
@@ -1129,13 +1319,23 @@ func buildWindingIndex(segs []polySeg) windingIndex {
 		}
 		bands = max(bands/2, 64)
 	}
-	offsets := make([]int32, bands+1)
+	if cap(*offsetsBuf) < bands+1 {
+		*offsetsBuf = make([]int32, bands+1)
+	}
+	offsets := (*offsetsBuf)[:bands+1]
+	offsets[0] = 0
 	for b := range bands {
 		offsets[b+1] = offsets[b] + counts[b]
 	}
-	cursor := make([]int32, bands)
+	if cap(*cursorBuf) < bands {
+		*cursorBuf = make([]int32, bands)
+	}
+	cursor := (*cursorBuf)[:bands]
 	copy(cursor, offsets[:bands])
-	flat := make([]windSeg, total)
+	if cap(*segsBuf) < int(total) {
+		*segsBuf = make([]windSeg, total)
+	}
+	flat := (*segsBuf)[:total]
 	for _, s := range segs {
 		if s.a.Y == s.b.Y {
 			continue
@@ -1303,14 +1503,20 @@ func findQuantPtNode(nodes []quantPt, target quantPt) int {
 }
 
 // stitchDirectedEdges 在已按起点排序的有向边切片上构建紧凑整型顶点偏移并将边界边串接为简化闭合轮廓路径
-// 入参: edges 按(u.x,u.y,v.x,v.y)有序的边界有向边集合
+// 入参: edges 按(u.x,u.y,v.x,v.y)有序的边界有向边集合, sc 复用工作区
 // 返回: Path 闭合轮廓路径
-func stitchDirectedEdges(edges []directedEdge) Path {
+func stitchDirectedEdges(edges []directedEdge, sc *planarBoolScratch) Path {
 	if len(edges) == 0 {
 		return Path{}
 	}
-	nodes := make([]quantPt, 0, len(edges))
-	nodeOff := make([]int32, 0, len(edges)+1)
+	if cap(sc.nodes) < len(edges) {
+		sc.nodes = make([]quantPt, 0, len(edges))
+	}
+	if cap(sc.nodeOff) < len(edges)+1 {
+		sc.nodeOff = make([]int32, 0, len(edges)+1)
+	}
+	nodes := sc.nodes[:0]
+	nodeOff := sc.nodeOff[:0]
 	for i := range edges {
 		u := edges[i].u
 		if len(nodes) == 0 || nodes[len(nodes)-1] != u {
@@ -1319,8 +1525,14 @@ func stitchDirectedEdges(edges []directedEdge) Path {
 		}
 	}
 	nodeOff = append(nodeOff, int32(len(edges)))
-	var out PathBuilder
-	var loop []Point
+	sc.nodes = nodes
+	sc.nodeOff = nodeOff
+	out := PathBuilder{
+		verbs:  make([]Verb, 0, len(edges)+len(edges)/3+4),
+		points: make([]Point, 0, len(edges)),
+	}
+	loop := sc.loop[:0]
+	cleaned := sc.cleaned[:0]
 	for startIdx := range edges {
 		if edges[startIdx].used {
 			continue
@@ -1363,7 +1575,7 @@ func stitchDirectedEdges(edges []directedEdge) Path {
 			}
 			curIdx = bestIdx
 		}
-		cleaned := simplifyCollinearLoop(loop)
+		cleaned = simplifyCollinearLoopInto(loop, cleaned[:0])
 		if len(cleaned) >= 3 {
 			out.MoveTo(cleaned[0])
 			for i := 1; i < len(cleaned); i++ {
@@ -1372,6 +1584,8 @@ func stitchDirectedEdges(edges []directedEdge) Path {
 			out.Close()
 		}
 	}
+	sc.loop = loop
+	sc.cleaned = cleaned
 	return out.takePath()
 }
 
@@ -1382,7 +1596,17 @@ func simplifyCollinearLoop(pts []Point) []Point {
 	if len(pts) < 3 {
 		return pts
 	}
-	out := make([]Point, 0, len(pts))
+	return simplifyCollinearLoopInto(pts, make([]Point, 0, len(pts)))
+}
+
+// simplifyCollinearLoopInto 将去除连续共线中间顶点后的闭合轮廓写入复用切片
+// 入参: pts 原始闭合顶点序列, dst 复用输出切片
+// 返回: []Point 简化后的闭合顶点序列
+func simplifyCollinearLoopInto(pts, dst []Point) []Point {
+	if len(pts) < 3 {
+		return append(dst[:0], pts...)
+	}
+	out := dst[:0]
 	n := len(pts)
 	for i := range n {
 		prev := pts[(i+n-1)%n]

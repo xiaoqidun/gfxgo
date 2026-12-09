@@ -23,12 +23,14 @@ import (
 	"math/bits"
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 // JPEG对象池容量上限常量
 const (
-	jpegMaxPooledCoeffLen  = 16 << 20
-	jpegMaxPooledStripeCap = 4 << 20
+	jpegMaxPooledCoeffLen   = 4 << 20
+	jpegMaxPooledCoeffBytes = 16 << 20
+	jpegMaxPooledStripeCap  = 2 << 20
 )
 
 // JPEGEncodeOptions 定义严格遵循ITU-T T.81标准的JPEG编码参数
@@ -82,9 +84,22 @@ type jpegStripeFreq struct {
 	acChrom [256]uint32
 }
 
-// jpegCoeffBuf 封装可池化复用的量化ZigZag系数切片指针
+// jpegCoeffBuf 封装可池化复用的量化ZigZag系数切片指针与分档索引
 type jpegCoeffBuf struct {
 	data []int16
+	tier int
+}
+
+// jpegCoeffBucket 保存单个量化系数尺寸档位的有界复用栈
+type jpegCoeffBucket struct {
+	mu      sync.Mutex
+	entries []*jpegCoeffBuf
+}
+
+// jpegCoeffBucketPool 按尺寸分档与总字节上限管理量化系数缓冲，避免超大单页驻留撑高RSS
+type jpegCoeffBucketPool struct {
+	buckets    [7]jpegCoeffBucket
+	totalBytes atomic.Int64
 }
 
 // JPEGStreamEncoder 支持按行或按水平条带流式编码标准ITU-T T.81基线JPEG，无需驻留整页像素缓冲
@@ -229,7 +244,17 @@ var (
 			return &jpegBitWriter{}
 		},
 	}
-	jpegCoeffPool     sync.Pool
+	jpegCoeffTierLens = [7]int{
+		64 << 10,
+		128 << 10,
+		256 << 10,
+		512 << 10,
+		1 << 20,
+		2 << 20,
+		4 << 20,
+	}
+	jpegCoeffTierCaps = [7]int{4, 4, 4, 2, 2, 2, 1}
+	jpegCoeffPool     jpegCoeffBucketPool
 	jpegStripeBufPool = sync.Pool{
 		New: func() any {
 			return &bytes.Buffer{}
@@ -630,27 +655,77 @@ func makeJPEGBgSpec(bg *Color) jpegBgSpec {
 	}
 }
 
-// acquireJPEGCoeffBuf 从对象池借用足够容量的量化系数缓冲
+// jpegCoeffTier 返回满足n个int16元素的最小分档索引与分档长度，超限返回-1
+// 入参: n 所需int16元素个数
+// 返回: int 分档索引, int 分档元素个数
+func jpegCoeffTier(n int) (int, int) {
+	if n <= 0 || n > jpegMaxPooledCoeffLen {
+		return -1, n
+	}
+	for i, capLen := range jpegCoeffTierLens {
+		if n <= capLen {
+			return i, capLen
+		}
+	}
+	return -1, n
+}
+
+// acquireJPEGCoeffBuf 从受尺寸分档与总字节上限管控的对象池借用量化系数缓冲
 // 入参: n 所需int16元素个数
 // 返回: *jpegCoeffBuf 池缓冲封装, []int16 目标切片
 func acquireJPEGCoeffBuf(n int) (*jpegCoeffBuf, []int16) {
-	if v := jpegCoeffPool.Get(); v != nil {
-		cb := v.(*jpegCoeffBuf)
-		if cap(cb.data) >= n {
-			return cb, cb.data[:n]
-		}
+	tier, allocLen := jpegCoeffTier(n)
+	if tier < 0 {
+		data := make([]int16, n)
+		return &jpegCoeffBuf{data: data, tier: -1}, data
 	}
-	data := make([]int16, n)
-	return &jpegCoeffBuf{data: data}, data
+	b := &jpegCoeffPool.buckets[tier]
+	b.mu.Lock()
+	var cb *jpegCoeffBuf
+	if l := len(b.entries); l > 0 {
+		cb = b.entries[l-1]
+		b.entries[l-1] = nil
+		b.entries = b.entries[:l-1]
+	}
+	b.mu.Unlock()
+	if cb != nil {
+		jpegCoeffPool.totalBytes.Add(-int64(allocLen) * 2)
+		return cb, cb.data[:n]
+	}
+	data := make([]int16, allocLen)
+	return &jpegCoeffBuf{data: data, tier: tier}, data[:n]
 }
 
-// releaseJPEGCoeffBuf 按容量上限归还量化系数缓冲至对象池
+// releaseJPEGCoeffBuf 按分档上限与总字节预算归还量化系数缓冲，超限直接丢弃交由GC回收
 // 入参: cb 量化系数缓冲封装
 func releaseJPEGCoeffBuf(cb *jpegCoeffBuf) {
-	if cb == nil || cap(cb.data) > jpegMaxPooledCoeffLen {
+	if cb == nil || cb.tier < 0 || cb.tier >= len(jpegCoeffTierCaps) {
 		return
 	}
-	jpegCoeffPool.Put(cb)
+	tier := cb.tier
+	allocBytes := int64(cap(cb.data)) * 2
+	if allocBytes <= 0 || cap(cb.data) > jpegMaxPooledCoeffLen {
+		return
+	}
+	maxCount := jpegCoeffTierCaps[tier]
+	for {
+		cur := jpegCoeffPool.totalBytes.Load()
+		if cur+allocBytes > jpegMaxPooledCoeffBytes {
+			return
+		}
+		if jpegCoeffPool.totalBytes.CompareAndSwap(cur, cur+allocBytes) {
+			break
+		}
+	}
+	b := &jpegCoeffPool.buckets[tier]
+	b.mu.Lock()
+	if len(b.entries) < maxCount {
+		b.entries = append(b.entries, cb)
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	jpegCoeffPool.totalBytes.Add(-allocBytes)
 }
 
 // acquireJPEGStripeBuf 从对象池借用条带输出缓冲并按预估容量扩容

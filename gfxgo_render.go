@@ -541,7 +541,7 @@ func RenderBands(ctx context.Context, scene *Scene, width, height int, opts Rend
 	return nil
 }
 
-// RenderPNGContext 通过分带流式渲染直连无损PNG编码器输出标准RFC 2083 PNG，单核直写流式编码、多核启用有界分带并行编码流水线
+// RenderPNGContext 通过定高条带流式渲染复用单块Surface直连无损PNG编码器流式写往io.Writer，显式指定多Workers时启用有界多槽流水线
 // 入参: ctx 取消Context, w 目标输出流, scene 不可变场景, width 输出宽度, height 输出高度, renderOpts 渲染选项, pngOpts PNG编码选项
 // 返回: error 渲染、编码、写入或取消错误
 func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, height int, renderOpts RenderOptions, pngOpts PNGEncodeOptions) error {
@@ -559,13 +559,13 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		return ErrInvalid
 	}
 	pngWorkers := pngOpts.Workers
-	if pngWorkers <= 0 {
-		pngWorkers = min(8, runtime.GOMAXPROCS(0))
-	}
-	if pngWorkers > region.Dy()/128 {
-		pngWorkers = max(1, region.Dy()/128)
+	if maxBands := max(1, (region.Dy()+tileSize-1)/tileSize); pngWorkers > maxBands {
+		pngWorkers = maxBands
 	}
 	if pngWorkers <= 1 {
+		if renderOpts.BandHeight <= 0 {
+			renderOpts.BandHeight = tileSize * 2
+		}
 		var enc *PNGStreamEncoder
 		err := RenderBands(ctx, scene, width, height, renderOpts, func(_ image.Rectangle, band *Surface) error {
 			if enc == nil {
@@ -596,14 +596,15 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		return enc.Close()
 	}
 	if renderOpts.BandHeight <= 0 {
-		target := (region.Dy() + pngWorkers - 1) / pngWorkers
-		target = ((target + tileSize - 1) / tileSize) * tileSize
-		renderOpts.BandHeight = min(max(target, tileSize), tileSize*3)
+		renderOpts.BandHeight = tileSize
 	}
 	level := normalizePNGLevel(pngOpts.CompressionLevel)
 	outW, outH := region.Dx(), region.Dy()
 	srcRowBytes := outW * 4
-	maxInflight := min(pngWorkers, 4)
+	maxInflight := min(pngWorkers, 8)
+	if maxByMem := (12 << 20) / max(1, renderOpts.BandHeight*srcRowBytes); maxByMem < maxInflight {
+		maxInflight = max(2, maxByMem)
+	}
 	type pngBandSlot struct {
 		pix  *[]byte
 		prev []byte
@@ -622,7 +623,7 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 	defer func() {
 		close(freeSlots)
 		for s := range freeSlots {
-			releasePNGBandPix(s.pix)
+			pngOpts.Encoder.releaseBandPix(s.pix)
 		}
 	}()
 	ordered := make(chan (<-chan pngBandResult), maxInflight)
@@ -643,7 +644,7 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		} else {
 			colorType, bpp = 6, 4
 		}
-		if err := writePNGSignatureAndIHDR(w, outW, outH, colorType, pngOpts.TextChunks); err != nil {
+		if err := writePNGSignatureAndIHDR(w, outW, outH, 8, colorType, pngOpts.TextChunks); err != nil {
 			return err
 		}
 		iw = acquirePNGIDATWriter(w)
@@ -694,8 +695,8 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		}
 		needPix := band.Height * srcRowBytes
 		if slot.pix == nil || cap(*slot.pix) < needPix {
-			releasePNGBandPix(slot.pix)
-			slot.pix = acquirePNGBandPix(needPix)
+			pngOpts.Encoder.releaseBandPix(slot.pix)
+			slot.pix = pngOpts.Encoder.acquireBandPix(needPix)
 		}
 		pix := (*slot.pix)[:needPix]
 		if band.Stride == srcRowBytes {
@@ -2483,6 +2484,10 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 		}
 		return
 	}
+	if ks == nil && tr == nil && !trackAlpha && cmd.paint.Kind == PaintMesh && cmd.mesh != nil && cmd.hasPaintInv && cmd.paintInv.IsAffine() && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && opts.HDRPeakNits <= 0 {
+		fillMeshSpansRGBA8(ras, cmd.rule, cmd.mesh, cmd.paintInv, blend, target, origin, tileRect, clipMask)
+		return
+	}
 	toneMap := opts.HDRPeakNits > 0 && target.Format != PixelRGBA32FPremul
 	pe := initPaintSpanEval(cmd, toneMap, opts.HDRPeakNits)
 	if !pe.valid && ks == nil && tr == nil && blend == BlendNormal {
@@ -2526,6 +2531,74 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, target *Surface, 
 					ng.recordAlpha(x, y, pm.A*float32(c)*inv255)
 				}
 				writeBlendedPremulPixelInSpace(target, x-origin.X, dy, pm, srcSpace, c, blend)
+			}
+		}
+	})
+}
+
+// fillMeshSpansRGBA8 使用预计算重心增量游标沿扫描线X步进高速渲染sRGB RGBA8网格渐变
+// 入参: ras 解析光栅器, rule 填充规则, mesh 预编译网格BVH, paintInv 局部仿射逆矩阵, blend 混合模式, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码
+func fillMeshSpansRGBA8(ras *analyticRasterizer, rule FillRule, mesh *meshBVH, paintInv Matrix, blend BlendMode, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte) {
+	tw := tileRect.Dx()
+	m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
+	normalBlend := blend == BlendNormal
+	ras.sweepBatch(rule, func(spans []aaSpan) {
+		for _, sp := range spans {
+			y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
+			dy := y - origin.Y
+			row := target.Data[dy*target.Stride:]
+			mRow := (y - tileRect.Min.Y) * tw
+			py := float64(y) + 0.5
+			px0 := float64(x0) + 0.5
+			lx := m0*px0 + m1*py + m2
+			ly := m3*px0 + m4*py + m5
+			cur := newMeshSpanCursor(mesh, m0, m3)
+			if normalBlend && clipMask == nil && cov == 255 {
+				off := (x0 - origin.X) * 4
+				for range x1 - x0 {
+					col, ok := cur.step(lx, ly)
+					lx += m0
+					ly += m3
+					if ok && col.A > 0 {
+						px := col.ToRGBA8()
+						if px.A == 255 {
+							binary.LittleEndian.PutUint32(row[off:], uint32(px.R)|uint32(px.G)<<8|uint32(px.B)<<16|0xFF000000)
+						} else if px.A > 0 {
+							blendPixelRGBA8(row[off:], px.R, px.G, px.B, px.A, 255, BlendNormal)
+						}
+					}
+					off += 4
+				}
+				continue
+			}
+			for x := x0; x < x1; x++ {
+				cx, cy := lx, ly
+				lx += m0
+				ly += m3
+				c := cov
+				if clipMask != nil {
+					mc := clipMask[mRow+(x-tileRect.Min.X)]
+					if mc == 0 {
+						cur.active = false
+						continue
+					}
+					c = uint8(div255(uint32(cov) * uint32(mc)))
+					if c == 0 {
+						cur.active = false
+						continue
+					}
+				}
+				col, ok := cur.step(cx, cy)
+				if !ok || (col.A <= 0 && normalBlend) {
+					continue
+				}
+				px := col.ToRGBA8()
+				off := (x - origin.X) * 4
+				if normalBlend && c == 255 && px.A == 255 {
+					binary.LittleEndian.PutUint32(row[off:], uint32(px.R)|uint32(px.G)<<8|uint32(px.B)<<16|0xFF000000)
+				} else {
+					blendPixelRGBA8(row[off:], px.R, px.G, px.B, px.A, c, blend)
+				}
 			}
 		}
 	})
@@ -3590,10 +3663,10 @@ func drawTransformedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 						gf *= opacity
 						bf *= opacity
 					}
-					r8 := clampByte(float64(rf))
-					g8 := clampByte(float64(gf))
-					b8 := clampByte(float64(bf))
-					a8 := clampByte(float64(af))
+					r8 := uint8(min(uint32(rf+0.5), 255))
+					g8 := uint8(min(uint32(gf+0.5), 255))
+					b8 := uint8(min(uint32(bf+0.5), 255))
+					a8 := uint8(min(uint32(af+0.5), 255))
 					if blend == BlendNormal && cov == 255 && a8 == 255 {
 						binary.LittleEndian.PutUint32(dRow[(x-origin.X)*4:], uint32(r8)|uint32(g8)<<8|uint32(b8)<<16|0xFF000000)
 						continue
@@ -4026,7 +4099,7 @@ func releaseTileWorkspace(ws *tileWorkspace) {
 			ws.ras.clearDenseActive()
 			ws.ras.minY = ws.ras.maxY
 		}
-		if cap(ws.ras.cells) > 1<<18 || cap(ws.ras.rowHead) > 8192 || cap(ws.ras.rowMinX) > 4096 {
+		if cap(ws.ras.cells) > 8192 || cap(ws.ras.rowHead) > 2048 || cap(ws.ras.rowMinX) > 1024 {
 			releaseRasterizer(ws.ras)
 			ws.ras = nil
 		}

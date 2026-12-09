@@ -27,8 +27,10 @@ const (
 	pngFlateWindowSize       = 32768
 	pngFlateWindowMask       = pngFlateWindowSize - 1
 	pngFlateMaxBlockFast     = 65535
+	pngFlateMaxBlockMed      = 131072
 	pngFlateMaxBlockDeep     = 262144
 	pngFlateWinBufFast       = pngFlateWindowSize + pngFlateMaxBlockFast + 512
+	pngFlateWinBufMed        = pngFlateWindowSize + pngFlateMaxBlockMed + 512
 	pngFlateWinBufDeep       = pngFlateWindowSize + pngFlateMaxBlockDeep + 512
 	pngFlateMaxSeqs          = 88000
 	pngFlateHashBits         = 14
@@ -105,6 +107,7 @@ type pngFlateWriter struct {
 	absBase     uint32
 	minValidAbs uint32
 	table       [pngFlateHashSize]uint32
+	table2      []uint32
 	table4      []uint32
 	prev        []uint32
 	seqs        []pngFlateLZSeq
@@ -787,6 +790,9 @@ func newPNGFlateWriter(w io.Writer, level int) *pngFlateWriter {
 	if level >= 6 {
 		winSize = pngFlateWinBufDeep
 		seqCap = 32768
+	} else if level >= 4 {
+		winSize = pngFlateWinBufMed
+		seqCap = 24576
 	}
 	wr := &pngFlateWriter{
 		level:       level,
@@ -798,6 +804,8 @@ func newPNGFlateWriter(w io.Writer, level int) *pngFlateWriter {
 	if level >= 6 {
 		wr.table4 = make([]uint32, pngFlateHash4Size)
 		wr.prev = make([]uint32, pngFlateWindowSize)
+	} else if level >= 4 {
+		wr.table2 = make([]uint32, pngFlateHashSize*2)
 	}
 	wr.bw.reset(w)
 	return wr
@@ -816,11 +824,27 @@ func pngFlateClampLevel(level int) int {
 	return level
 }
 
+// pngFlateMode 返回压缩级别对应的内部编码模式编号(0:Fast1..3, 1:Med4..5, 2:Chain6..9)
+// 入参: level 压缩级别
+// 返回: int 模式编号
+func pngFlateMode(level int) int {
+	if level >= 6 {
+		return 2
+	}
+	if level >= 4 {
+		return 1
+	}
+	return 0
+}
+
 // maxBlockBytes 返回当前压缩级别对应的动态块最大原始字节数
 // 返回: int 块字节上限
 func (w *pngFlateWriter) maxBlockBytes() int {
 	if w.level >= 6 {
 		return pngFlateMaxBlockDeep
+	}
+	if w.level >= 4 {
+		return pngFlateMaxBlockMed
 	}
 	return pngFlateMaxBlockFast
 }
@@ -828,24 +852,32 @@ func (w *pngFlateWriter) maxBlockBytes() int {
 // absBaseResetLimit 返回当前压缩级别对应的绝对偏移重置上限
 // 返回: uint32 重置上限
 func (w *pngFlateWriter) absBaseResetLimit() uint32 {
-	if w.level >= 6 {
+	if w.level >= 4 {
 		return pngFlateAbsBaseResetDeep
 	}
 	return pngFlateAbsBaseResetFast
 }
 
-// setLevel 切换压缩级别并在快慢模式边界失效旧哈希状态与按需分配深链结构
+// clearHashTables 清空当前编码器持有的全部哈希表与链数组
+func (w *pngFlateWriter) clearHashTables() {
+	clear(w.table[:])
+	if len(w.table2) > 0 {
+		clear(w.table2)
+	}
+	if len(w.table4) > 0 {
+		clear(w.table4)
+	}
+	if len(w.prev) > 0 {
+		clear(w.prev)
+	}
+}
+
+// setLevel 切换压缩级别并在模式边界失效旧哈希状态与按需分配对应哈希结构
 // 入参: level 新压缩级别(1..9)
 func (w *pngFlateWriter) setLevel(level int) {
 	level = pngFlateClampLevel(level)
-	if (w.level >= 6) != (level >= 6) {
-		clear(w.table[:])
-		if len(w.table4) > 0 {
-			clear(w.table4)
-		}
-		if len(w.prev) > 0 {
-			clear(w.prev)
-		}
+	if pngFlateMode(w.level) != pngFlateMode(level) {
+		w.clearHashTables()
 		w.absBase = pngFlateAbsBaseInit
 		w.minValidAbs = pngFlateAbsBaseInit + uint32(w.pos)
 	}
@@ -862,6 +894,15 @@ func (w *pngFlateWriter) setLevel(level int) {
 		if len(w.prev) == 0 {
 			w.prev = make([]uint32, pngFlateWindowSize)
 		}
+	} else if level >= 4 {
+		if len(w.win) < pngFlateWinBufMed {
+			nw := make([]byte, pngFlateWinBufMed)
+			copy(nw, w.win[:w.pos])
+			w.win = nw
+		}
+		if len(w.table2) == 0 {
+			w.table2 = make([]uint32, pngFlateHashSize*2)
+		}
 	}
 }
 
@@ -871,13 +912,7 @@ func (w *pngFlateWriter) reset(dst io.Writer) {
 	w.bw.reset(dst)
 	nextBase := w.absBase + uint32(w.pos) + pngFlateWindowSize + 1
 	if nextBase > w.absBaseResetLimit() || nextBase < w.absBase {
-		clear(w.table[:])
-		if len(w.table4) > 0 {
-			clear(w.table4)
-		}
-		if len(w.prev) > 0 {
-			clear(w.prev)
-		}
+		w.clearHashTables()
 		nextBase = pngFlateAbsBaseInit
 	}
 	w.absBase = nextBase
@@ -932,13 +967,7 @@ func (w *pngFlateWriter) maybeSlideWindow() {
 	w.blockStart = pngFlateWindowSize
 	w.absBase += uint32(shift)
 	if w.absBase > w.absBaseResetLimit() {
-		clear(w.table[:])
-		if len(w.table4) > 0 {
-			clear(w.table4)
-		}
-		if len(w.prev) > 0 {
-			clear(w.prev)
-		}
+		w.clearHashTables()
 		w.absBase = pngFlateAbsBaseInit
 		w.minValidAbs = pngFlateAbsBaseInit + uint32(w.pos)
 	}
@@ -971,6 +1000,8 @@ func (w *pngFlateWriter) write(p []byte) (int, error) {
 		copy(w.win[start:end], p[:n])
 		if w.level >= 6 {
 			w.compressChain(start, end)
+		} else if w.level >= 4 {
+			w.compressMedium(start, end)
 		} else {
 			w.compressFast(start, end)
 		}
@@ -1205,6 +1236,159 @@ func (w *pngFlateWriter) compressFast(start, end int) {
 				p1 := nextPos - 2
 				hv1 := binary.LittleEndian.Uint32(win[p1:]) * pngFlateHashMult
 				table[hv1>>pngFlateHashShift] = (hv1 << 20) | (absBase + uint32(p1))
+			}
+		} else if miss < maxMiss {
+			miss += shortMissStep
+		}
+		nextEmit = nextPos
+		pos = nextPos
+	}
+	if nextEmit < end {
+		pngFlateAddLitFreq(litFreq, win[nextEmit:end])
+		pendingLit += end - nextEmit
+	}
+	w.seqs = seqs
+	w.pendingLit = pendingLit
+	w.pos = end
+	w.miss = miss
+}
+
+// compressMedium 执行Level 4..5零闭包2-slot同缓存行4B哈希与零游程快路LZ77压缩
+// 入参: start 起始窗口索引, end 终止窗口索引
+func (w *pngFlateWriter) compressMedium(start, end int) {
+	win := w.win[:end+8]
+	pos := start
+	limit := end - 8
+	absBase := w.absBase
+	minAbs := max(w.minValidAbs, absBase)
+	minCand := int(minAbs - absBase)
+	maxMiss := uint32(128)
+	shortMissStep := uint32(2)
+	insertHead := false
+	if w.level >= 5 {
+		maxMiss = 64
+		shortMissStep = 1
+		insertHead = true
+	}
+	tab2 := w.table2[:pngFlateHashSize*2]
+	litFreq := &w.litFreq
+	distFreq := &w.distFreq
+	seqs := w.seqs
+	pendingLit := w.pendingLit
+	nextEmit := start
+	miss := w.miss
+	for pos <= limit {
+		s := pos
+		bestLen := 0
+		bestDist := 0
+		for s <= limit {
+			cv := binary.LittleEndian.Uint64(win[s:])
+			u4 := uint32(cv)
+			if u4 == 0 && s > minCand && win[s-1] == 0 {
+				maxRem := min(pngFlateMaxMatch, end-s)
+				ml := 4
+				for ml+8 <= maxRem && binary.LittleEndian.Uint64(win[s+ml:]) == 0 {
+					ml += 8
+				}
+				for ml < maxRem && win[s+ml] == 0 {
+					ml++
+				}
+				bestLen = ml
+				bestDist = 1
+				break
+			}
+			curAbs := absBase + uint32(s)
+			base := ((u4 * pngFlateHashMult) >> pngFlateHashShift) << 1
+			c0, c1 := tab2[base], tab2[base+1]
+			tab2[base+1] = c0
+			tab2[base] = curAbs
+			maxRem := min(pngFlateMaxMatch, end-s)
+			if d0 := curAbs - c0; d0-1 < pngFlateWindowSize && d0 <= curAbs-minAbs {
+				p0 := s - int(d0)
+				if diff := cv ^ binary.LittleEndian.Uint64(win[p0:]); uint32(diff) == 0 && (d0 <= 256 || uint8(diff>>32) == 0) {
+					var ml int
+					if diff != 0 {
+						ml = bits.TrailingZeros64(diff) >> 3
+					} else {
+						ml = 8 + pngFlateExtendMatch(win, p0+8, s+8, maxRem-8)
+					}
+					if ml > maxRem {
+						ml = maxRem
+					}
+					bestLen = ml
+					bestDist = int(d0)
+					if bestLen >= 12 || bestLen >= maxRem {
+						break
+					}
+				}
+			}
+			if d1 := curAbs - c1; d1-1 < pngFlateWindowSize && d1 <= curAbs-minAbs {
+				p1 := s - int(d1)
+				if diff := cv ^ binary.LittleEndian.Uint64(win[p1:]); uint32(diff) == 0 && (d1 <= 256 || uint8(diff>>32) == 0) {
+					var ml int
+					if diff != 0 {
+						ml = bits.TrailingZeros64(diff) >> 3
+					} else {
+						ml = 8 + pngFlateExtendMatch(win, p1+8, s+8, maxRem-8)
+					}
+					if ml > maxRem {
+						ml = maxRem
+					}
+					if ml > bestLen {
+						bestLen = ml
+						bestDist = int(d1)
+					}
+				}
+			}
+			if bestLen != 0 {
+				break
+			}
+			step := int(1 + (miss >> 5))
+			if miss < maxMiss {
+				miss += uint32(step)
+			}
+			s += step
+		}
+		if bestLen == 0 {
+			break
+		}
+		if bestDist > 1 {
+			cand := s - bestDist
+			for s > nextEmit && cand > minCand && win[s-1] == win[cand-1] && bestLen < pngFlateMaxMatch {
+				s--
+				cand--
+				bestLen++
+			}
+		}
+		if nextEmit < s {
+			pngFlateAddLitFreq(litFreq, win[nextEmit:s])
+			pendingLit += s - nextEmit
+		}
+		seqs = append(seqs, pngFlateLZSeq{litLen: uint32(pendingLit), matchLen: uint16(bestLen), dist: uint16(bestDist)})
+		pendingLit = 0
+		litFreq[257+int(pngFlateLenSymTable[bestLen-3])]++
+		distFreq[pngFlateDistCode(uint32(bestDist))]++
+		nextPos := s + bestLen
+		if bestLen >= 7 {
+			miss = 0
+			if bestDist > 1 {
+				if insertHead && bestLen >= 8 && s+1 <= limit {
+					p1 := s + 1
+					b1 := ((binary.LittleEndian.Uint32(win[p1:]) * pngFlateHashMult) >> pngFlateHashShift) << 1
+					tab2[b1+1] = tab2[b1]
+					tab2[b1] = absBase + uint32(p1)
+				}
+				if nextPos-2 <= limit && nextPos-2 > s+1 {
+					p2 := nextPos - 2
+					b2 := ((binary.LittleEndian.Uint32(win[p2:]) * pngFlateHashMult) >> pngFlateHashShift) << 1
+					tab2[b2+1] = tab2[b2]
+					tab2[b2] = absBase + uint32(p2)
+				}
+			} else if nextPos-1 <= limit {
+				p1 := nextPos - 1
+				b1 := ((binary.LittleEndian.Uint32(win[p1:]) * pngFlateHashMult) >> pngFlateHashShift) << 1
+				tab2[b1+1] = tab2[b1]
+				tab2[b1] = absBase + uint32(p1)
 			}
 		} else if miss < maxMiss {
 			miss += shortMissStep

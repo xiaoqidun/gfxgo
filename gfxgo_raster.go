@@ -62,7 +62,7 @@ type analyticRasterizer struct {
 	dense      bool
 	denseBit   bool
 	denseW     int
-	denseCells [denseMaxPixels]denseCell
+	denseCells []denseCell
 	rowMask    [tileSize][2]uint64
 	rowMinX    []int32
 	rowMaxX    []int32
@@ -71,22 +71,10 @@ type analyticRasterizer struct {
 	maxY       int
 }
 
-// rasterizerPool 复用解析光栅器及内部切片缓冲，降低渲染堆分配
+// rasterizerPool 复用解析光栅器并按需小容量起步以压低初始内存峰值
 var rasterizerPool = sync.Pool{
 	New: func() any {
-		minX := make([]int32, tileSize)
-		maxX := make([]int32, tileSize)
-		for i := range tileSize {
-			minX[i] = math.MaxInt32
-			maxX[i] = -1
-		}
-		return &analyticRasterizer{
-			cells:      make([]aaCell, 0, 4096),
-			activeRows: make([]int32, 0, 256),
-			rowCells:   make([]aaCell, 0, 256),
-			rowMinX:    minX,
-			rowMaxX:    maxX,
-		}
+		return new(analyticRasterizer)
 	},
 }
 
@@ -99,7 +87,7 @@ func acquireRasterizer(clip image.Rectangle) *analyticRasterizer {
 	return r
 }
 
-// releaseRasterizer 将光栅器归还复用池（仅清零活跃跨度并截断超大临时缓冲）
+// releaseRasterizer 将光栅器归还复用池（仅清零活跃跨度并按上限截断超大临时缓冲）
 // 入参: r 光栅器实例
 func releaseRasterizer(r *analyticRasterizer) {
 	if r == nil {
@@ -109,21 +97,21 @@ func releaseRasterizer(r *analyticRasterizer) {
 		r.clearDenseActive()
 		r.minY = r.maxY
 	}
-	if cap(r.cells) > 1<<18 {
-		r.cells = make([]aaCell, 0, 4096)
+	if cap(r.cells) > 8192 {
+		r.cells = nil
 	}
-	if cap(r.rowHead) > 8192 {
+	if cap(r.activeRows) > 1024 {
+		r.activeRows = nil
+	}
+	if cap(r.rowCells) > 1024 {
+		r.rowCells = nil
+	}
+	if cap(r.rowHead) > 2048 {
 		r.rowHead = nil
 	}
-	if cap(r.rowMinX) > 4096 {
-		minX := make([]int32, tileSize)
-		maxX := make([]int32, tileSize)
-		for i := range tileSize {
-			minX[i] = math.MaxInt32
-			maxX[i] = -1
-		}
-		r.rowMinX = minX
-		r.rowMaxX = maxX
+	if cap(r.rowMinX) > 1024 {
+		r.rowMinX = nil
+		r.rowMaxX = nil
 	}
 	rasterizerPool.Put(r)
 }
@@ -204,6 +192,14 @@ func (r *analyticRasterizer) reset(clip image.Rectangle) {
 		r.dense = true
 		r.denseW = w
 		r.denseBit = w <= tileSize && h <= tileSize
+		need := w * h
+		if len(r.denseCells) < need {
+			if cap(r.denseCells) >= need {
+				r.denseCells = r.denseCells[:need]
+			} else {
+				r.denseCells = make([]denseCell, need)
+			}
+		}
 		if !r.denseBit && len(r.rowMinX) < h {
 			oldLen := len(r.rowMinX)
 			r.rowMinX = append(r.rowMinX, make([]int32, h-oldLen)...)
@@ -217,6 +213,17 @@ func (r *analyticRasterizer) reset(clip image.Rectangle) {
 		r.dense = false
 		r.denseBit = false
 		r.denseW = 0
+		if h > 0 {
+			if cap(r.cells) == 0 {
+				r.cells = make([]aaCell, 0, 256)
+			}
+			if cap(r.activeRows) == 0 {
+				r.activeRows = make([]int32, 0, 32)
+			}
+			if cap(r.rowCells) == 0 {
+				r.rowCells = make([]aaCell, 0, 32)
+			}
+		}
 		if len(r.rowHead) < h {
 			oldLen := len(r.rowHead)
 			r.rowHead = append(r.rowHead, make([]int32, h-oldLen)...)

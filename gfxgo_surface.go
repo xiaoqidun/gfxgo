@@ -24,10 +24,7 @@ import (
 	"sync/atomic"
 )
 
-// PixelFormat 定义统一像素表面的通道排列与位深格式
-type PixelFormat uint8
-
-// 像素表面格式枚举
+// 像素表面格式枚举与表面缓冲池总字节及单块上限常量
 const (
 	PixelRGBA8Premul PixelFormat = iota
 	PixelBGRA8Premul
@@ -36,40 +33,11 @@ const (
 	PixelAlpha8
 	PixelGray8
 	PixelGray16
+	surfacePoolMaxTotalBytes = 48 << 20
+	surfacePoolMaxItemBytes  = 36 << 20
 )
 
-// pooledBuf 封装池化字节切片指针以消除sync.Pool装箱分配
-type pooledBuf struct {
-	buf []byte
-}
-
-// pooledSurfaceBuf 持有池化表面底层缓冲与幂等归还标记，支持Surface值拷贝而不产生并发ABA
-type pooledSurfaceBuf struct {
-	pb       *pooledBuf
-	tier     int
-	released atomic.Bool
-}
-
-// surfaceBufPool 按细化分档通过sync.Pool复用像素表面缓冲，允许GC在空闲期自动回收
-type surfaceBufPool struct {
-	tiers [16]sync.Pool
-}
-
-// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深、不透明元数据及image.Image零拷贝互操作
-type Surface struct {
-	ID       uint64
-	Width    int
-	Height   int
-	Stride   int
-	Channels int
-	Format   PixelFormat
-	Space    ColorSpace
-	Opaque   bool
-	Data     []byte
-	pooled   *pooledSurfaceBuf
-}
-
-// surfacePoolSizes、ycbcrCrToR、ycbcrCbToG、ycbcrCrToG、ycbcrCbToB与globalSurfacePool分别保存分档容量、YCbCr查找表与全局像素缓冲池
+// surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表与globalSurfacePool保存分档容量、单桶上限、色域表与全局有界缓冲池
 var (
 	surfacePoolSizes = [16]int{
 		64 << 10,
@@ -89,12 +57,59 @@ var (
 		48 << 20,
 		64 << 20,
 	}
+	surfacePoolTierCaps = [16]int{
+		8, 8, 8, 8,
+		4, 4, 4, 4,
+		2, 2, 2, 2,
+		1, 1, 0, 0,
+	}
 	ycbcrCrToR        [256]int32
 	ycbcrCbToG        [256]int32
 	ycbcrCrToG        [256]int32
 	ycbcrCbToB        [256]int32
 	globalSurfacePool surfaceBufPool
 )
+
+// PixelFormat 定义统一像素表面的通道排列与位深格式
+type PixelFormat uint8
+
+// pooledBuf 封装池化字节切片指针以消除装箱分配
+type pooledBuf struct {
+	buf []byte
+}
+
+// pooledSurfaceBuf 持有池化表面底层缓冲与幂等归还标记，支持Surface值拷贝而不产生并发ABA
+type pooledSurfaceBuf struct {
+	pb       *pooledBuf
+	tier     int
+	released atomic.Bool
+}
+
+// surfacePoolBucket 保存单个尺寸档位的互斥有界空闲切片栈
+type surfacePoolBucket struct {
+	mu      sync.Mutex
+	entries []*pooledBuf
+}
+
+// surfaceBufPool 按细化分档、单桶上限与总字节预算上限复用像素表面缓冲，避免超大画布长期驻留撑高RSS
+type surfaceBufPool struct {
+	buckets    [16]surfacePoolBucket
+	totalBytes atomic.Int64
+}
+
+// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深、不透明元数据及image.Image零拷贝互操作
+type Surface struct {
+	ID       uint64
+	Width    int
+	Height   int
+	Stride   int
+	Channels int
+	Format   PixelFormat
+	Space    ColorSpace
+	Opaque   bool
+	Data     []byte
+	pooled   *pooledSurfaceBuf
+}
 
 // init 预计算YCbCr到RGB精确整数查找表
 func init() {
@@ -575,24 +590,32 @@ func surfacePoolTier(size int) (int, int) {
 	return -1, size
 }
 
-// get 从sync.Pool分档池借出满足所需字节数的底层缓冲切片与幂等归还句柄
+// get 从受单桶与总字节上限约束的分档池借出满足所需字节数的底层缓冲切片与幂等归还句柄
 // 入参: size 所需字节数
 // 返回: []byte 像素切片, *pooledSurfaceBuf 池归还句柄
 func (p *surfaceBufPool) get(size int) ([]byte, *pooledSurfaceBuf) {
 	tier, allocCap := surfacePoolTier(size)
-	if tier < 0 {
+	if tier < 0 || surfacePoolTierCaps[tier] == 0 {
 		return make([]byte, size), nil
 	}
+	b := &p.buckets[tier]
+	b.mu.Lock()
 	var pb *pooledBuf
-	if v := p.tiers[tier].Get(); v != nil {
-		pb = v.(*pooledBuf)
+	if n := len(b.entries); n > 0 {
+		pb = b.entries[n-1]
+		b.entries[n-1] = nil
+		b.entries = b.entries[:n-1]
+	}
+	b.mu.Unlock()
+	if pb != nil {
+		p.totalBytes.Add(-int64(allocCap))
 	} else {
 		pb = &pooledBuf{buf: make([]byte, allocCap)}
 	}
 	return pb.buf[:size], &pooledSurfaceBuf{pb: pb, tier: tier}
 }
 
-// put 幂等归还分档缓冲切片至sync.Pool
+// put 幂等归还分档缓冲切片至有界池，超出单桶或总字节预算时直接丢弃交由GC回收
 // 入参: h 池归还句柄
 func (p *surfaceBufPool) put(h *pooledSurfaceBuf) {
 	if h == nil || !h.released.CompareAndSwap(false, true) {
@@ -601,10 +624,32 @@ func (p *surfaceBufPool) put(h *pooledSurfaceBuf) {
 	pb := h.pb
 	tier := h.tier
 	h.pb = nil
-	if pb == nil || len(pb.buf) == 0 {
+	if pb == nil || len(pb.buf) == 0 || tier < 0 || tier >= len(surfacePoolTierCaps) {
 		return
 	}
-	p.tiers[tier].Put(pb)
+	maxCount := surfacePoolTierCaps[tier]
+	allocCap := int64(cap(pb.buf))
+	if maxCount == 0 || allocCap > surfacePoolMaxItemBytes {
+		return
+	}
+	for {
+		cur := p.totalBytes.Load()
+		if cur+allocCap > surfacePoolMaxTotalBytes {
+			return
+		}
+		if p.totalBytes.CompareAndSwap(cur, cur+allocCap) {
+			break
+		}
+	}
+	b := &p.buckets[tier]
+	b.mu.Lock()
+	if len(b.entries) < maxCount {
+		b.entries = append(b.entries, pb)
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	p.totalBytes.Add(-allocCap)
 }
 
 // validImagePixBuffer 校验标准库平面图像底层切片与行跨度足以安全覆盖矩形区域
@@ -1128,7 +1173,107 @@ func ycbcrPixelPack(yv uint8, crR, cbcrG, cbB int32) uint32 {
 	return uint32(uint8(r)) | uint32(uint8(g))<<8 | uint32(uint8(b))<<16 | 0xFF000000
 }
 
-// convertYCbCrToSurface 外提子采样比并通过4x256查找表与2像素色度共享将*image.YCbCr高速精确转入Surface
+// convertYCbCrRow42x 按2对色度4像素展开将单行4:2:0或4:2:2像素高速转入RGBA8行并消除边界检查
+// 入参: yRow 亮度行, cbRow 蓝差色度行, crRow 红差色度行, dRow 目标RGBA8行, w 宽度, oddStart 起始X是否为奇数
+func convertYCbCrRow42x(yRow, cbRow, crRow, dRow []byte, w int, oddStart bool) {
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	_ = yRow[w-1]
+	_ = dRow[w*4-1]
+	x, ci, do := 0, 0, 0
+	if oddStart {
+		cb, cr := cbRow[0], crRow[0]
+		binary.LittleEndian.PutUint32(dRow[0:], ycbcrPixelPack(yRow[0], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
+		x, ci, do = 1, 1, 4
+	}
+	pairs := (w - x) >> 1
+	if pairs > 0 {
+		cbSub := cbRow[ci : ci+pairs]
+		crSub := crRow[ci : ci+pairs]
+		_ = cbSub[pairs-1]
+		_ = crSub[pairs-1]
+		pi := 0
+		for ; pi+2 <= pairs; pi += 2 {
+			cb0, cr0 := cbSub[pi], crSub[pi]
+			crR0, cbcrG0, cbB0 := crRTab[cr0], cbGTab[cb0]+crGTab[cr0], cbBTab[cb0]
+			p0 := ycbcrPixelPack(yRow[x], crR0, cbcrG0, cbB0)
+			p1 := ycbcrPixelPack(yRow[x+1], crR0, cbcrG0, cbB0)
+			cb1, cr1 := cbSub[pi+1], crSub[pi+1]
+			crR1, cbcrG1, cbB1 := crRTab[cr1], cbGTab[cb1]+crGTab[cr1], cbBTab[cb1]
+			p2 := ycbcrPixelPack(yRow[x+2], crR1, cbcrG1, cbB1)
+			p3 := ycbcrPixelPack(yRow[x+3], crR1, cbcrG1, cbB1)
+			binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
+			binary.LittleEndian.PutUint64(dRow[do+8:], uint64(p2)|uint64(p3)<<32)
+			x += 4
+			do += 16
+		}
+		for ; pi < pairs; pi++ {
+			cb, cr := cbSub[pi], crSub[pi]
+			crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+			p0 := ycbcrPixelPack(yRow[x], crR, cbcrG, cbB)
+			p1 := ycbcrPixelPack(yRow[x+1], crR, cbcrG, cbB)
+			binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
+			x += 2
+			do += 8
+		}
+		ci += pairs
+	}
+	if x < w {
+		cb, cr := cbRow[ci], crRow[ci]
+		binary.LittleEndian.PutUint32(dRow[do:], ycbcrPixelPack(yRow[x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
+	}
+}
+
+// convertYCbCrDualRow420 融合4:2:0相邻两行共享同一行色度查表，每次2x2四像素批量直出RGBA8
+// 入参: yRow0 偶行亮度, yRow1 奇行亮度, cbRow 共享Cb行, crRow 共享Cr行, dRow0 偶行RGBA8目标, dRow1 奇行RGBA8目标, w 宽度, oddStart 起始X是否为奇数
+func convertYCbCrDualRow420(yRow0, yRow1, cbRow, crRow, dRow0, dRow1 []byte, w int, oddStart bool) {
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	_ = yRow0[w-1]
+	_ = yRow1[w-1]
+	_ = dRow0[w*4-1]
+	_ = dRow1[w*4-1]
+	x, ci, do := 0, 0, 0
+	if oddStart {
+		cb, cr := cbRow[0], crRow[0]
+		crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+		binary.LittleEndian.PutUint32(dRow0[0:], ycbcrPixelPack(yRow0[0], crR, cbcrG, cbB))
+		binary.LittleEndian.PutUint32(dRow1[0:], ycbcrPixelPack(yRow1[0], crR, cbcrG, cbB))
+		x, ci, do = 1, 1, 4
+	}
+	pairs := (w - x) >> 1
+	if pairs > 0 {
+		cbSub := cbRow[ci : ci+pairs]
+		crSub := crRow[ci : ci+pairs]
+		_ = cbSub[pairs-1]
+		_ = crSub[pairs-1]
+		for pi := range pairs {
+			cb, cr := cbSub[pi], crSub[pi]
+			crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+			p00 := ycbcrPixelPack(yRow0[x], crR, cbcrG, cbB)
+			p01 := ycbcrPixelPack(yRow0[x+1], crR, cbcrG, cbB)
+			p10 := ycbcrPixelPack(yRow1[x], crR, cbcrG, cbB)
+			p11 := ycbcrPixelPack(yRow1[x+1], crR, cbcrG, cbB)
+			binary.LittleEndian.PutUint64(dRow0[do:], uint64(p00)|uint64(p01)<<32)
+			binary.LittleEndian.PutUint64(dRow1[do:], uint64(p10)|uint64(p11)<<32)
+			x += 2
+			do += 8
+		}
+		ci += pairs
+	}
+	if x < w {
+		cb, cr := cbRow[ci], crRow[ci]
+		crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+		binary.LittleEndian.PutUint32(dRow0[do:], ycbcrPixelPack(yRow0[x], crR, cbcrG, cbB))
+		binary.LittleEndian.PutUint32(dRow1[do:], ycbcrPixelPack(yRow1[x], crR, cbcrG, cbB))
+	}
+}
+
+// convertYCbCrToSurface 外提子采样比并通过4x256查找表、4:2:0双行色度共享与4像素展开将*image.YCbCr高速精确转入Surface
 // 入参: ctx 取消Context, src 源YCbCr图像, b 源边界矩形, dst 目标RGBA8表面
 // 返回: error 取消错误
 func convertYCbCrToSurface(ctx context.Context, src *image.YCbCr, b image.Rectangle, dst *Surface) error {
@@ -1138,6 +1283,44 @@ func convertYCbCrToSurface(ctx context.Context, src *image.YCbCr, b image.Rectan
 	cbGTab := &ycbcrCbToG
 	crGTab := &ycbcrCrToG
 	cbBTab := &ycbcrCbToB
+	if b.Min.X >= 0 && b.Min.Y >= 0 && ratio == image.YCbCrSubsampleRatio420 {
+		oddStart := b.Min.X&1 == 1
+		y := 0
+		if b.Min.Y&1 == 1 {
+			sy := b.Min.Y
+			yBase := src.YOffset(b.Min.X, sy)
+			cBase := src.COffset(b.Min.X, sy)
+			convertYCbCrRow42x(src.Y[yBase:yBase+w], src.Cb[cBase:], src.Cr[cBase:], dst.Data[:w*4], w, oddStart)
+			y = 1
+		}
+		for ; y+1 < h; y += 2 {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sy := b.Min.Y + y
+			yBase0 := src.YOffset(b.Min.X, sy)
+			yBase1 := yBase0 + src.YStride
+			cBase := src.COffset(b.Min.X, sy)
+			dOff0 := y * dst.Stride
+			dOff1 := dOff0 + dst.Stride
+			convertYCbCrDualRow420(
+				src.Y[yBase0:yBase0+w], src.Y[yBase1:yBase1+w],
+				src.Cb[cBase:], src.Cr[cBase:],
+				dst.Data[dOff0:dOff0+w*4], dst.Data[dOff1:dOff1+w*4],
+				w, oddStart,
+			)
+		}
+		if y < h {
+			sy := b.Min.Y + y
+			yBase := src.YOffset(b.Min.X, sy)
+			cBase := src.COffset(b.Min.X, sy)
+			dOff := y * dst.Stride
+			convertYCbCrRow42x(src.Y[yBase:yBase+w], src.Cb[cBase:], src.Cr[cBase:], dst.Data[dOff:dOff+w*4], w, oddStart)
+		}
+		return nil
+	}
 	if b.Min.X >= 0 && (ratio == image.YCbCrSubsampleRatio420 || ratio == image.YCbCrSubsampleRatio422) {
 		oddStart := b.Min.X&1 == 1
 		for y := range h {
@@ -1148,80 +1331,13 @@ func convertYCbCrToSurface(ctx context.Context, src *image.YCbCr, b image.Rectan
 			}
 			sy := b.Min.Y + y
 			yBase := src.YOffset(b.Min.X, sy)
-			yRow := src.Y[yBase : yBase+w]
 			cBase := src.COffset(b.Min.X, sy)
-			cbRow := src.Cb[cBase:]
-			crRow := src.Cr[cBase:]
-			dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
-			x, ci, do := 0, 0, 0
-			if oddStart {
-				cb, cr := cbRow[0], crRow[0]
-				binary.LittleEndian.PutUint32(dRow[0:], ycbcrPixelPack(yRow[0], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
-				x, ci, do = 1, 1, 4
-			}
-			pairs := (w - x) >> 1
-			if pairs > 0 {
-				_ = cbRow[ci+pairs-1]
-				_ = crRow[ci+pairs-1]
-				for range pairs {
-					cb, cr := cbRow[ci], crRow[ci]
-					ci++
-					crR := crRTab[cr]
-					cbcrG := cbGTab[cb] + crGTab[cr]
-					cbB := cbBTab[cb]
-					yy0 := int32(yRow[x]) * 0x10101
-					r0 := yy0 + crR
-					if uint32(r0)&0xff000000 == 0 {
-						r0 >>= 16
-					} else {
-						r0 = ^(r0 >> 31)
-					}
-					g0 := yy0 + cbcrG
-					if uint32(g0)&0xff000000 == 0 {
-						g0 >>= 16
-					} else {
-						g0 = ^(g0 >> 31)
-					}
-					b0 := yy0 + cbB
-					if uint32(b0)&0xff000000 == 0 {
-						b0 >>= 16
-					} else {
-						b0 = ^(b0 >> 31)
-					}
-					p0 := uint32(uint8(r0)) | uint32(uint8(g0))<<8 | uint32(uint8(b0))<<16 | 0xFF000000
-					yy1 := int32(yRow[x+1]) * 0x10101
-					r1 := yy1 + crR
-					if uint32(r1)&0xff000000 == 0 {
-						r1 >>= 16
-					} else {
-						r1 = ^(r1 >> 31)
-					}
-					g1 := yy1 + cbcrG
-					if uint32(g1)&0xff000000 == 0 {
-						g1 >>= 16
-					} else {
-						g1 = ^(g1 >> 31)
-					}
-					b1 := yy1 + cbB
-					if uint32(b1)&0xff000000 == 0 {
-						b1 >>= 16
-					} else {
-						b1 = ^(b1 >> 31)
-					}
-					p1 := uint32(uint8(r1)) | uint32(uint8(g1))<<8 | uint32(uint8(b1))<<16 | 0xFF000000
-					binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
-					x += 2
-					do += 8
-				}
-			}
-			if x < w {
-				cb, cr := cbRow[ci], crRow[ci]
-				binary.LittleEndian.PutUint32(dRow[do:], ycbcrPixelPack(yRow[x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
-			}
+			dOff := y * dst.Stride
+			convertYCbCrRow42x(src.Y[yBase:yBase+w], src.Cb[cBase:], src.Cr[cBase:], dst.Data[dOff:dOff+w*4], w, oddStart)
 		}
 		return nil
 	}
-	if ratio == image.YCbCrSubsampleRatio444 {
+	if ratio == image.YCbCrSubsampleRatio444 || ratio == image.YCbCrSubsampleRatio440 {
 		for y := range h {
 			if y&31 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -1235,29 +1351,27 @@ func convertYCbCrToSurface(ctx context.Context, src *image.YCbCr, b image.Rectan
 			cbRow := src.Cb[cBase : cBase+w]
 			crRow := src.Cr[cBase : cBase+w]
 			dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
-			do := 0
-			for x := range w {
+			_ = yRow[w-1]
+			_ = cbRow[w-1]
+			_ = crRow[w-1]
+			_ = dRow[w*4-1]
+			x, do := 0, 0
+			for ; x+4 <= w; x += 4 {
+				cb0, cr0 := cbRow[x], crRow[x]
+				cb1, cr1 := cbRow[x+1], crRow[x+1]
+				cb2, cr2 := cbRow[x+2], crRow[x+2]
+				cb3, cr3 := cbRow[x+3], crRow[x+3]
+				p0 := ycbcrPixelPack(yRow[x], crRTab[cr0], cbGTab[cb0]+crGTab[cr0], cbBTab[cb0])
+				p1 := ycbcrPixelPack(yRow[x+1], crRTab[cr1], cbGTab[cb1]+crGTab[cr1], cbBTab[cb1])
+				p2 := ycbcrPixelPack(yRow[x+2], crRTab[cr2], cbGTab[cb2]+crGTab[cr2], cbBTab[cb2])
+				p3 := ycbcrPixelPack(yRow[x+3], crRTab[cr3], cbGTab[cb3]+crGTab[cr3], cbBTab[cb3])
+				binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
+				binary.LittleEndian.PutUint64(dRow[do+8:], uint64(p2)|uint64(p3)<<32)
+				do += 16
+			}
+			for ; x < w; x++ {
 				cb, cr := cbRow[x], crRow[x]
-				yy1 := int32(yRow[x]) * 0x10101
-				r := yy1 + crRTab[cr]
-				if uint32(r)&0xff000000 == 0 {
-					r >>= 16
-				} else {
-					r = ^(r >> 31)
-				}
-				g := yy1 + cbGTab[cb] + crGTab[cr]
-				if uint32(g)&0xff000000 == 0 {
-					g >>= 16
-				} else {
-					g = ^(g >> 31)
-				}
-				bl := yy1 + cbBTab[cb]
-				if uint32(bl)&0xff000000 == 0 {
-					bl >>= 16
-				} else {
-					bl = ^(bl >> 31)
-				}
-				binary.LittleEndian.PutUint32(dRow[do:], uint32(uint8(r))|uint32(uint8(g))<<8|uint32(uint8(bl))<<16|0xFF000000)
+				binary.LittleEndian.PutUint32(dRow[do:], ycbcrPixelPack(yRow[x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
 				do += 4
 			}
 		}
