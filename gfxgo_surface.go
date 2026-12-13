@@ -37,7 +37,7 @@ const (
 	surfacePoolMaxItemBytes  = 36 << 20
 )
 
-// surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表与globalSurfacePool保存分档容量、单桶上限、色域表与全局有界缓冲池
+// surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
 var (
 	surfacePoolSizes = [16]int{
 		64 << 10,
@@ -67,11 +67,31 @@ var (
 	ycbcrCbToG        [256]int32
 	ycbcrCrToG        [256]int32
 	ycbcrCbToB        [256]int32
+	packed1BitLUT     [256][32]byte
 	globalSurfacePool surfaceBufPool
 )
 
 // PixelFormat 定义统一像素表面的通道排列与位深格式
 type PixelFormat uint8
+
+// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深、不透明元数据及image.Image零拷贝互操作
+type Surface struct {
+	ID       uint64
+	Width    int
+	Height   int
+	Stride   int
+	Channels int
+	Format   PixelFormat
+	Space    ColorSpace
+	Opaque   bool
+	Data     []byte
+	pooled   *pooledSurfaceBuf
+}
+
+// packed1BitImage 为支持1-bit打包位图零装箱直读的隐式Interface
+type packed1BitImage interface {
+	Packed1Bit() ([]byte, int, bool)
+}
 
 // pooledBuf 封装池化字节切片指针以消除装箱分配
 type pooledBuf struct {
@@ -97,21 +117,7 @@ type surfaceBufPool struct {
 	totalBytes atomic.Int64
 }
 
-// Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深、不透明元数据及image.Image零拷贝互操作
-type Surface struct {
-	ID       uint64
-	Width    int
-	Height   int
-	Stride   int
-	Channels int
-	Format   PixelFormat
-	Space    ColorSpace
-	Opaque   bool
-	Data     []byte
-	pooled   *pooledSurfaceBuf
-}
-
-// init 预计算YCbCr到RGB精确整数查找表
+// init 预计算YCbCr到RGB精确整数查找表与1-bit位展开RGBA8查找表
 func init() {
 	for i := range 256 {
 		c := int32(i) - 128
@@ -119,6 +125,15 @@ func init() {
 		ycbcrCbToG[i] = -22554 * c
 		ycbcrCrToG[i] = -46802 * c
 		ycbcrCbToB[i] = 116130 * c
+		for k := range 8 {
+			o := k * 4
+			if (i>>(7-uint(k)))&1 != 0 {
+				packed1BitLUT[i][o] = 255
+				packed1BitLUT[i][o+1] = 255
+				packed1BitLUT[i][o+2] = 255
+			}
+			packed1BitLUT[i][o+3] = 255
+		}
 	}
 }
 
@@ -1080,6 +1095,43 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 		}
 		s.Opaque = allOpaque
 		return s, nil
+	case packed1BitImage:
+		rowBytes := (w-1)/8 + 1
+		pix, stride, inverted := src.Packed1Bit()
+		if pix != nil && stride >= rowBytes && h <= len(pix)/stride {
+			s, err := alloc(PixelRGBA8Premul)
+			if err != nil {
+				return nil, err
+			}
+			var xorMask byte
+			if inverted {
+				xorMask = 0xFF
+			}
+			fullBytes := w >> 3
+			remBytes := (w & 7) * 4
+			for y := range h {
+				if y&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						s.Release()
+						return nil, err
+					}
+				}
+				sRow := pix[y*stride : y*stride+rowBytes]
+				dRow := s.Data[y*s.Stride : y*s.Stride+w*4]
+				if fullBytes > 0 {
+					_ = sRow[fullBytes-1]
+					_ = dRow[fullBytes*32-1]
+					for bx := range fullBytes {
+						copy(dRow[bx*32:bx*32+32], packed1BitLUT[sRow[bx]^xorMask][:])
+					}
+				}
+				if remBytes > 0 {
+					copy(dRow[fullBytes*32:fullBytes*32+remBytes], packed1BitLUT[sRow[fullBytes]^xorMask][:remBytes])
+				}
+			}
+			s.Opaque = true
+			return s, nil
+		}
 	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
 		s, err := alloc(PixelRGBA8Premul)
 		if err != nil {

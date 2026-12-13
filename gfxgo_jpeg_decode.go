@@ -207,6 +207,27 @@ func DecodeJPEGToSurface(data []byte, opts JPEGDecodeOptions) (*Surface, error) 
 // 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项
 // 返回: *Surface 像素表面, error 解码或取消错误
 func DecodeJPEGToSurfaceContext(ctx context.Context, data []byte, opts JPEGDecodeOptions) (*Surface, error) {
+	return decodeJPEGToSurfaceInternal(ctx, data, opts, false)
+}
+
+// DecodeJPEGToSurfacePooled 高速解码JPEG字节流并直接输出可归还池化的不透明PixelRGBA8Premul表面
+// 入参: data JPEG原始字节切片, opts 解码选项
+// 返回: *Surface 池化像素表面, error 解码错误
+func DecodeJPEGToSurfacePooled(data []byte, opts JPEGDecodeOptions) (*Surface, error) {
+	return DecodeJPEGToSurfacePooledContext(context.Background(), data, opts)
+}
+
+// DecodeJPEGToSurfacePooledContext 高速解码JPEG字节流并直接输出可归还池化的不透明PixelRGBA8Premul表面，使用完毕可调用Release归还
+// 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项
+// 返回: *Surface 池化像素表面, error 解码或取消错误
+func DecodeJPEGToSurfacePooledContext(ctx context.Context, data []byte, opts JPEGDecodeOptions) (*Surface, error) {
+	return decodeJPEGToSurfaceInternal(ctx, data, opts, true)
+}
+
+// decodeJPEGToSurfaceInternal 执行JPEG直解至普通或池化不透明PixelRGBA8Premul表面的公共实现
+// 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项, pooled 是否使用分档缓冲池分配
+// 返回: *Surface 像素表面, error 解码或取消错误
+func decodeJPEGToSurfaceInternal(ctx context.Context, data []byte, opts JPEGDecodeOptions, pooled bool) (*Surface, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -218,7 +239,13 @@ func DecodeJPEGToSurfaceContext(ctx context.Context, data []byte, opts JPEGDecod
 	}
 	frame := acquireJPEGDecFrame()
 	if parseJPEGBaselineHeader(data, frame) {
-		surf, err := NewSurface(frame.width, frame.height, PixelRGBA8Premul, SRGB())
+		var surf *Surface
+		var err error
+		if pooled {
+			surf, err = acquireSurfaceRaw(frame.width, frame.height, PixelRGBA8Premul, SRGB())
+		} else {
+			surf, err = NewSurface(frame.width, frame.height, PixelRGBA8Premul, SRGB())
+		}
 		if err != nil {
 			releaseJPEGDecFrame(frame)
 			return nil, err
@@ -227,11 +254,13 @@ func DecodeJPEGToSurfaceContext(ctx context.Context, data []byte, opts JPEGDecod
 		decOK, cerr := decodeJPEGBaselinePixels(ctx, data, frame, surf.Data, surf.Stride, false, opts.Workers)
 		releaseJPEGDecFrame(frame)
 		if cerr != nil {
+			surf.Release()
 			return nil, cerr
 		}
 		if decOK {
 			return surf, nil
 		}
+		surf.Release()
 	} else {
 		releaseJPEGDecFrame(frame)
 	}
@@ -242,7 +271,12 @@ func DecodeJPEGToSurfaceContext(ctx context.Context, data []byte, opts JPEGDecod
 	if err != nil {
 		return nil, err
 	}
-	surf, err := SurfaceFromImageContext(ctx, img, SRGB())
+	var surf *Surface
+	if pooled {
+		surf, err = SurfaceFromImagePooledContext(ctx, img, SRGB())
+	} else {
+		surf, err = SurfaceFromImageContext(ctx, img, SRGB())
+	}
 	if err != nil {
 		return nil, err
 	}

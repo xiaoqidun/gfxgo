@@ -458,6 +458,8 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	var stride int
 	var premul bool
 	var directPacked bool
+	var packed1Bit bool
+	var packed1BitInv bool
 	var scan pngScanResult
 	switch src := img.(type) {
 	case *image.RGBA:
@@ -514,6 +516,19 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 				scan.trnsCount = i + 1
 			}
 		}
+	case packed1BitImage:
+		rowBytes := (width-1)/8 + 1
+		p, st, inv := src.Packed1Bit()
+		if p == nil || st < rowBytes || height > len(p)/st {
+			return encodePNGFallback(w, img, opts.TextChunks)
+		}
+		pix = p
+		stride = st
+		packed1Bit = true
+		packed1BitInv = inv
+		scan.colorType = 0
+		scan.bitDepth = 1
+		scan.bpp = 1
 	default:
 		return encodePNGFallback(w, img, opts.TextChunks)
 	}
@@ -523,8 +538,10 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	bpp := scan.bpp
 	colorType := scan.colorType
 	rowLen := width * bpp
-	if scan.bitDepth < 8 {
-		rowLen = (width*int(scan.bitDepth) + 7) / 8
+	if scan.bitDepth == 1 {
+		rowLen = (width-1)/8 + 1
+	} else if scan.bitDepth < 8 {
+		rowLen = (width-1)/(8/int(scan.bitDepth)) + 1
 	}
 	level := normalizePNGLevel(opts.CompressionLevel)
 	workers := opts.Workers
@@ -563,6 +580,10 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	if directPacked {
 		srcRowBytes = rowLen
 	}
+	tailMask := byte(0xFF)
+	if rem := width & 7; rem != 0 {
+		tailMask = byte(0xFF << (8 - uint(rem)))
+	}
 	scanPtr := &scan
 	encodeStripe := func(runCtx context.Context, dst io.Writer, startY, endY int, isLast bool) (*pngStripeState, uint32, int64, error) {
 		st := enc.acquire(level, dst)
@@ -573,7 +594,13 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 			}
 		}
 		fusedOpaqueRGB := !directPacked && colorType == 2 && level <= 5
-		st.ensureWorkBuffers(rowLen, level, !directPacked && !fusedOpaqueRGB)
+		bufLevel := level
+		needPack := !directPacked && !fusedOpaqueRGB
+		if packed1Bit {
+			bufLevel = 1
+			needPack = packed1BitInv || tailMask != 0xFF
+		}
+		st.ensureWorkBuffers(rowLen, bufLevel, needPack)
 		flushBatch := func() error {
 			if len(st.batch) == 0 {
 				return nil
@@ -584,7 +611,92 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		}
 		adler := uint32(1)
 		var rawBytes int64
-		if directPacked {
+		if packed1Bit {
+			if !needPack {
+				var prevSrc []byte
+				hasPrev := false
+				if startY > 0 {
+					prevSrc = pix[(startY-1)*stride : (startY-1)*stride+rowLen]
+					hasPrev = true
+				}
+				for y := startY; y < endY; y++ {
+					if (y-startY)&63 == 0 {
+						if err := runCtx.Err(); err != nil {
+							return st, 0, 0, err
+						}
+					}
+					curSrc := pix[y*stride : y*stride+rowLen]
+					if hasPrev && bytes.Equal(curSrc, prevSrc) {
+						if err := flushBatch(); err != nil {
+							return st, 0, 0, err
+						}
+						if err := st.fw.writeZeroUpRow(rowLen); err != nil {
+							return st, 0, 0, err
+						}
+						adler = pngAdler32UpdateZeroUpRow(adler, rowLen)
+						rawBytes += int64(rowLen + 1)
+						prevSrc = curSrc
+						continue
+					}
+					if len(st.batch)+rowLen+1 > cap(st.batch) {
+						if err := flushBatch(); err != nil {
+							return st, 0, 0, err
+						}
+					}
+					pos := len(st.batch)
+					st.batch = st.batch[:pos+rowLen+1]
+					rowOut := st.batch[pos:]
+					rowOut[0] = 0
+					copy(rowOut[1:], curSrc)
+					adler = pngAdler32Update(adler, rowOut)
+					rawBytes += int64(rowLen + 1)
+					prevSrc = curSrc
+					hasPrev = true
+				}
+			} else {
+				raw := st.raw[:rowLen]
+				prev := st.prev[:rowLen]
+				hasPrev := false
+				if startY > 0 {
+					normalizePacked1BitRow(prev, pix[(startY-1)*stride:(startY-1)*stride+rowLen], packed1BitInv, tailMask)
+					hasPrev = true
+				}
+				for y := startY; y < endY; y++ {
+					if (y-startY)&63 == 0 {
+						if err := runCtx.Err(); err != nil {
+							return st, 0, 0, err
+						}
+					}
+					normalizePacked1BitRow(raw, pix[y*stride:y*stride+rowLen], packed1BitInv, tailMask)
+					if hasPrev && bytes.Equal(raw, prev) {
+						if err := flushBatch(); err != nil {
+							return st, 0, 0, err
+						}
+						if err := st.fw.writeZeroUpRow(rowLen); err != nil {
+							return st, 0, 0, err
+						}
+						adler = pngAdler32UpdateZeroUpRow(adler, rowLen)
+						rawBytes += int64(rowLen + 1)
+						continue
+					}
+					if len(st.batch)+rowLen+1 > cap(st.batch) {
+						if err := flushBatch(); err != nil {
+							return st, 0, 0, err
+						}
+					}
+					pos := len(st.batch)
+					st.batch = st.batch[:pos+rowLen+1]
+					rowOut := st.batch[pos:]
+					rowOut[0] = 0
+					copy(rowOut[1:], raw)
+					adler = pngAdler32Update(adler, rowOut)
+					rawBytes += int64(rowLen + 1)
+					raw, prev = prev, raw
+					hasPrev = true
+				}
+				st.raw, st.prev = raw, prev
+			}
+		} else if directPacked {
 			var prevSrc []byte
 			hasPrev := false
 			if startY > 0 {
@@ -2455,6 +2567,24 @@ func pngAdler32Combine(adler1, adler2 uint32, len2 int64) uint32 {
 		sum2 -= pngAdlerMod
 	}
 	return sum1 | (sum2 << 16)
+}
+
+// normalizePacked1BitRow 将单行1-bit打包位图规范化为PNG灰度位序（0黑1白、清零末字节未用低位）
+// 入参: dst 输出规范行, src 源打包行, inverted 是否位1为黑位0为白, tailMask 末字节有效位掩码
+func normalizePacked1BitRow(dst, src []byte, inverted bool, tailMask byte) {
+	n := len(dst)
+	if inverted {
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			binary.LittleEndian.PutUint64(dst[i:], ^binary.LittleEndian.Uint64(src[i:]))
+		}
+		for ; i < n; i++ {
+			dst[i] = ^src[i]
+		}
+	} else {
+		copy(dst, src)
+	}
+	dst[n-1] &= tailMask
 }
 
 // packPNGRowAlpha 将含Alpha的RGBA或NRGBA扫描行打包为非预乘RGBA行，预乘像素通过256项倒数表无除法精确反预乘

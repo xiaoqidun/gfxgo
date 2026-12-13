@@ -83,18 +83,19 @@ type glyphBitmap struct {
 	alpha   []byte
 }
 
-// glyphCacheNode 构成并发分片LRU双向链表的侵入式缓存节点
+// glyphCacheNode 构成并发分片Clock LRU双向链表的侵入式缓存节点
 type glyphCacheNode struct {
-	key   glyphCacheKey
-	bm    *glyphBitmap
-	bytes int64
-	prev  *glyphCacheNode
-	next  *glyphCacheNode
+	key        glyphCacheKey
+	bm         *glyphBitmap
+	bytes      int64
+	prev       *glyphCacheNode
+	next       *glyphCacheNode
+	referenced atomic.Bool
 }
 
-// glyphCacheShard 管理单个并发分片的哈希索引、侵入式LRU链表与内存上限
+// glyphCacheShard 管理单个并发分片的读写锁哈希索引、侵入式Clock LRU链表与内存上限
 type glyphCacheShard struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	items    map[glyphCacheKey]*glyphCacheNode
 	head     *glyphCacheNode
 	tail     *glyphCacheNode
@@ -102,7 +103,7 @@ type glyphCacheShard struct {
 	maxBytes int64
 }
 
-// GlyphCache 提供并发安全、16分片有界LRU的字形Alpha8位图缓存，支持1/4子像素定位精度
+// GlyphCache 提供并发安全、16分片有界Clock LRU的字形Alpha8位图缓存，读命中仅加读锁并支持1/4子像素定位精度
 type GlyphCache struct {
 	shards     [glyphCacheShards]glyphCacheShard
 	totalBytes atomic.Int64
@@ -182,26 +183,26 @@ func glyphShardIndex(k glyphCacheKey) int {
 	return int(h & (glyphCacheShards - 1))
 }
 
-// get 从字形缓存查询键并提升命中节点至LRU表头
+// get 从字形缓存仅加读锁查询键并无锁置位Clock引用标记
 // 入参: k 字形缓存键
 // 返回: *glyphBitmap 命中的只读位图, bool 是否命中
 func (c *GlyphCache) get(k glyphCacheKey) (*glyphBitmap, bool) {
 	s := &c.shards[glyphShardIndex(k)]
-	s.mu.Lock()
+	s.mu.RLock()
 	node, ok := s.items[k]
 	if !ok {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return nil, false
 	}
-	if node != s.head {
-		s.moveToFront(node)
+	if !node.referenced.Load() {
+		node.referenced.Store(true)
 	}
 	bm := node.bm
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	return bm, true
 }
 
-// put 向字形缓存写入位图并在超出分片上限时按LRU淘汰最久未使用条目
+// put 向字形缓存写入位图并在超出分片上限时按Second-Chance Clock LRU淘汰冷条目
 // 入参: k 字形缓存键, bm 只读字形位图
 // 返回: *glyphBitmap 最终生效的只读字形位图
 func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
@@ -209,6 +210,7 @@ func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
 	s := &c.shards[glyphShardIndex(k)]
 	s.mu.Lock()
 	if old, ok := s.items[k]; ok {
+		old.referenced.Store(true)
 		if old != s.head {
 			s.moveToFront(old)
 		}
@@ -220,6 +222,21 @@ func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
 		s.mu.Unlock()
 		return bm
 	}
+	for s.curBytes+entryBytes > s.maxBytes && s.tail != nil {
+		steps := len(s.items)
+		for steps > 0 && s.tail.referenced.Load() {
+			s.tail.referenced.Store(false)
+			if s.tail != s.head {
+				s.moveToFront(s.tail)
+			}
+			steps--
+		}
+		ev := s.tail
+		s.removeNode(ev)
+		delete(s.items, ev.key)
+		s.curBytes -= ev.bytes
+		c.totalBytes.Add(-ev.bytes)
+	}
 	if s.items == nil {
 		s.items = make(map[glyphCacheKey]*glyphCacheNode, 64)
 	}
@@ -228,13 +245,6 @@ func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
 	s.pushFront(node)
 	s.curBytes += entryBytes
 	c.totalBytes.Add(entryBytes)
-	for s.curBytes > s.maxBytes && s.tail != nil {
-		ev := s.tail
-		s.removeNode(ev)
-		delete(s.items, ev.key)
-		s.curBytes -= ev.bytes
-		c.totalBytes.Add(-ev.bytes)
-	}
 	s.mu.Unlock()
 	return bm
 }
