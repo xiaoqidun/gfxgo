@@ -21,15 +21,15 @@ import (
 	"math"
 )
 
-// MaskMode 定义柔边蒙版通道提取方式（支持Alpha与亮度通道）
-type MaskMode uint8
-
 // 软蒙版通道模式枚举
 const (
 	MaskAlpha MaskMode = iota
 	MaskLuminosity
 	MaskLuminosityBT601
 )
+
+// MaskMode 定义柔边蒙版通道提取方式（支持Alpha与亮度通道）
+type MaskMode uint8
 
 // SoftMask 描述任意矢量场景或像素表面构成的柔边透明蒙版
 type SoftMask struct {
@@ -230,23 +230,19 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 		axis0 := math.Abs(inv[1]) <= 1e-12 && math.Abs(inv[3]) <= 1e-12
 		axis90 := !axis0 && math.Abs(inv[0]) <= 1e-12 && math.Abs(inv[4]) <= 1e-12
 		if axis0 || axis90 {
-			cmd := compiledOp{
-				op:        opDrawImage,
+			imgData := compiledImageData{
 				surface:   src,
 				dstRect:   bounds,
-				pxBounds:  maskRect,
 				matrix:    totalMat,
 				invMatrix: inv,
-				hasInv:    true,
 				filter:    FilterBilinear,
 				opacity:   1,
-				blend:     BlendNormal,
 			}
-			cmd.imgPlan = compileAxisAlignedImagePlan(&cmd, maskRect)
-			if cmd.imgPlan != nil {
-				ok := drawAxisAlignedImage(&cmd, surf, maskRect.Min, maskRect, maskRect, nil, nil)
-				cmd.imgPlan.release()
-				cmd.imgPlan = nil
+			imgData.imgPlan = compileAxisAlignedImagePlan(&imgData, true, maskRect, maskRect)
+			if imgData.imgPlan != nil {
+				ok := drawAxisAlignedImage(&imgData, BlendNormal, surf, maskRect.Min, maskRect, maskRect, nil, nil)
+				imgData.imgPlan.release()
+				imgData.imgPlan = nil
 				if ok {
 					return surf, ownBuf, memBytes, nil
 				}
@@ -486,104 +482,16 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 		}
 		if softMask == nil {
 			if clipMask == nil {
-				n := clipRect.Dx() * 4
-				if n <= 0 {
+				count := clipRect.Dx()
+				if count <= 0 {
 					return
 				}
-				const mask64 = uint64(0x00FF00FF00FF00FF)
-				const bias64 = uint64(0x0080008000800080)
 				srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
 				dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
-				if opByte == 255 {
-					for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
-						sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
-						dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
-						_ = sPix[n-1]
-						_ = dPix[n-1]
-						i := 0
-						for ; i+8 <= n; i += 8 {
-							s64 := binary.LittleEndian.Uint64(sPix[i:])
-							if s64 == 0 {
-								continue
-							}
-							if s64&0xFF000000FF000000 == 0xFF000000FF000000 {
-								binary.LittleEndian.PutUint64(dPix[i:], s64)
-								continue
-							}
-							s0 := uint32(s64)
-							s1 := uint32(s64 >> 32)
-							if s0 == s1 {
-								sa := s0 >> 24
-								if sa == 0 {
-									continue
-								}
-								sr, sg, sb := s0&0xFF, (s0>>8)&0xFF, (s0>>16)&0xFF
-								if sr <= sa && sg <= sa && sb <= sa {
-									inv64 := uint64(255 - sa)
-									srcRB := uint64(sr | sb<<16)
-									srcGA := uint64(sg | sa<<16)
-									srcRB64 := srcRB | srcRB<<32
-									srcGA64 := srcGA | srcGA<<32
-									d := binary.LittleEndian.Uint64(dPix[i:])
-									rb := (d&mask64)*inv64 + bias64
-									rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
-									ga := ((d>>8)&mask64)*inv64 + bias64
-									ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
-									binary.LittleEndian.PutUint64(dPix[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
-									continue
-								}
-							}
-							blendPackedPremulRGBA8(dPix[i:], s0, 255)
-							blendPackedPremulRGBA8(dPix[i+4:], s1, 255)
-						}
-						if i < n {
-							blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), 255)
-						}
-					}
-					return
-				}
 				for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
 					sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
 					dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
-					_ = sPix[n-1]
-					_ = dPix[n-1]
-					i := 0
-					for ; i+8 <= n; i += 8 {
-						s64 := binary.LittleEndian.Uint64(sPix[i:])
-						if s64 == 0 {
-							continue
-						}
-						s0 := uint32(s64)
-						s1 := uint32(s64 >> 32)
-						if s0 == s1 {
-							psa := div255((s0 >> 24) * opByte)
-							if psa == 0 {
-								continue
-							}
-							psr := div255((s0 & 0xFF) * opByte)
-							psg := div255(((s0 >> 8) & 0xFF) * opByte)
-							psb := div255(((s0 >> 16) & 0xFF) * opByte)
-							if psr <= psa && psg <= psa && psb <= psa {
-								inv64 := uint64(255 - psa)
-								srcRB := uint64(psr | psb<<16)
-								srcGA := uint64(psg | psa<<16)
-								srcRB64 := srcRB | srcRB<<32
-								srcGA64 := srcGA | srcGA<<32
-								d := binary.LittleEndian.Uint64(dPix[i:])
-								rb := (d&mask64)*inv64 + bias64
-								rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
-								ga := ((d>>8)&mask64)*inv64 + bias64
-								ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
-								binary.LittleEndian.PutUint64(dPix[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
-								continue
-							}
-						}
-						blendPackedPremulRGBA8(dPix[i:], s0, opByte)
-						blendPackedPremulRGBA8(dPix[i+4:], s1, opByte)
-					}
-					if i < n {
-						blendPackedPremulRGBA8(dPix[i:], binary.LittleEndian.Uint32(sPix[i:]), opByte)
-					}
+					simdBlendPremulRow(dPix, sPix, count, opByte)
 				}
 				return
 			}

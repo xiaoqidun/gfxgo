@@ -1,0 +1,380 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build arm64
+
+package gfxgo
+
+// init 在arm64平台启用ARMv8基础必选NEON纯Go汇编内核
+func init() {
+	simdHasNEON = true
+}
+
+// adler32NEON 使用NEON内核按16字节步进增量更新Adler-32校验和
+//
+//go:noescape
+func adler32NEON(s1, s2 uint32, p *byte, n int) uint32
+
+// packRGBAtoRGB24NEON 使用NEON内核将RGBA像素批量紧凑打包为RGB24序列
+//
+//go:noescape
+func packRGBAtoRGB24NEON(dst, src *byte, count int)
+
+// pngRowNoneSADNEON 使用NEON内核按16字节步进计算None滤波行带提前剪枝SAD
+//
+//go:noescape
+func pngRowNoneSADNEON(cur *byte, n int, limit uint32) uint32
+
+// pngFilterSubUpSADNEON 使用NEON内核计算Sub或Up滤波并累计带剪枝SAD
+//
+//go:noescape
+func pngFilterSubUpSADNEON(dst, cur, ref *byte, n int, limit uint32) uint32
+
+// pngFilterAvgSADNEON 使用NEON内核计算Average滤波并累计带剪枝SAD
+//
+//go:noescape
+func pngFilterAvgSADNEON(dst, cur, left, up *byte, n int, limit uint32) uint32
+
+// pngFilterPaethSADNEON 使用NEON内核计算Paeth滤波并累计带剪枝SAD
+//
+//go:noescape
+func pngFilterPaethSADNEON(dst, cur, left, up, upLeft *byte, n int, limit uint32) uint32
+
+// fillSolid32NEON 使用NEON内核批量填充32位纯色像素
+//
+//go:noescape
+func fillSolid32NEON(dst *byte, px uint32, count int)
+
+// blendSolidSpanNEON 使用NEON内核执行预乘纯色SrcOver行合成
+//
+//go:noescape
+func blendSolidSpanNEON(dst *byte, srcRGBA uint32, inv uint32, count int)
+
+// blitGlyphSolidNEON 使用NEON内核执行不透明纯色字形Alpha8覆盖率行合成
+//
+//go:noescape
+func blitGlyphSolidNEON(dst, alpha *byte, srcRGBA uint32, count int, dstOpaque uint32)
+
+// blendPremulRowNEON 使用NEON内核执行预乘RGBA8源行SrcOver合成
+//
+//go:noescape
+func blendPremulRowNEON(dst, src *byte, count int, opByte uint32)
+
+// resampleHorizBilinearU16NEON 使用NEON内核执行2-tap双线性14位定点水平卷积
+//
+//go:noescape
+func resampleHorizBilinearU16NEON(sRow *byte, taps *axisTap, hRow *[4]uint16, outN int)
+
+// writeVertFixedRowNEON 使用NEON内核执行14位定点垂直卷积并输出RGBA8行
+//
+//go:noescape
+func writeVertFixedRowNEON(dRow *byte, rowPtrs **uint16, tapW *uint32, nTaps, outW int, forceOpaque uint32)
+
+// extractRGBAMCU420OpaqueNEON 使用NEON内核提取16x16不透明RGBA宏块为JPEG 4:2:0亮度与色度块
+//
+//go:noescape
+func extractRGBAMCU420OpaqueNEON(pix *byte, stride int, yBlocks *[4][64]int32, cb, cr *[64]int32)
+
+// jpegFDCTLLMNEON 使用NEON内核执行8x8整数LLM正向离散余弦变换
+//
+//go:noescape
+func jpegFDCTLLMNEON(b *[64]int32)
+
+// rgbaAllOpaqueNEON 使用NEON内核检查RGBA像素行Alpha通道是否全为255
+//
+//go:noescape
+func rgbaAllOpaqueNEON(pix *byte, n int) bool
+
+// simdAdler32Update 通过NEON内核增量更新Adler-32校验和并处理尾段
+// 入参: adler 当前校验和, p 待累加字节切片
+// 返回: uint32 更新后校验和
+func simdAdler32Update(adler uint32, p []byte) uint32 {
+	n := len(p)
+	if n < 16 {
+		return simdAdler32UpdateGeneric(adler, p)
+	}
+	vecN := n &^ 15
+	adler = adler32NEON(adler&0xffff, adler>>16, &p[0], vecN)
+	if vecN < n {
+		return simdAdler32UpdateGeneric(adler, p[vecN:])
+	}
+	return adler
+}
+
+// simdPackRGBAtoRGB24 通过NEON四路解交织与三路交织写出打包RGBA为RGB24
+// 入参: dst 输出RGB24切片, src 源RGBA切片, count 像素数
+func simdPackRGBAtoRGB24(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 16 {
+		simdPackRGBAtoRGB24Generic(dst, src, count)
+		return
+	}
+	_ = dst[count*3-1]
+	_ = src[count*4-1]
+	vec := count &^ 15
+	packRGBAtoRGB24NEON(&dst[0], &src[0], vec)
+	if vec < count {
+		simdPackRGBAtoRGB24Generic(dst[vec*3:], src[vec*4:], count-vec)
+	}
+}
+
+// simdPNGRowNoneSAD 通过NEON内核计算None滤波行带提前剪枝SAD
+// 入参: cur 当前行字节切片, limit 剪枝阈值
+// 返回: uint32 累计SAD
+func simdPNGRowNoneSAD(cur []byte, limit uint32) uint32 {
+	n := len(cur)
+	if n == 0 {
+		return 0
+	}
+	if n < 16 {
+		return simdPNGRowNoneSADGeneric(cur, limit)
+	}
+	vecN := n &^ 15
+	sad := pngRowNoneSADNEON(&cur[0], vecN, limit)
+	if sad >= limit || vecN == n {
+		return sad
+	}
+	return sad + simdPNGRowNoneSADGeneric(cur[vecN:], limit-sad)
+}
+
+// simdPNGFilterSubUpSAD 通过NEON内核计算Sub/Up滤波与带提前剪枝的SAD
+// 入参: dst 输出差分切片, cur 当前切片, ref 参考切片, limit 剪枝阈值
+// 返回: uint32 累计SAD
+func simdPNGFilterSubUpSAD(dst, cur, ref []byte, limit uint32) uint32 {
+	n := len(cur)
+	if n == 0 {
+		return 0
+	}
+	if n < 16 {
+		return simdPNGFilterSubUpSADGeneric(dst, cur, ref, limit)
+	}
+	_ = dst[n-1]
+	_ = ref[n-1]
+	vecN := n &^ 15
+	sad := pngFilterSubUpSADNEON(&dst[0], &cur[0], &ref[0], vecN, limit)
+	if sad >= limit || vecN == n {
+		return sad
+	}
+	return sad + simdPNGFilterSubUpSADGeneric(dst[vecN:], cur[vecN:], ref[vecN:], limit-sad)
+}
+
+// simdPNGFilterAvgSAD 通过NEON内核计算Average滤波与带提前剪枝的SAD
+// 入参: dst 输出差分切片, cur 当前切片, left 左参考切片, up 上参考切片, limit 剪枝阈值
+// 返回: uint32 累计SAD
+func simdPNGFilterAvgSAD(dst, cur, left, up []byte, limit uint32) uint32 {
+	n := len(cur)
+	if n == 0 {
+		return 0
+	}
+	if n < 16 {
+		return simdPNGFilterAvgSADGeneric(dst, cur, left, up, limit)
+	}
+	_ = dst[n-1]
+	_ = left[n-1]
+	_ = up[n-1]
+	vecN := n &^ 15
+	sad := pngFilterAvgSADNEON(&dst[0], &cur[0], &left[0], &up[0], vecN, limit)
+	if sad >= limit || vecN == n {
+		return sad
+	}
+	return sad + simdPNGFilterAvgSADGeneric(dst[vecN:], cur[vecN:], left[vecN:], up[vecN:], limit-sad)
+}
+
+// simdPNGFilterPaethSAD 通过NEON内核计算Paeth滤波与带提前剪枝的SAD
+// 入参: dst 输出差分切片, cur 当前切片, left 左参考切片, up 上参考切片, upLeft 左上参考切片, limit 剪枝阈值
+// 返回: uint32 累计SAD
+func simdPNGFilterPaethSAD(dst, cur, left, up, upLeft []byte, limit uint32) uint32 {
+	n := len(cur)
+	if n == 0 {
+		return 0
+	}
+	if n < 8 {
+		return simdPNGFilterPaethSADGeneric(dst, cur, left, up, upLeft, limit)
+	}
+	_ = dst[n-1]
+	_ = left[n-1]
+	_ = up[n-1]
+	_ = upLeft[n-1]
+	vecN := n &^ 7
+	sad := pngFilterPaethSADNEON(&dst[0], &cur[0], &left[0], &up[0], &upLeft[0], vecN, limit)
+	if sad >= limit || vecN == n {
+		return sad
+	}
+	return sad + simdPNGFilterPaethSADGeneric(dst[vecN:], cur[vecN:], left[vecN:], up[vecN:], upLeft[vecN:], limit-sad)
+}
+
+// simdFillSolid32 通过NEON内核写入count个32位纯色像素
+// 入参: dst 目标字节切片, px 32位像素, count 像素数
+func simdFillSolid32(dst []byte, px uint32, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdFillSolid32Generic(dst, px, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 3
+	fillSolid32NEON(&dst[0], px, vec)
+	if vec < count {
+		simdFillSolid32Generic(dst[vec*4:], px, count-vec)
+	}
+}
+
+// simdBlendSolidSpan 通过NEON精确div255内核执行预乘纯色SrcOver合成
+// 入参: dst 目标行字节切片, sr/sg/sb/sa 预乘颜色通道, count 像素数
+func simdBlendSolidSpan(dst []byte, sr, sg, sb, sa uint8, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdBlendSolidSpanGeneric(dst, sr, sg, sb, sa, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 3
+	srcRGBA := uint32(sr) | uint32(sg)<<8 | uint32(sb)<<16 | uint32(sa)<<24
+	blendSolidSpanNEON(&dst[0], srcRGBA, uint32(255-sa), vec)
+	if vec < count {
+		simdBlendSolidSpanGeneric(dst[vec*4:], sr, sg, sb, sa, count-vec)
+	}
+}
+
+// simdBlitGlyphSolid 通过NEON精确div255内核执行不透明纯色字形贴图合成
+// 入参: dst 目标RGBA8行, alpha 覆盖率行, r/g/b 源颜色, count 像素数, dstOpaque 目标表面是否全不透明
+func simdBlitGlyphSolid(dst, alpha []byte, r, g, b uint8, count int, dstOpaque bool) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdBlitGlyphSolidGeneric(dst, alpha, r, g, b, count, dstOpaque)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = alpha[count-1]
+	vec := count &^ 3
+	srcRGBA := uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
+	var opFlag uint32
+	if dstOpaque {
+		opFlag = 1
+	}
+	blitGlyphSolidNEON(&dst[0], &alpha[0], srcRGBA, vec, opFlag)
+	if vec < count {
+		simdBlitGlyphSolidGeneric(dst[vec*4:], alpha[vec:], r, g, b, count-vec, dstOpaque)
+	}
+}
+
+// simdBlendPremulRow 通过NEON内核执行预乘RGBA8行SrcOver合成
+// 入参: dst 目标行, src 源行, count 像素数, opByte 透明度字节
+func simdBlendPremulRow(dst, src []byte, count int, opByte uint32) {
+	if count <= 0 || opByte == 0 {
+		return
+	}
+	if count < 4 {
+		simdBlendPremulRowGeneric(dst, src, count, opByte)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	vec := count &^ 3
+	blendPremulRowNEON(&dst[0], &src[0], vec, opByte)
+	if vec < count {
+		simdBlendPremulRowGeneric(dst[vec*4:], src[vec*4:], count-vec, opByte)
+	}
+}
+
+// simdResampleHorizBilinearU16 通过NEON内核执行2-tap双线性14位定点水平卷积
+// 入参: sRow 源RGBA8行, taps 采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizBilinearU16(sRow []byte, taps []axisTap, hRow [][4]uint16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	if outN < 2 {
+		simdResampleHorizBilinearU16Generic(sRow, taps, hRow, outN)
+		return
+	}
+	_ = taps[outN*2-1]
+	_ = hRow[outN-1]
+	vec := outN &^ 1
+	resampleHorizBilinearU16NEON(&sRow[0], &taps[0], &hRow[0], vec)
+	if vec < outN {
+		simdResampleHorizBilinearU16Generic(sRow, taps[vec*2:], hRow[vec:], outN-vec)
+	}
+}
+
+// simdWriteVertFixedRow 通过NEON内核执行14位定点垂直卷积并输出RGBA8行
+// 入参: dRow 目标RGBA8行, tapRows 垂直采样行数组, tapW 权重数组, nTaps 采样行数, outW 输出宽度, forceOpaque 是否强制不透明
+func simdWriteVertFixedRow(dRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps, outW int, forceOpaque bool) {
+	if outW <= 0 || nTaps <= 0 {
+		return
+	}
+	if outW < 4 || nTaps > 64 {
+		simdWriteVertFixedRowGeneric(dRow, tapRows, tapW, nTaps, outW, forceOpaque)
+		return
+	}
+	_ = dRow[outW*4-1]
+	_ = tapRows[nTaps-1]
+	_ = tapW[nTaps-1]
+	var ptrs [64]*uint16
+	for k := range nTaps {
+		_ = tapRows[k][outW-1]
+		ptrs[k] = &tapRows[k][0][0]
+	}
+	var opFlag uint32
+	if forceOpaque {
+		opFlag = 1
+	}
+	vec := outW &^ 3
+	writeVertFixedRowNEON(&dRow[0], &ptrs[0], &tapW[0], nTaps, vec, opFlag)
+	if vec < outW {
+		var tailRows [64][][4]uint16
+		for k := range nTaps {
+			tailRows[k] = tapRows[k][vec:]
+		}
+		simdWriteVertFixedRowGeneric(dRow[vec*4:], tailRows[:nTaps], tapW, nTaps, outW-vec, forceOpaque)
+	}
+}
+
+// simdExtractRGBAMCU420Opaque 通过NEON内核提取16x16不透明RGBA宏块为JPEG 4:2:0亮度与色度块
+// 入参: pix 宏块左上角首像素切片, stride 行字节跨度, yBlocks/cb/cr 输出块
+func simdExtractRGBAMCU420Opaque(pix []byte, stride int, yBlocks *[4][64]int32, cb, cr *[64]int32) {
+	_ = pix[15*stride+63]
+	extractRGBAMCU420OpaqueNEON(&pix[0], stride, yBlocks, cb, cr)
+}
+
+// simdJPEGFDCTLLM 通过NEON全寄存器内核执行8x8整数LLM FDCT
+// 入参: b 8x8像素块指针
+func simdJPEGFDCTLLM(b *[64]int32) {
+	jpegFDCTLLMNEON(b)
+}
+
+// simdRGBAAllOpaque 通过NEON 64B/拍内核检查RGBA行像素是否全不透明
+// 入参: row 4字节对齐的RGBA像素行字节切片
+// 返回: bool 是否全不透明
+func simdRGBAAllOpaque(row []byte) bool {
+	n := len(row) &^ 3
+	if n < 16 {
+		return simdRGBAAllOpaqueGeneric(row[:n])
+	}
+	vecN := n &^ 15
+	if !rgbaAllOpaqueNEON(&row[0], vecN) {
+		return false
+	}
+	if vecN < n {
+		return simdRGBAAllOpaqueGeneric(row[vecN:n])
+	}
+	return true
+}

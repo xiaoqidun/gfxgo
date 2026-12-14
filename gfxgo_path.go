@@ -22,9 +22,6 @@ import (
 	"strings"
 )
 
-// Verb 表示二维矢量路径指令类型
-type Verb uint8
-
 // 路径指令枚举
 const (
 	VerbMove Verb = iota
@@ -35,6 +32,9 @@ const (
 	VerbClose
 )
 
+// Verb 表示二维矢量路径指令类型
+type Verb uint8
+
 // Segment 表示单条解码后的路径段，按Verb解释P0/P1/P2及Weight
 type Segment struct {
 	Verb       Verb
@@ -42,13 +42,14 @@ type Segment struct {
 	Weight     float64
 }
 
-// pathData 保存不可变SoA扁平路径存储，零拷贝并发只读且带稳定资源标识
+// pathData 保存不可变SoA扁平路径存储，零拷贝并发只读且带稳定资源标识与曲线存在标记
 type pathData struct {
-	id      uint64
-	verbs   []Verb
-	points  []Point
-	weights []float64
-	bounds  Rect
+	id        uint64
+	verbs     []Verb
+	points    []Point
+	weights   []float64
+	bounds    Rect
+	hasCurves bool
 }
 
 // Path 表示不可变二维矢量路径，支持并发只读共享与后端顶点缓存
@@ -70,6 +71,12 @@ type PathBuilder struct {
 type svgPathParser struct {
 	s   string
 	pos int
+}
+
+// hasCurves 返回路径是否包含二次、三次或有理二次曲线段
+// 返回: bool 是否含曲线段
+func (p Path) hasCurves() bool {
+	return p.data != nil && p.data.hasCurves
 }
 
 // ID 返回路径稳定资源标识，空路径返回0
@@ -937,6 +944,7 @@ func computePathBounds(d *pathData) Rect {
 			}
 			cur = next
 		case VerbQuad:
+			d.hasCurves = true
 			p1, p2 := d.points[pi], d.points[pi+1]
 			pi += 2
 			sub := QuadBounds(cur, p1, p2)
@@ -947,6 +955,7 @@ func computePathBounds(d *pathData) Rect {
 			}
 			cur = p2
 		case VerbCubic:
+			d.hasCurves = true
 			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
 			pi += 3
 			sub := CubicBounds(cur, p1, p2, p3)
@@ -957,6 +966,7 @@ func computePathBounds(d *pathData) Rect {
 			}
 			cur = p3
 		case VerbConic:
+			d.hasCurves = true
 			p1, p2 := d.points[pi], d.points[pi+1]
 			w := d.weights[wi]
 			pi += 2

@@ -15,7 +15,6 @@
 package gfxgo
 
 import (
-	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -27,13 +26,16 @@ import (
 // 字形Alpha8位图缓存的分片数、默认容量、尺寸阈值与线性矩阵量化倍率常量
 const (
 	glyphCacheShards       = 16
-	defaultGlyphCacheBytes = 16 << 20
+	defaultGlyphCacheBytes = 4 << 20
 	glyphCacheMaxDim       = 256
 	glyphCacheMaxPixels    = 16384
 	glyphMatQuantScale     = 4096.0
 	glyphMatQuantLimit     = 5e5
 	glyphEntryOverhead     = 96
 )
+
+// defaultGlyphCache 保存全局共享的4MiB默认字形缓存实例
+var defaultGlyphCache = NewGlyphCache(defaultGlyphCacheBytes)
 
 // GlyphOutlineFunc 按字形编号按需返回字形局部轮廓路径，无可见轮廓时返回false
 type GlyphOutlineFunc func(gid uint32) (Path, bool)
@@ -117,11 +119,8 @@ type compiledGlyph struct {
 	bm *glyphBitmap
 }
 
-// defaultGlyphCache 保存全局共享的16MiB默认字形缓存实例
-var defaultGlyphCache = NewGlyphCache(defaultGlyphCacheBytes)
-
 // NewGlyphCache 创建指定内存字节上限的并发安全有界字形Alpha8位图缓存
-// 入参: maxBytes 缓存最大字节数（非正时采用默认16MiB）
+// 入参: maxBytes 缓存最大字节数（非正时采用默认4MiB）
 // 返回: *GlyphCache 字形缓存实例
 func NewGlyphCache(maxBytes int64) *GlyphCache {
 	if maxBytes <= 0 {
@@ -325,6 +324,13 @@ func splitGlyphSubpixel(tx, ty float64) (int, int, uint8, bool) {
 // 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调
 // 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化（false表示超大字号需回退精确矢量路径）
 func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc) (*glyphBitmap, bool) {
+	return c.lookupOrRasterizeWithBuf(key, linMat, subXY, rule, tol, outline, nil)
+}
+
+// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
+// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
+// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
+func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
 	if bm, ok := c.get(key); ok {
 		return bm, true
 	}
@@ -352,7 +358,17 @@ func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY u
 	}
 	ras := acquireRasterizer(pb)
 	ras.addPath(p, subMat, tol)
-	raw := make([]byte, w*h)
+	need := w * h
+	var raw []byte
+	if rawBuf != nil {
+		if cap(*rawBuf) < need {
+			*rawBuf = make([]byte, need)
+		}
+		raw = (*rawBuf)[:need]
+		clear(raw)
+	} else {
+		raw = make([]byte, need)
+	}
 	minX, minY := w, h
 	maxX, maxY := -1, -1
 	ras.sweepBatch(rule, func(spans []aaSpan) {
@@ -388,7 +404,7 @@ func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY u
 	tw := maxX - minX + 1
 	th := maxY - minY + 1
 	var alpha []byte
-	if tw == w && th == h {
+	if tw == w && th == h && rawBuf == nil {
 		alpha = raw
 	} else {
 		alpha = make([]byte, tw*th)
@@ -435,74 +451,14 @@ func blitGlyphAlpha8RGBA8(dst *Surface, origin image.Point, tileRect, clipRect i
 	alpha := bm.alpha
 	if blend == BlendNormal && clipMask == nil {
 		if px.A == 255 {
-			if px.R == 0 && px.G == 0 && px.B == 0 {
-				for y := draw.Min.Y; y < draw.Max.Y; y++ {
-					dRow := dst.Data[(y-origin.Y)*dst.Stride:]
-					aRow := alpha[(y-y0)*bmW:]
-					x := draw.Min.X
-					for x < draw.Max.X {
-						a := aRow[x-x0]
-						if a == 0 {
-							x++
-							continue
-						}
-						if a == 255 {
-							runStart := x
-							x++
-							for x < draw.Max.X && aRow[x-x0] == 255 {
-								x++
-							}
-							fillSolid32Span(dRow[(runStart-origin.X)*4:], 0xFF000000, x-runStart)
-							continue
-						}
-						inv := uint32(255 - a)
-						o := (x - origin.X) * 4
-						d := binary.LittleEndian.Uint32(dRow[o:])
-						rb := (d&0x00FF00FF)*inv + 0x00800080
-						rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-						ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
-						ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-						binary.LittleEndian.PutUint32(dRow[o:], rb|((ga+(uint32(a)<<16))<<8))
-						x++
-					}
-				}
-				return
-			}
-			px32 := uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | 0xFF000000
-			sr, sg, sb := uint32(px.R), uint32(px.G), uint32(px.B)
+			spanW := draw.Max.X - draw.Min.X
+			dstOffX := (draw.Min.X - origin.X) * 4
+			srcOffX := draw.Min.X - x0
+			dstOpaque := dst.Opaque
 			for y := draw.Min.Y; y < draw.Max.Y; y++ {
-				dRow := dst.Data[(y-origin.Y)*dst.Stride:]
-				aRow := alpha[(y-y0)*bmW:]
-				x := draw.Min.X
-				for x < draw.Max.X {
-					a := aRow[x-x0]
-					if a == 0 {
-						x++
-						continue
-					}
-					if a == 255 {
-						runStart := x
-						x++
-						for x < draw.Max.X && aRow[x-x0] == 255 {
-							x++
-						}
-						fillSolid32Span(dRow[(runStart-origin.X)*4:], px32, x-runStart)
-						continue
-					}
-					a32 := uint32(a)
-					inv := 255 - a32
-					o := (x - origin.X) * 4
-					d := binary.LittleEndian.Uint32(dRow[o:])
-					rb := (d&0x00FF00FF)*inv + 0x00800080
-					rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-					ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
-					ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-					psr := div255(sr * a32)
-					psg := div255(sg * a32)
-					psb := div255(sb * a32)
-					binary.LittleEndian.PutUint32(dRow[o:], (rb+psr+(psb<<16))|((ga+psg+(a32<<16))<<8))
-					x++
-				}
+				dRow := dst.Data[(y-origin.Y)*dst.Stride+dstOffX:]
+				aRow := alpha[(y-y0)*bmW+srcOffX:]
+				simdBlitGlyphSolid(dRow, aRow, px.R, px.G, px.B, spanW, dstOpaque)
 			}
 			return
 		}

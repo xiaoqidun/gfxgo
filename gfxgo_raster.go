@@ -30,6 +30,13 @@ const (
 	denseMaxPixels = 16384
 )
 
+// rasterizerPool 复用解析光栅器并按需小容量起步以压低初始内存峰值
+var rasterizerPool = sync.Pool{
+	New: func() any {
+		return new(analyticRasterizer)
+	},
+}
+
 // aaCell 保存单个像素在当前扫描行内的累计穿行高度与二倍面积
 type aaCell struct {
 	x     int32
@@ -52,6 +59,21 @@ type denseCell struct {
 	area  int32
 }
 
+// flatEdge 保存设备空间已展平的单条有向非水平线段，用于帧级跨瓦片共享复用
+type flatEdge struct {
+	x0, y0 float64
+	x1, y1 float64
+}
+
+// compiledFlatPath 保存按128px瓦片行分桶的紧凑Arena边表，消除跨多瓦片路径重复变换与贝塞尔细分
+type compiledFlatPath struct {
+	minTileRow int
+	rowCount   int
+	edges      []flatEdge
+	rowOff     []int32
+	edgeIdx    []int32
+}
+
 // analyticRasterizer 实现基于256级解析面积覆盖、128x128位图活跃跨度稠密数组与24.8定点DDA的单遍零分配光栅化器
 type analyticRasterizer struct {
 	clip       image.Rectangle
@@ -69,13 +91,6 @@ type analyticRasterizer struct {
 	edgeCells  int
 	minY       int
 	maxY       int
-}
-
-// rasterizerPool 复用解析光栅器并按需小容量起步以压低初始内存峰值
-var rasterizerPool = sync.Pool{
-	New: func() any {
-		return new(analyticRasterizer)
-	},
 }
 
 // acquireRasterizer 从复用池借出并初始化裁剪区域的解析光栅器
@@ -492,20 +507,367 @@ func (r *analyticRasterizer) addCubic(p0, p1, p2, p3 Point, tol float64) {
 	r.addLine(prev, p3)
 }
 
-// floorDivMod64 对正除数执行向下取整欧几里得除法，保证余数严格落在[0,den)
-// 入参: num 被除数, den 正除数
-// 返回: int64 商, int64 非负余数
-func floorDivMod64(num, den int64) (int64, int64) {
-	q := num / den
-	rem := num % den
-	if rem < 0 {
-		rem += den
-		q--
+// compileFlatPath 在帧级一次性将路径按变换矩阵与容差展平为按128px瓦片行分桶的紧凑Arena边表
+// 入参: path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
+// 返回: *compiledFlatPath 帧级分桶边表（无可见边时返回nil）
+func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *compiledFlatPath {
+	if path.Empty() || region.Empty() || !m.Finite() {
+		return nil
 	}
-	return q, rem
+	if tol <= 0 {
+		tol = 0.25
+	}
+	minYf := float64(region.Min.Y)
+	maxYf := float64(region.Max.Y)
+	edges := make([]flatEdge, 0, len(path.data.verbs)+8)
+	pushEdge := func(p0, p1 Point) {
+		if p0.Y == p1.Y || !(math.Abs(p0.X)+math.Abs(p0.Y)+math.Abs(p1.X)+math.Abs(p1.Y) <= 1e15) {
+			return
+		}
+		if (p0.Y <= minYf && p1.Y <= minYf) || (p0.Y >= maxYf && p1.Y >= maxYf) {
+			return
+		}
+		edges = append(edges, flatEdge{x0: p0.X, y0: p0.Y, x1: p1.X, y1: p1.Y})
+	}
+	pushQuad := func(p0, p1, p2 Point) {
+		ax := p0.X - 2*p1.X + p2.X
+		ay := p0.Y - 2*p1.Y + p2.Y
+		dSq := ax*ax + ay*ay
+		thresh := 4 * tol
+		if dSq <= thresh*thresh {
+			pushEdge(p0, p2)
+			return
+		}
+		n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
+		if n > 2048 {
+			n = 2048
+		}
+		if n <= 1 {
+			pushEdge(p0, p2)
+			return
+		}
+		dt := 1.0 / float64(n)
+		dt2 := dt * dt
+		bx := 2 * (p1.X - p0.X)
+		by := 2 * (p1.Y - p0.Y)
+		x, y := p0.X, p0.Y
+		dx := bx*dt + ax*dt2
+		dy := by*dt + ay*dt2
+		ddx := 2 * ax * dt2
+		ddy := 2 * ay * dt2
+		prev := p0
+		for i := 1; i < n; i++ {
+			if i&31 == 0 {
+				t := float64(i) * dt
+				u := 1 - t
+				x = u*u*p0.X + 2*u*t*p1.X + t*t*p2.X
+				y = u*u*p0.Y + 2*u*t*p1.Y + t*t*p2.Y
+				dx = (bx+2*ax*t)*dt + ax*dt2
+				dy = (by+2*ay*t)*dt + ay*dt2
+			} else {
+				x += dx
+				y += dy
+				dx += ddx
+				dy += ddy
+			}
+			next := Point{X: x, Y: y}
+			pushEdge(prev, next)
+			prev = next
+		}
+		pushEdge(prev, p2)
+	}
+	pushCubic := func(p0, p1, p2, p3 Point) {
+		d1x := p0.X - 2*p1.X + p2.X
+		d1y := p0.Y - 2*p1.Y + p2.Y
+		d2x := p1.X - 2*p2.X + p3.X
+		d2y := p1.Y - 2*p2.Y + p3.Y
+		dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
+		thresh := tol * (4.0 / 3.0)
+		if dSq <= thresh*thresh {
+			pushEdge(p0, p3)
+			return
+		}
+		n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
+		if n > 2048 {
+			n = 2048
+		}
+		if n <= 1 {
+			pushEdge(p0, p3)
+			return
+		}
+		dt := 1.0 / float64(n)
+		dt2 := dt * dt
+		dt3 := dt2 * dt
+		ax := -p0.X + 3*p1.X - 3*p2.X + p3.X
+		ay := -p0.Y + 3*p1.Y - 3*p2.Y + p3.Y
+		bx := 3 * d1x
+		by := 3 * d1y
+		cx := 3 * (p1.X - p0.X)
+		cy := 3 * (p1.Y - p0.Y)
+		x, y := p0.X, p0.Y
+		dx := ax*dt3 + bx*dt2 + cx*dt
+		dy := ay*dt3 + by*dt2 + cy*dt
+		dddx := 6 * ax * dt3
+		dddy := 6 * ay * dt3
+		ddx := dddx + 2*bx*dt2
+		ddy := dddy + 2*by*dt2
+		prev := p0
+		for i := 1; i < n; i++ {
+			if i&31 == 0 {
+				t := float64(i) * dt
+				u := 1 - t
+				uu, tt := u*u, t*t
+				x = uu*u*p0.X + 3*uu*t*p1.X + 3*u*tt*p2.X + tt*t*p3.X
+				y = uu*u*p0.Y + 3*uu*t*p1.Y + 3*u*tt*p2.Y + tt*t*p3.Y
+				dx = (3*ax*tt+2*bx*t+cx)*dt + (3*ax*t+bx)*dt2 + ax*dt3
+				dy = (3*ay*tt+2*by*t+cy)*dt + (3*ay*t+by)*dt2 + ay*dt3
+				ddx = (6*ax*t+2*bx)*dt2 + dddx
+				ddy = (6*ay*t+2*by)*dt2 + dddy
+			} else {
+				x += dx
+				y += dy
+				dx += ddx
+				dy += ddy
+				ddx += dddx
+				ddy += dddy
+			}
+			next := Point{X: x, Y: y}
+			pushEdge(prev, next)
+			prev = next
+		}
+		pushEdge(prev, p3)
+	}
+	d := path.data
+	verbs, pts, weights := d.verbs, d.points, d.weights
+	var cur, start, srcCur, srcStart Point
+	hasOpen := false
+	if m.IsAffine() {
+		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
+		pi, wi := 0, 0
+		for _, v := range verbs {
+			switch v {
+			case VerbMove:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				p0 := pts[pi]
+				pi++
+				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
+				cur, start, hasOpen = tp, tp, true
+			case VerbLine:
+				p0 := pts[pi]
+				pi++
+				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
+				if !hasOpen {
+					cur, start, hasOpen = tp, tp, true
+				} else {
+					pushEdge(cur, tp)
+					cur = tp
+				}
+			case VerbQuad:
+				q0, q1 := pts[pi], pts[pi+1]
+				pi += 2
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
+				pushQuad(cur, p1, p2)
+				cur = p2
+			case VerbCubic:
+				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
+				pi += 3
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
+				p3 := Point{X: m0*q2.X + m1*q2.Y + m2, Y: m3*q2.X + m4*q2.Y + m5}
+				pushCubic(cur, p1, p2, p3)
+				cur = p3
+			case VerbConic:
+				q0, q1 := pts[pi], pts[pi+1]
+				w := weights[wi]
+				pi += 2
+				wi++
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
+				prev := cur
+				FlattenConic(cur, p1, p2, w, tol, func(next Point) {
+					pushEdge(prev, next)
+					prev = next
+				})
+				cur = p2
+			case VerbClose:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				cur, hasOpen = start, false
+			}
+		}
+		if hasOpen && cur != start {
+			pushEdge(cur, start)
+		}
+	} else {
+		invTol := tol / max(m.MaxScale(), 1e-6)
+		pi, wi := 0, 0
+		for _, v := range verbs {
+			switch v {
+			case VerbMove:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				p0 := pts[pi]
+				pi++
+				tp := m.TransformPoint(p0)
+				cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
+			case VerbLine:
+				p0 := pts[pi]
+				pi++
+				tp := m.TransformPoint(p0)
+				if !hasOpen {
+					cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
+				} else {
+					pushEdge(cur, tp)
+					cur, srcCur = tp, p0
+				}
+			case VerbQuad:
+				q0, q1 := pts[pi], pts[pi+1]
+				pi += 2
+				prev := cur
+				FlattenQuad(srcCur, q0, q1, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					pushEdge(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, q1
+			case VerbCubic:
+				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
+				pi += 3
+				prev := cur
+				FlattenCubic(srcCur, q0, q1, q2, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					pushEdge(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, q2
+			case VerbConic:
+				q0, q1 := pts[pi], pts[pi+1]
+				w := weights[wi]
+				pi += 2
+				wi++
+				prev := cur
+				FlattenConic(srcCur, q0, q1, w, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					pushEdge(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, q1
+			case VerbClose:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				cur, srcCur, hasOpen = start, srcStart, false
+			}
+		}
+		if hasOpen && cur != start {
+			pushEdge(cur, start)
+		}
+	}
+	if len(edges) == 0 {
+		return nil
+	}
+	totalRows := (region.Dy() + tileSize - 1) / tileSize
+	minRow := totalRows
+	maxRow := -1
+	edgeRange := func(e flatEdge) (int, int) {
+		yLo, yHi := e.y0, e.y1
+		if yLo > yHi {
+			yLo, yHi = yHi, yLo
+		}
+		if yLo < minYf {
+			yLo = minYf
+		}
+		if yHi > maxYf {
+			yHi = maxYf
+		}
+		r0 := int(math.Floor(yLo-minYf)) / tileSize
+		r1 := int(math.Ceil(yHi-minYf)-1) / tileSize
+		if r0 < 0 {
+			r0 = 0
+		}
+		if r1 < r0 {
+			r1 = r0
+		}
+		if r1 >= totalRows {
+			r1 = totalRows - 1
+		}
+		return r0, r1
+	}
+	for _, e := range edges {
+		r0, r1 := edgeRange(e)
+		if r0 < minRow {
+			minRow = r0
+		}
+		if r1 > maxRow {
+			maxRow = r1
+		}
+	}
+	if minRow > maxRow {
+		return nil
+	}
+	rowCount := maxRow - minRow + 1
+	rowOff := make([]int32, rowCount+1)
+	var totalRefs int32
+	for _, e := range edges {
+		r0, r1 := edgeRange(e)
+		for row := r0; row <= r1; row++ {
+			rowOff[row-minRow+1]++
+			totalRefs++
+		}
+	}
+	for i := 1; i <= rowCount; i++ {
+		rowOff[i] += rowOff[i-1]
+	}
+	edgeIdx := make([]int32, totalRefs)
+	var stackPos [64]int32
+	var writePos []int32
+	if rowCount <= len(stackPos) {
+		writePos = stackPos[:rowCount]
+	} else {
+		writePos = make([]int32, rowCount)
+	}
+	copy(writePos, rowOff[:rowCount])
+	for idx, e := range edges {
+		r0, r1 := edgeRange(e)
+		for row := r0; row <= r1; row++ {
+			bucket := row - minRow
+			edgeIdx[writePos[bucket]] = int32(idx)
+			writePos[bucket]++
+		}
+	}
+	return &compiledFlatPath{
+		minTileRow: minRow,
+		rowCount:   rowCount,
+		edges:      edges,
+		rowOff:     rowOff,
+		edgeIdx:    edgeIdx,
+	}
 }
 
-// addLine 将单条浮点有向线段以纯整数24.8定点DDA转换为256级亚像素精确面积与覆盖单元格
+// addFlatPathRow 将帧级预展平边表中命中当前瓦片行的边直接送入解析光栅器
+// 入参: fp 帧级分桶边表, tileRow 当前瓦片行号
+func (r *analyticRasterizer) addFlatPathRow(fp *compiledFlatPath, tileRow int) {
+	if fp == nil || r.clip.Empty() {
+		return
+	}
+	rel := tileRow - fp.minTileRow
+	if rel < 0 || rel >= fp.rowCount {
+		return
+	}
+	indices := fp.edgeIdx[fp.rowOff[rel]:fp.rowOff[rel+1]]
+	edges := fp.edges
+	for _, idx := range indices {
+		e := edges[idx]
+		r.addLine(Point{X: e.x0, Y: e.y0}, Point{X: e.x1, Y: e.y1})
+	}
+}
+
+// addLine 将单条浮点有向线段以无64位整数除法的单次倒数斜率DDA转换为256级亚像素精确面积与覆盖单元格
 // 入参: p0 起点, p1 终点
 func (r *analyticRasterizer) addLine(p0, p1 Point) {
 	if p0.Y == p1.Y || !(math.Abs(p0.X)+math.Abs(p0.Y)+math.Abs(p1.X)+math.Abs(p1.Y) <= 1e15) {
@@ -581,14 +943,16 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 	fx1 := fastRoundInt64((x1 - minXf) * aaScale)
 	if fx0 == fx1 {
 		w := int32(r.clip.Dx())
-		ex := int32(fx0 >> aaShift)
-		if ex >= w {
+		ex64 := fx0 >> aaShift
+		if ex64 >= int64(w) {
 			return
 		}
+		var ex int32
 		rx2 := int32(0)
-		if ex < 0 {
+		if ex64 < 0 {
 			ex = 0
 		} else {
+			ex = int32(ex64)
 			rx2 = int32(fx0&aaMask) * 2
 		}
 		if ey0 == ey1 {
@@ -627,7 +991,7 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 			r.edgeCells += ey1 - ey0 - 1
 		} else {
 			for row := ey0 + 1; row < ey1; row++ {
-				r.addCell(row, ex, fullCov, fullArea)
+				r.addCellSparse(row, ex, fullCov, fullArea)
 			}
 		}
 		cov1 := int32(fy1-(int64(ey1)<<aaShift)) * dir
@@ -638,58 +1002,27 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 		r.addScanlineSeg(ey0, fx0, fx1, int32(fy1-fy0)*dir)
 		return
 	}
-	dx := fx1 - fx0
-	dy := fy1 - fy0
-	adx := dx
-	if adx < 0 {
-		adx = -adx
-	}
-	if adx < (1<<30) && dy < (1<<30) {
-		den := dy << 1
-		first := (int64(ey0+1) << aaShift) - fy0
-		q0, err := floorDivMod64(first*(dx<<1)+dy, den)
-		nextX := fx0 + q0
-		r.addScanlineSeg(ey0, fx0, nextX, int32(first)*dir)
-		curX := nextX
-		if ey0+1 < ey1 {
-			lift, rem := floorDivMod64(dx<<(aaShift+1), den)
-			fullCov := int32(aaScale) * dir
-			for row := ey0 + 1; row < ey1; row++ {
-				nextX = curX + lift
-				err += rem
-				if err >= den {
-					err -= den
-					nextX++
-				}
-				r.addScanlineSeg(row, curX, nextX, fullCov)
-				curX = nextX
-			}
+	dxPerY := float64(fx1-fx0) / float64(fy1-fy0)
+	first := (int64(ey0+1) << aaShift) - fy0
+	curXf := float64(fx0) + dxPerY*float64(first)
+	nextX := fastRoundInt64(curXf)
+	r.addScanlineSeg(ey0, fx0, nextX, int32(first)*dir)
+	curX := nextX
+	if ey0+1 < ey1 {
+		stepX := dxPerY * aaScale
+		fullCov := int32(aaScale) * dir
+		for row := ey0 + 1; row < ey1; row++ {
+			curXf += stepX
+			nextX = fastRoundInt64(curXf)
+			r.addScanlineSeg(row, curX, nextX, fullCov)
+			curX = nextX
 		}
-		lastCov := int32(fy1-(int64(ey1)<<aaShift)) * dir
-		r.addScanlineSeg(ey1, curX, fx1, lastCov)
-		return
 	}
-	dxPerY := float64(dx) / float64(dy)
-	curX := fx0
-	curY := fy0
-	for row := ey0; row <= ey1; row++ {
-		nextY := int64(row+1) << aaShift
-		if nextY > fy1 {
-			nextY = fy1
-		}
-		var nextX int64
-		if nextY == fy1 {
-			nextX = fx1
-		} else {
-			nextX = fx0 + fastRoundInt64(dxPerY*float64(nextY-fy0))
-		}
-		r.addScanlineSeg(row, curX, nextX, int32(nextY-curY)*dir)
-		curX = nextX
-		curY = nextY
-	}
+	lastCov := int32(fy1-(int64(ey1)<<aaShift)) * dir
+	r.addScanlineSeg(ey1, curX, fx1, lastCov)
 }
 
-// addScanlineSeg 将单行扫描线内的一段亚像素线段以纯整数24.8定点DDA精确分解到跨越的每个像素单元格
+// addScanlineSeg 使用单次倒数斜率DDA递推与按denseBit/dense/sparse分离无分支去BCE分解单行覆盖单元格
 // 入参: row 相对行索引, fx0 起始亚像素X, fx1 终止亚像素X, cover 带方向高度覆盖
 func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32) {
 	if cover == 0 {
@@ -704,63 +1037,76 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 	if fx0 >= maxFX && fx1 >= maxFX {
 		return
 	}
-	ex0 := int32(fx0 >> aaShift)
-	ex1 := int32(fx1 >> aaShift)
-	if ex0 == ex1 {
+	ex0_64 := fx0 >> aaShift
+	ex1_64 := fx1 >> aaShift
+	if ex0_64 == ex1_64 {
 		rx0 := int32(fx0 & aaMask)
 		rx1 := int32(fx1 & aaMask)
-		r.addCell(row, ex0, cover, cover*(rx0+rx1))
+		r.addCell(row, int32(ex0_64), cover, cover*(rx0+rx1))
 		return
 	}
-	dx := fx1 - fx0
-	adx := dx
+	w64 := int64(w)
+	var ex0, ex1 int32
+	if ex0_64 < 0 {
+		ex0 = -1
+	} else if ex0_64 >= w64 {
+		ex0 = w
+	} else {
+		ex0 = int32(ex0_64)
+	}
+	if ex1_64 < 0 {
+		ex1 = -1
+	} else if ex1_64 >= w64 {
+		ex1 = w
+	} else {
+		ex1 = int32(ex1_64)
+	}
+	absCov := cover
+	dir := int32(1)
+	if absCov < 0 {
+		absCov = -absCov
+		dir = -1
+	}
+	adx := float64(fx1) - float64(fx0)
 	if adx < 0 {
 		adx = -adx
 	}
-	if adx < (1 << 30) {
-		den := adx << 1
-		c2 := int64(cover) << 1
-		curX := fx0
-		curCov := int32(0)
+	covPerX := float64(absCov) / adx
+	stepCov := covPerX * aaScale
+	curX := fx0
+	curCov := int32(0)
+	if r.denseBit {
+		cellRow := r.denseCells[row*r.denseW : row*r.denseW+int(w)]
+		maskRow := &r.rowMask[row]
 		if fx0 < fx1 {
-			var targetCov int64
-			var err int64
-			var lift, rem int64
-			hasLift := false
+			var covF float64
 			if fx0 < 0 {
-				targetCov, err = floorDivMod64((-fx0)*c2+adx, den)
-				leftCov := int32(targetCov)
+				leftAbs := int32(covPerX*(-float64(fx0)) + 0.5)
+				leftCov := leftAbs * dir
 				if leftCov != 0 {
-					r.addCell(row, 0, leftCov, 0)
+					cellRow[0].cover += leftCov
+					maskRow[0] |= 1
+					r.edgeCells++
 				}
 				curX = 0
 				curCov = leftCov
 				ex0 = 0
 				if ex1 == 0 {
-					segCov := cover - curCov
-					if segCov != 0 {
-						r.addCell(row, 0, segCov, segCov*int32(fx1))
+					if segCov := cover - curCov; segCov != 0 {
+						cellRow[0].cover += segCov
+						cellRow[0].area += segCov * int32(fx1)
+						maskRow[0] |= 1
+						r.edgeCells++
 					}
 					return
 				}
-				lift, rem = floorDivMod64(c2<<aaShift, den)
-				hasLift = true
-				targetCov += lift
-				err += rem
-				if err >= den {
-					err -= den
-					targetCov++
-				}
+				covF = covPerX*(-float64(fx0)) + stepCov
 			} else {
-				first := (int64(ex0+1) << aaShift) - fx0
-				targetCov, err = floorDivMod64(first*c2+adx, den)
+				covF = covPerX * float64((int64(ex0+1)<<aaShift)-fx0)
 			}
 			endEx := ex1
 			if endEx >= w {
 				endEx = w - 1
-			}
-			if !hasLift && ex0 < endEx {
-				lift, rem = floorDivMod64(c2<<aaShift, den)
 			}
 			for x := ex0; x <= endEx; x++ {
 				var nextX int64
@@ -770,61 +1116,47 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 					segCov = cover - curCov
 				} else {
 					nextX = int64(x+1) << aaShift
-					tc := int32(targetCov)
+					tc := int32(covF+0.5) * dir
 					segCov = tc - curCov
 					curCov = tc
-					targetCov += lift
-					err += rem
-					if err >= den {
-						err -= den
-						targetCov++
-					}
+					covF += stepCov
 				}
 				if segCov != 0 {
 					base := int64(x) << aaShift
 					rx0 := int32(curX - base)
 					rx1 := int32(nextX - base)
-					r.addCell(row, x, segCov, segCov*(rx0+rx1))
+					cellRow[x].cover += segCov
+					cellRow[x].area += segCov * (rx0 + rx1)
+					maskRow[uint(x)>>6] |= uint64(1) << (uint(x) & 63)
+					r.edgeCells++
 				}
 				curX = nextX
 			}
 			return
 		}
-		var targetCov int64
-		var err int64
-		var lift, rem int64
-		hasLift := false
+		var covF float64
 		if fx0 >= maxFX {
-			targetCov, err = floorDivMod64((fx0-maxFX)*c2+adx, den)
+			covF = covPerX * (float64(fx0) - float64(maxFX))
 			curX = maxFX
-			curCov = int32(targetCov)
+			curCov = int32(covF+0.5) * dir
 			ex0 = w - 1
 			if ex1 == ex0 {
-				segCov := cover - curCov
-				if segCov != 0 {
+				if segCov := cover - curCov; segCov != 0 {
 					base := int64(ex0) << aaShift
-					r.addCell(row, ex0, segCov, segCov*(aaScale+int32(fx1-base)))
+					cellRow[ex0].cover += segCov
+					cellRow[ex0].area += segCov * (aaScale + int32(fx1-base))
+					maskRow[uint(ex0)>>6] |= uint64(1) << (uint(ex0) & 63)
+					r.edgeCells++
 				}
 				return
 			}
-			lift, rem = floorDivMod64(c2<<aaShift, den)
-			hasLift = true
-			targetCov += lift
-			err += rem
-			if err >= den {
-				err -= den
-				targetCov++
-			}
+			covF += stepCov
 		} else {
-			first := fx0 - (int64(ex0) << aaShift)
-			targetCov, err = floorDivMod64(first*c2+adx, den)
+			covF = covPerX * float64(fx0-(int64(ex0)<<aaShift))
 		}
 		endEx := ex1
 		if endEx < 0 {
 			endEx = 0
-		}
-		if !hasLift && ex0 > endEx {
-			lift, rem = floorDivMod64(c2<<aaShift, den)
 		}
 		for x := ex0; x >= endEx; x-- {
 			var nextX int64
@@ -834,43 +1166,50 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 				segCov = cover - curCov
 			} else {
 				nextX = int64(x) << aaShift
-				tc := int32(targetCov)
+				tc := int32(covF+0.5) * dir
 				segCov = tc - curCov
 				curCov = tc
-				targetCov += lift
-				err += rem
-				if err >= den {
-					err -= den
-					targetCov++
-				}
+				covF += stepCov
 			}
 			if segCov != 0 {
 				base := int64(x) << aaShift
 				rx0 := int32(curX - base)
 				rx1 := int32(nextX - base)
-				r.addCell(row, x, segCov, segCov*(rx0+rx1))
+				cellRow[x].cover += segCov
+				cellRow[x].area += segCov * (rx0 + rx1)
+				maskRow[uint(x)>>6] |= uint64(1) << (uint(x) & 63)
+				r.edgeCells++
 			}
 			curX = nextX
 		}
 		if fx1 < 0 {
 			if remCov := cover - curCov; remCov != 0 {
-				r.addCell(row, 0, remCov, 0)
+				cellRow[0].cover += remCov
+				maskRow[0] |= 1
+				r.edgeCells++
 			}
 		}
 		return
 	}
-	covPerX := float64(cover) / float64(dx)
-	curX := fx0
-	curCov := int32(0)
 	if fx0 < fx1 {
+		var covF float64
 		if fx0 < 0 {
-			leftCov := int32(fastRoundInt64(covPerX * float64(-fx0)))
+			leftCov := int32(covPerX*(-float64(fx0))+0.5) * dir
 			if leftCov != 0 {
 				r.addCell(row, 0, leftCov, 0)
 			}
 			curX = 0
 			curCov = leftCov
 			ex0 = 0
+			if ex1 == 0 {
+				if segCov := cover - curCov; segCov != 0 {
+					r.addCell(row, 0, segCov, segCov*int32(fx1))
+				}
+				return
+			}
+			covF = covPerX*(-float64(fx0)) + stepCov
+		} else {
+			covF = covPerX * float64((int64(ex0+1)<<aaShift)-fx0)
 		}
 		endEx := ex1
 		if endEx >= w {
@@ -884,9 +1223,10 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 				segCov = cover - curCov
 			} else {
 				nextX = int64(x+1) << aaShift
-				targetCov := int32(fastRoundInt64(covPerX * float64(nextX-fx0)))
-				segCov = targetCov - curCov
-				curCov = targetCov
+				tc := int32(covF+0.5) * dir
+				segCov = tc - curCov
+				curCov = tc
+				covF += stepCov
 			}
 			if segCov != 0 {
 				base := int64(x) << aaShift
@@ -898,10 +1238,22 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 		}
 		return
 	}
+	var covF float64
 	if fx0 >= maxFX {
+		covF = covPerX * (float64(fx0) - float64(maxFX))
 		curX = maxFX
-		curCov = int32(fastRoundInt64(covPerX * float64(maxFX-fx0)))
+		curCov = int32(covF+0.5) * dir
 		ex0 = w - 1
+		if ex1 == ex0 {
+			if segCov := cover - curCov; segCov != 0 {
+				base := int64(ex0) << aaShift
+				r.addCell(row, ex0, segCov, segCov*(aaScale+int32(fx1-base)))
+			}
+			return
+		}
+		covF += stepCov
+	} else {
+		covF = covPerX * float64(fx0-(int64(ex0)<<aaShift))
 	}
 	endEx := ex1
 	if endEx < 0 {
@@ -915,9 +1267,10 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 			segCov = cover - curCov
 		} else {
 			nextX = int64(x) << aaShift
-			targetCov := int32(fastRoundInt64(covPerX * float64(nextX-fx0)))
-			segCov = targetCov - curCov
-			curCov = targetCov
+			tc := int32(covF+0.5) * dir
+			segCov = tc - curCov
+			curCov = tc
+			covF += stepCov
 		}
 		if segCov != 0 {
 			base := int64(x) << aaShift
@@ -934,26 +1287,34 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 	}
 }
 
-// addCell 向稠密数组（同步更新行活跃跨度）或扫描行单元格链表累加单条面积覆盖记录
+// addCellDenseBit 向128x128稠密位图模式累加单个像素面积与覆盖记录
 // 入参: row 相对行号, x 相对像素X, cover 高度覆盖, area 二倍梯形面积
-func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
-	if r.dense {
-		idx := row*r.denseW + int(x)
-		r.denseCells[idx].cover += cover
-		r.denseCells[idx].area += area
-		if r.denseBit {
-			r.rowMask[row][uint(x)>>6] |= uint64(1) << (uint(x) & 63)
-		} else {
-			if x < r.rowMinX[row] {
-				r.rowMinX[row] = x
-			}
-			if x > r.rowMaxX[row] {
-				r.rowMaxX[row] = x
-			}
-		}
-		r.edgeCells++
-		return
+func (r *analyticRasterizer) addCellDenseBit(row int, x, cover, area int32) {
+	idx := row*r.denseW + int(x)
+	r.denseCells[idx].cover += cover
+	r.denseCells[idx].area += area
+	r.rowMask[row][uint(x)>>6] |= uint64(1) << (uint(x) & 63)
+	r.edgeCells++
+}
+
+// addCellDense 向稠密数组区间模式累加单个像素面积与覆盖记录
+// 入参: row 相对行号, x 相对像素X, cover 高度覆盖, area 二倍梯形面积
+func (r *analyticRasterizer) addCellDense(row int, x, cover, area int32) {
+	idx := row*r.denseW + int(x)
+	r.denseCells[idx].cover += cover
+	r.denseCells[idx].area += area
+	if x < r.rowMinX[row] {
+		r.rowMinX[row] = x
 	}
+	if x > r.rowMaxX[row] {
+		r.rowMaxX[row] = x
+	}
+	r.edgeCells++
+}
+
+// addCellSparse 向稀疏链表模式累加单个像素面积与覆盖记录
+// 入参: row 相对行号, x 相对像素X, cover 高度覆盖, area 二倍梯形面积
+func (r *analyticRasterizer) addCellSparse(row int, x, cover, area int32) {
 	head := r.rowHead[row]
 	if head == -1 {
 		r.activeRows = append(r.activeRows, int32(row))
@@ -965,6 +1326,20 @@ func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
 	idx := int32(len(r.cells))
 	r.cells = append(r.cells, aaCell{x: x, cover: cover, area: area, next: head})
 	r.rowHead[row] = idx
+}
+
+// addCell 根据当前存储模式调度对应无分支单元格累加器
+// 入参: row 相对行号, x 相对像素X, cover 高度覆盖, area 二倍梯形面积
+func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
+	if r.denseBit {
+		r.addCellDenseBit(row, x, cover, area)
+		return
+	}
+	if r.dense {
+		r.addCellDense(row, x, cover, area)
+		return
+	}
+	r.addCellSparse(row, x, cover, area)
 }
 
 // sweepBatch 仅扫描活跃行活跃区间并以64项栈上批缓冲批量回调输出覆盖率跨度

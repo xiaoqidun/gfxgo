@@ -534,24 +534,24 @@ func buildMipmapRGBA8(src *Surface, scaleU, scaleV float64) (*Surface, float64, 
 }
 
 // compileAxisAlignedImagePlan 在帧级预编译轴对齐图像的全图采样计划、按轴独立选核、可选2x mipmap与1:1对齐标记
-// 入参: cmd 图像指令, region 帧渲染视口矩形
+// 入参: img 图像冷数据, hasInv 逆矩阵是否有效, pxBounds 像素包围盒, region 帧渲染视口矩形
 // 返回: *compiledImagePlan 预编译计划（非轴对齐或完全裁剪在外时返回nil）
-func compileAxisAlignedImagePlan(cmd *compiledOp, region image.Rectangle) *compiledImagePlan {
-	if !cmd.hasInv || cmd.surface == nil || !cmd.invMatrix.IsAffine() {
+func compileAxisAlignedImagePlan(img *compiledImageData, hasInv bool, pxBounds, region image.Rectangle) *compiledImagePlan {
+	if !hasInv || img == nil || img.surface == nil || !img.invMatrix.IsAffine() {
 		return nil
 	}
-	inv := cmd.invMatrix
+	inv := img.invMatrix
 	axis0 := math.Abs(inv[1]) <= 1e-12 && math.Abs(inv[3]) <= 1e-12
 	axis90 := !axis0 && math.Abs(inv[0]) <= 1e-12 && math.Abs(inv[4]) <= 1e-12
 	if !axis0 && !axis90 {
 		return nil
 	}
-	src := cmd.surface
-	dstW, dstH := cmd.dstRect.Width(), cmd.dstRect.Height()
+	src := img.surface
+	dstW, dstH := img.dstRect.Width(), img.dstRect.Height()
 	if src.Width <= 0 || src.Height <= 0 || dstW <= 0 || dstH <= 0 {
 		return nil
 	}
-	clipped := cmd.pxBounds.Intersect(region)
+	clipped := pxBounds.Intersect(region)
 	if clipped.Empty() {
 		return nil
 	}
@@ -565,7 +565,7 @@ func compileAxisAlignedImagePlan(cmd *compiledOp, region image.Rectangle) *compi
 		scaleU = math.Abs(inv[1]) * sxToPix
 		scaleV = math.Abs(inv[3]) * syToPix
 	}
-	filter := cmd.filter
+	filter := img.filter
 	useSrc := src
 	if filter == FilterAuto && src.Format == PixelRGBA8Premul && int64(src.Width)*int64(src.Height) >= 65536 && int64(clipped.Dx())*int64(clipped.Dy()) >= 1024 && (scaleU >= 4.0 || scaleV >= 4.0) {
 		useSrc, scaleU, scaleV = buildMipmapRGBA8(src, scaleU, scaleV)
@@ -591,12 +591,12 @@ func compileAxisAlignedImagePlan(cmd *compiledOp, region image.Rectangle) *compi
 	plan.ownedSrc = useSrc != src
 	if axis0 {
 		plan.boxX, plan.boxY = boxU, boxV
-		buildAxisPlanInto(&plan.xPlan, clipped.Min.X, clipped.Max.X, cmd.dstRect.Min.X, dstW, useSrc.Width, inv[0], inv[2], baseFilter, boxU, scaleU)
+		buildAxisPlanInto(&plan.xPlan, clipped.Min.X, clipped.Max.X, img.dstRect.Min.X, dstW, useSrc.Width, inv[0], inv[2], baseFilter, boxU, scaleU)
 		if len(plan.xPlan.dst) == 0 {
 			plan.release()
 			return nil
 		}
-		buildAxisPlanInto(&plan.yPlan, clipped.Min.Y, clipped.Max.Y, cmd.dstRect.Min.Y, dstH, useSrc.Height, inv[4], inv[5], baseFilter, boxV, scaleV)
+		buildAxisPlanInto(&plan.yPlan, clipped.Min.Y, clipped.Max.Y, img.dstRect.Min.Y, dstH, useSrc.Height, inv[4], inv[5], baseFilter, boxV, scaleV)
 		if len(plan.yPlan.dst) == 0 {
 			plan.release()
 			return nil
@@ -605,12 +605,12 @@ func compileAxisAlignedImagePlan(cmd *compiledOp, region image.Rectangle) *compi
 			xd, yd := plan.xPlan.dst, plan.yPlan.dst
 			nx, ny := len(xd), len(yd)
 			if xd[nx-1]-xd[0]+1 == nx && yd[ny-1]-yd[0]+1 == ny {
-				u0 := (inv[0]*(float64(xd[0])+0.5)+inv[2]-cmd.dstRect.Min.X)*sxToPix - 0.5
+				u0 := (inv[0]*(float64(xd[0])+0.5)+inv[2]-img.dstRect.Min.X)*sxToPix - 0.5
 				offX := int(math.Round(u0)) - xd[0]
-				uLast := (inv[0]*(float64(xd[nx-1])+0.5)+inv[2]-cmd.dstRect.Min.X)*sxToPix - 0.5
-				v0 := (inv[4]*(float64(yd[0])+0.5)+inv[5]-cmd.dstRect.Min.Y)*syToPix - 0.5
+				uLast := (inv[0]*(float64(xd[nx-1])+0.5)+inv[2]-img.dstRect.Min.X)*sxToPix - 0.5
+				v0 := (inv[4]*(float64(yd[0])+0.5)+inv[5]-img.dstRect.Min.Y)*syToPix - 0.5
 				offY := int(math.Round(v0)) - yd[0]
-				vLast := (inv[4]*(float64(yd[ny-1])+0.5)+inv[5]-cmd.dstRect.Min.Y)*syToPix - 0.5
+				vLast := (inv[4]*(float64(yd[ny-1])+0.5)+inv[5]-img.dstRect.Min.Y)*syToPix - 0.5
 				if math.Abs(u0-float64(xd[0]+offX)) <= 1e-6 && math.Abs(uLast-float64(xd[nx-1]+offX)) <= 1e-6 &&
 					math.Abs(v0-float64(yd[0]+offY)) <= 1e-6 && math.Abs(vLast-float64(yd[ny-1]+offY)) <= 1e-6 &&
 					xd[0]+offX >= 0 && xd[nx-1]+offX < useSrc.Width && yd[0]+offY >= 0 && yd[ny-1]+offY < useSrc.Height {
@@ -622,12 +622,12 @@ func compileAxisAlignedImagePlan(cmd *compiledOp, region image.Rectangle) *compi
 		}
 	} else {
 		plan.boxX, plan.boxY = boxV, boxU
-		buildAxisPlanInto(&plan.yPlan, clipped.Min.Y, clipped.Max.Y, cmd.dstRect.Min.X, dstW, useSrc.Width, inv[1], inv[2], baseFilter, boxU, scaleU)
+		buildAxisPlanInto(&plan.yPlan, clipped.Min.Y, clipped.Max.Y, img.dstRect.Min.X, dstW, useSrc.Width, inv[1], inv[2], baseFilter, boxU, scaleU)
 		if len(plan.yPlan.dst) == 0 {
 			plan.release()
 			return nil
 		}
-		buildAxisPlanInto(&plan.xPlan, clipped.Min.X, clipped.Max.X, cmd.dstRect.Min.Y, dstH, useSrc.Height, inv[3], inv[5], baseFilter, boxV, scaleV)
+		buildAxisPlanInto(&plan.xPlan, clipped.Min.X, clipped.Max.X, img.dstRect.Min.Y, dstH, useSrc.Height, inv[3], inv[5], baseFilter, boxV, scaleV)
 		if len(plan.xPlan.dst) == 0 {
 			plan.release()
 			return nil
@@ -1171,6 +1171,18 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 		plan.tapOff = append(plan.tapOff, off)
 		plan.tapLen = append(plan.tapLen, len(plan.taps)-off)
 	}
+	if boxArea && plan.nonNegative && len(plan.dst) > 0 && len(plan.taps) == len(plan.dst)*2 {
+		allTwo := true
+		for _, tl := range plan.tapLen {
+			if tl != 2 {
+				allTwo = false
+				break
+			}
+		}
+		if allTwo {
+			plan.bilinear = true
+		}
+	}
 }
 
 // blendPremulPixel32SWAR 对单个打包预乘RGBA8像素执行SourceOver无分支SWAR混合
@@ -1203,9 +1215,16 @@ func blendPremulPixel32SWAR(dst []byte, s uint32) {
 	dst[3] = uint8(min(255, sa+div255(uint32(dst[3])*inv)))
 }
 
-// blendPremulRowRGBA8SWAR 将源RGBA8预乘行按SourceOver混合到目标行，对不透明连续块直接拷贝
+// blendPremulRowRGBA8SWAR 将源RGBA8预乘行按SourceOver通过SIMD或SWAR回退混合到目标行
 // 入参: dst 目标行切片, src 源行切片, count 像素数
 func blendPremulRowRGBA8SWAR(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if simdHasAVX2 || simdHasNEON {
+		simdBlendPremulRow(dst, src, count, 255)
+		return
+	}
 	n := count * 4
 	_ = dst[n-1]
 	_ = src[n-1]
@@ -1235,7 +1254,7 @@ func blendPremulRowRGBA8SWAR(dst, src []byte, count int) {
 	}
 }
 
-// resampleRowRGBA8FixedU16 对单行RGBA8像素执行SWAR双通道并行与4像素展开的14位定点水平卷积并输出16位定点行
+// resampleRowRGBA8FixedU16 对单行RGBA8像素执行SIMD双线性或SWAR双通道14位定点水平卷积并输出16位定点行
 // 入参: sRow 源像素行, plan 水平采样计划(非负权重), hRow 输出16位定点RGBA行
 func resampleRowRGBA8FixedU16(sRow []byte, plan *axisPlan, hRow [][4]uint16) {
 	outN := len(plan.dst)
@@ -1248,48 +1267,7 @@ func resampleRowRGBA8FixedU16(sRow []byte, plan *axisPlan, hRow [][4]uint16) {
 	}
 	if plan.bilinear {
 		taps := plan.taps[plan.tapOff[0] : plan.tapOff[0]+outN*2]
-		_ = taps[outN*2-1]
-		xi := 0
-		for ; xi+4 <= outN; xi += 4 {
-			ti := xi * 2
-			t00, t01 := taps[ti], taps[ti+1]
-			p00 := uint64(binary.LittleEndian.Uint32(sRow[t00.idx*4:]))
-			p01 := uint64(binary.LittleEndian.Uint32(sRow[t01.idx*4:]))
-			w00, w01 := uint64(t00.wi), uint64(t01.wi)
-			rb0 := (((p00&0x00FF)|((p00&0x00FF0000)<<16))*w00 + ((p01&0x00FF)|((p01&0x00FF0000)<<16))*w01 + fixedHorizHalf64) >> fixedHorizShift
-			ga0 := ((((p00>>8)&0x00FF)|((p00&0xFF000000)<<8))*w00 + (((p01>>8)&0x00FF)|((p01&0xFF000000)<<8))*w01 + fixedHorizHalf64) >> fixedHorizShift
-			hRow[xi] = [4]uint16{uint16(rb0), uint16(ga0), uint16(rb0 >> 32), uint16(ga0 >> 32)}
-			t10, t11 := taps[ti+2], taps[ti+3]
-			p10 := uint64(binary.LittleEndian.Uint32(sRow[t10.idx*4:]))
-			p11 := uint64(binary.LittleEndian.Uint32(sRow[t11.idx*4:]))
-			w10, w11 := uint64(t10.wi), uint64(t11.wi)
-			rb1 := (((p10&0x00FF)|((p10&0x00FF0000)<<16))*w10 + ((p11&0x00FF)|((p11&0x00FF0000)<<16))*w11 + fixedHorizHalf64) >> fixedHorizShift
-			ga1 := ((((p10>>8)&0x00FF)|((p10&0xFF000000)<<8))*w10 + (((p11>>8)&0x00FF)|((p11&0xFF000000)<<8))*w11 + fixedHorizHalf64) >> fixedHorizShift
-			hRow[xi+1] = [4]uint16{uint16(rb1), uint16(ga1), uint16(rb1 >> 32), uint16(ga1 >> 32)}
-			t20, t21 := taps[ti+4], taps[ti+5]
-			p20 := uint64(binary.LittleEndian.Uint32(sRow[t20.idx*4:]))
-			p21 := uint64(binary.LittleEndian.Uint32(sRow[t21.idx*4:]))
-			w20, w21 := uint64(t20.wi), uint64(t21.wi)
-			rb2 := (((p20&0x00FF)|((p20&0x00FF0000)<<16))*w20 + ((p21&0x00FF)|((p21&0x00FF0000)<<16))*w21 + fixedHorizHalf64) >> fixedHorizShift
-			ga2 := ((((p20>>8)&0x00FF)|((p20&0xFF000000)<<8))*w20 + (((p21>>8)&0x00FF)|((p21&0xFF000000)<<8))*w21 + fixedHorizHalf64) >> fixedHorizShift
-			hRow[xi+2] = [4]uint16{uint16(rb2), uint16(ga2), uint16(rb2 >> 32), uint16(ga2 >> 32)}
-			t30, t31 := taps[ti+6], taps[ti+7]
-			p30 := uint64(binary.LittleEndian.Uint32(sRow[t30.idx*4:]))
-			p31 := uint64(binary.LittleEndian.Uint32(sRow[t31.idx*4:]))
-			w30, w31 := uint64(t30.wi), uint64(t31.wi)
-			rb3 := (((p30&0x00FF)|((p30&0x00FF0000)<<16))*w30 + ((p31&0x00FF)|((p31&0x00FF0000)<<16))*w31 + fixedHorizHalf64) >> fixedHorizShift
-			ga3 := ((((p30>>8)&0x00FF)|((p30&0xFF000000)<<8))*w30 + (((p31>>8)&0x00FF)|((p31&0xFF000000)<<8))*w31 + fixedHorizHalf64) >> fixedHorizShift
-			hRow[xi+3] = [4]uint16{uint16(rb3), uint16(ga3), uint16(rb3 >> 32), uint16(ga3 >> 32)}
-		}
-		for ; xi < outN; xi++ {
-			t0, t1 := taps[xi*2], taps[xi*2+1]
-			p0 := uint64(binary.LittleEndian.Uint32(sRow[t0.idx*4:]))
-			p1 := uint64(binary.LittleEndian.Uint32(sRow[t1.idx*4:]))
-			w0, w1 := uint64(t0.wi), uint64(t1.wi)
-			rb := (((p0&0x00FF)|((p0&0x00FF0000)<<16))*w0 + ((p1&0x00FF)|((p1&0x00FF0000)<<16))*w1 + fixedHorizHalf64) >> fixedHorizShift
-			ga := ((((p0>>8)&0x00FF)|((p0&0xFF000000)<<8))*w0 + (((p1>>8)&0x00FF)|((p1&0xFF000000)<<8))*w1 + fixedHorizHalf64) >> fixedHorizShift
-			hRow[xi] = [4]uint16{uint16(rb), uint16(ga), uint16(rb >> 32), uint16(ga >> 32)}
-		}
+		simdResampleHorizBilinearU16(sRow, taps, hRow, outN)
 		return
 	}
 	if plan.nearest {
@@ -1349,6 +1327,10 @@ func writeVertFixedOpaqueRow(dRow []byte, dstXs []int, originX int, contiguousX 
 		return
 	}
 	if contiguousX {
+		if (simdHasAVX2 || simdHasNEON) && outW >= 4 && nTaps <= 64 {
+			simdWriteVertFixedRow(dRow, tapRows, tapW, nTaps, outW, true)
+			return
+		}
 		_ = dRow[outW*4-1]
 		switch nTaps {
 		case 1:
@@ -1533,6 +1515,10 @@ func writeVertFixedOpaqueRow(dRow []byte, dstXs []int, originX int, contiguousX 
 // 入参: dRow 目标行切片, tapRows 垂直采样行数组, tapW 14位定点权重, nTaps 采样行数, outW 输出宽度
 func writeVertFixedDirectRow(dRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps, outW int) {
 	if outW == 0 {
+		return
+	}
+	if (simdHasAVX2 || simdHasNEON) && outW >= 4 && nTaps <= 64 {
+		simdWriteVertFixedRow(dRow, tapRows, tapW, nTaps, outW, false)
 		return
 	}
 	_ = dRow[outW*4-1]
@@ -1763,16 +1749,16 @@ func writeVertFixedAlphaRow(dRow []byte, dstXs []int, originX int, contiguousX b
 }
 
 // drawAxisAlignedImage 对无错切的0°/90°/180°/270°轴对齐图像执行可分离两趟16位定点高速缩放与合成
-// 入参: cmd 图像指令, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态
+// 入参: img 图像冷数据, blend 混合模式, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态
 // 返回: bool 是否命中并完成可分离快路径
-func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, ks *knockoutState) bool {
-	pre := cmd.imgPlan
+func drawAxisAlignedImage(img *compiledImageData, blend BlendMode, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, ks *knockoutState) bool {
+	pre := img.imgPlan
 	if pre == nil {
 		return false
 	}
 	src := pre.src
 	if src == nil {
-		src = cmd.surface
+		src = img.surface
 	}
 	if src == nil || src.Width <= 0 || src.Height <= 0 {
 		return true
@@ -1789,11 +1775,10 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 	copy11, offX, offY := pre.copy11, pre.offX, pre.offY
 	xPlan := &xPlanVal
 	yPlan := &yPlanVal
-	blend := cmd.blend
 	fastSrcRGBA8 := src.Format == PixelRGBA8Premul
 	fastSrcRGBA16 := src.Format == PixelRGBA16Premul
 	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && (src.Space.IsSRGB() || src.Space.IsLinear())
-	opacity := cmd.opacity
+	opacity := img.opacity
 	if copy11 && fastSrcRGBA8 && fastDstRGBA8 && blend == BlendNormal && clipMask == nil && opacity == 1 {
 		x0 := xPlan.dst[0]
 		count := len(xPlan.dst)
@@ -2347,17 +2332,17 @@ func drawAxisAlignedImage(cmd *compiledOp, target *Surface, origin image.Point, 
 }
 
 // drawAxisAlignedMask 对0°/90°/180°/270°轴对齐纯色Alpha8掩码执行按轴独立选核的16位定点两趟可分离染色与合成
-// 入参: cmd 掩码指令, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 可选裁剪掩码, solidCol 预计算纯色
+// 入参: img 掩码图像冷数据, blend 混合模式, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipRect 绘制裁剪矩形, clipMask 可选裁剪掩码, solidCol 预计算纯色
 // 返回: bool 是否命中并完成可分离快路径
-func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, solidCol Color) bool {
+func drawAxisAlignedMask(img *compiledImageData, blend BlendMode, target *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, solidCol Color) bool {
 	if target.Format != PixelRGBA8Premul || !target.Space.IsSRGB() {
 		return false
 	}
-	mask := cmd.surface
+	mask := img.surface
 	if mask == nil || mask.Format != PixelAlpha8 || mask.Width <= 0 || mask.Height <= 0 {
 		return false
 	}
-	inv := cmd.invMatrix
+	inv := img.invMatrix
 	if !inv.IsAffine() {
 		return false
 	}
@@ -2366,12 +2351,12 @@ func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 	if !axis0 && !axis90 {
 		return false
 	}
-	dstW, dstH := cmd.dstRect.Width(), cmd.dstRect.Height()
+	dstW, dstH := img.dstRect.Width(), img.dstRect.Height()
 	if dstW <= 0 || dstH <= 0 {
 		return true
 	}
 	px := solidCol.ToRGBA8()
-	if px.A == 0 && cmd.blend == BlendNormal {
+	if px.A == 0 && blend == BlendNormal {
 		return true
 	}
 	sxToPix := float64(mask.Width) / dstW
@@ -2384,29 +2369,29 @@ func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 		scaleU = math.Abs(inv[1]) * sxToPix
 		scaleV = math.Abs(inv[3]) * syToPix
 	}
-	boxU := cmd.filter == FilterAuto && scaleU > 1.0+1e-6
-	boxV := cmd.filter == FilterAuto && scaleV > 1.0+1e-6
-	baseFilter := cmd.filter
+	boxU := img.filter == FilterAuto && scaleU > 1.0+1e-6
+	boxV := img.filter == FilterAuto && scaleV > 1.0+1e-6
+	baseFilter := img.filter
 	if baseFilter == FilterAuto {
 		baseFilter = FilterBilinear
 	}
 	sc := imageTileScratchPool.Get().(*imageTileScratch)
 	defer releaseImageTileScratch(sc)
 	if axis0 {
-		buildAxisPlanInto(&sc.xPlan, clipRect.Min.X, clipRect.Max.X, cmd.dstRect.Min.X, dstW, mask.Width, inv[0], inv[2], baseFilter, boxU, scaleU)
+		buildAxisPlanInto(&sc.xPlan, clipRect.Min.X, clipRect.Max.X, img.dstRect.Min.X, dstW, mask.Width, inv[0], inv[2], baseFilter, boxU, scaleU)
 		if len(sc.xPlan.dst) == 0 {
 			return true
 		}
-		buildAxisPlanInto(&sc.yPlan, clipRect.Min.Y, clipRect.Max.Y, cmd.dstRect.Min.Y, dstH, mask.Height, inv[4], inv[5], baseFilter, boxV, scaleV)
+		buildAxisPlanInto(&sc.yPlan, clipRect.Min.Y, clipRect.Max.Y, img.dstRect.Min.Y, dstH, mask.Height, inv[4], inv[5], baseFilter, boxV, scaleV)
 		if len(sc.yPlan.dst) == 0 {
 			return true
 		}
 	} else {
-		buildAxisPlanInto(&sc.yPlan, clipRect.Min.Y, clipRect.Max.Y, cmd.dstRect.Min.X, dstW, mask.Width, inv[1], inv[2], baseFilter, boxU, scaleU)
+		buildAxisPlanInto(&sc.yPlan, clipRect.Min.Y, clipRect.Max.Y, img.dstRect.Min.X, dstW, mask.Width, inv[1], inv[2], baseFilter, boxU, scaleU)
 		if len(sc.yPlan.dst) == 0 {
 			return true
 		}
-		buildAxisPlanInto(&sc.xPlan, clipRect.Min.X, clipRect.Max.X, cmd.dstRect.Min.Y, dstH, mask.Height, inv[3], inv[5], baseFilter, boxV, scaleV)
+		buildAxisPlanInto(&sc.xPlan, clipRect.Min.X, clipRect.Max.X, img.dstRect.Min.Y, dstH, mask.Height, inv[3], inv[5], baseFilter, boxV, scaleV)
 		if len(sc.xPlan.dst) == 0 {
 			return true
 		}
@@ -2414,7 +2399,6 @@ func drawAxisAlignedMask(cmd *compiledOp, target *Surface, origin image.Point, t
 	xPlan := &sc.xPlan
 	yPlan := &sc.yPlan
 	tw := tileRect.Dx()
-	blend := cmd.blend
 	if axis0 && xPlan.nonNegative && yPlan.nonNegative {
 		outW := len(xPlan.dst)
 		spanY := yPlan.maxSrc - yPlan.minSrc + 1

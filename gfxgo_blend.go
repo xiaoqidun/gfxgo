@@ -19,9 +19,6 @@ import (
 	"math"
 )
 
-// BlendMode 定义W3C Compositing Level 2颜色混合及Porter-Duff合成模式
-type BlendMode uint8
-
 // 混合与合成模式枚举
 const (
 	BlendNormal BlendMode = iota
@@ -53,6 +50,9 @@ const (
 	BlendXor
 	BlendPlus
 )
+
+// BlendMode 定义W3C Compositing Level 2颜色混合及Porter-Duff合成模式
+type BlendMode uint8
 
 // BlendPremul 对两个预乘浮点像素执行16种颜色混合或12种Porter-Duff合成
 // 入参: src 源预乘颜色, dst 目标预乘颜色, mode 混合模式
@@ -165,19 +165,7 @@ func blendSolidSpanRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, count int) {
 	_ = dst[n-1]
 	if cov == 255 && sa == 255 {
 		px := uint32(sr) | uint32(sg)<<8 | uint32(sb)<<16 | 0xFF000000
-		if count <= 8 {
-			for i := 0; i < n; i += 4 {
-				binary.LittleEndian.PutUint32(dst[i:], px)
-			}
-			return
-		}
-		binary.LittleEndian.PutUint32(dst[0:], px)
-		binary.LittleEndian.PutUint32(dst[4:], px)
-		binary.LittleEndian.PutUint32(dst[8:], px)
-		binary.LittleEndian.PutUint32(dst[12:], px)
-		for filled := 16; filled < n; filled <<= 1 {
-			copy(dst[filled:n], dst[:filled])
-		}
+		simdFillSolid32(dst, px, count)
 		return
 	}
 	var cr, cg, cb, ca uint32
@@ -193,40 +181,7 @@ func blendSolidSpanRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, count int) {
 	if ca == 0 {
 		return
 	}
-	inv := 255 - ca
-	if cr <= ca && cg <= ca && cb <= ca {
-		srcRB := cr | cb<<16
-		srcGA := cg | ca<<16
-		srcRB64 := uint64(srcRB) | uint64(srcRB)<<32
-		srcGA64 := uint64(srcGA) | uint64(srcGA)<<32
-		inv64 := uint64(inv)
-		const mask64 = uint64(0x00FF00FF00FF00FF)
-		const bias64 = uint64(0x0080008000800080)
-		i := 0
-		for ; i+8 <= n; i += 8 {
-			d := binary.LittleEndian.Uint64(dst[i:])
-			rb := (d&mask64)*inv64 + bias64
-			rb = ((rb + ((rb >> 8) & mask64)) >> 8) & mask64
-			ga := ((d>>8)&mask64)*inv64 + bias64
-			ga = ((ga + ((ga >> 8) & mask64)) >> 8) & mask64
-			binary.LittleEndian.PutUint64(dst[i:], (srcRB64+rb)|((srcGA64+ga)<<8))
-		}
-		if i < n {
-			d := binary.LittleEndian.Uint32(dst[i:])
-			rb := (d&0x00FF00FF)*inv + 0x00800080
-			rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-			ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
-			ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-			binary.LittleEndian.PutUint32(dst[i:], (srcRB+rb)|((srcGA+ga)<<8))
-		}
-		return
-	}
-	for i := 0; i < n; i += 4 {
-		dst[i] = uint8(min(255, cr+div255(uint32(dst[i])*inv)))
-		dst[i+1] = uint8(min(255, cg+div255(uint32(dst[i+1])*inv)))
-		dst[i+2] = uint8(min(255, cb+div255(uint32(dst[i+2])*inv)))
-		dst[i+3] = uint8(min(255, ca+div255(uint32(dst[i+3])*inv)))
-	}
+	simdBlendSolidSpan(dst, uint8(cr), uint8(cg), uint8(cb), uint8(ca), count)
 }
 
 // blendHardLightChanU8 以零除法纯整数计算单通道预乘HardLight混合结果

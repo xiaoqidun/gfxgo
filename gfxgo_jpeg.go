@@ -33,108 +33,6 @@ const (
 	jpegMaxPooledStripeCap  = 2 << 20
 )
 
-// JPEGEncodeOptions 定义严格遵循ITU-T T.81标准的JPEG编码参数
-// Quality非正时默认75（范围1..100），Workers非正时按核数自动并行，OptimizeCoding启用二遍最优Huffman表，ExtraSegments紧跟SOI原样写入，Background非nil时在行读取阶段单遍融合背景色
-type JPEGEncodeOptions struct {
-	Quality        int
-	Workers        int
-	OptimizeCoding bool
-	ExtraSegments  [][]byte
-	Background     *Color
-}
-
-// jpegBgSpec 保存预解包后的可选单遍融合背景色参数
-type jpegBgSpec struct {
-	enabled bool
-	white   bool
-	r, g, b uint32
-}
-
-// jpegHuffSpec 描述DHT段所需的各码长符号计数与符号序列
-type jpegHuffSpec struct {
-	bits [16]uint8
-	vals []uint8
-}
-
-// jpegHuffLUT 将每个8位Huffman符号打包为码字与码长以支持单次查表输出
-type jpegHuffLUT [256]uint32
-
-// jpegQuantTable 预存ZigZag量化值、半步长与32位无除法倒数以消除硬件除法
-type jpegQuantTable struct {
-	zz    [64]uint8
-	half  [64]int32
-	recip [64]uint64
-}
-
-// jpegBitWriter 实现MSB-first 64位累加器与SWAR 0xFF字节填充的JPEG熵流写入器
-type jpegBitWriter struct {
-	dst   io.Writer
-	acc   uint64
-	nbits uint
-	n     int
-	buf   [16384 + 32]byte
-	err   error
-}
-
-// jpegStripeFreq 保存单个条带统计的四张Huffman符号频次表
-type jpegStripeFreq struct {
-	dcLum   [16]uint32
-	acLum   [256]uint32
-	dcChrom [16]uint32
-	acChrom [256]uint32
-}
-
-// jpegCoeffBuf 封装可池化复用的量化ZigZag系数切片指针与分档索引
-type jpegCoeffBuf struct {
-	data []int16
-	tier int
-}
-
-// jpegCoeffBucket 保存单个量化系数尺寸档位的有界复用栈
-type jpegCoeffBucket struct {
-	mu      sync.Mutex
-	entries []*jpegCoeffBuf
-}
-
-// jpegCoeffBucketPool 按尺寸分档与总字节上限管理量化系数缓冲，避免超大单页驻留撑高RSS
-type jpegCoeffBucketPool struct {
-	buckets    [7]jpegCoeffBucket
-	totalBytes atomic.Int64
-}
-
-// JPEGStreamEncoder 支持按行或按水平条带流式编码标准ITU-T T.81基线JPEG，无需驻留整页像素缓冲
-type JPEGStreamEncoder struct {
-	dst        io.Writer
-	width      int
-	height     int
-	opts       JPEGEncodeOptions
-	bg         jpegBgSpec
-	quality    int
-	workers    int
-	lumQ       jpegQuantTable
-	chromQ     jpegQuantTable
-	isGray     bool
-	headerDone bool
-	mcuW       int
-	mcuH       int
-	mcuCols    int
-	mcuRows    int
-	writtenY   int
-	mcuRowIdx  int
-	bw         *jpegBitWriter
-	prevY      int32
-	prevCb     int32
-	prevCr     int32
-	remPix     []byte
-	remRows    int
-	remPremul  bool
-	coeffBuf   *jpegCoeffBuf
-	coeffs     []int16
-	optFreq    jpegStripeFreq
-	closed     bool
-	err        error
-}
-
 // ITU-T T.81标准ZigZag映射、IJG量化表、Annex K.3标准Huffman规范、色域查找表与对象池
 var (
 	jpegNaturalOrder = [64]uint8{
@@ -261,6 +159,108 @@ var (
 		},
 	}
 )
+
+// JPEGEncodeOptions 定义严格遵循ITU-T T.81标准的JPEG编码参数
+// Quality非正时默认75（范围1..100），Workers非正时按核数自动并行，OptimizeCoding启用二遍最优Huffman表，ExtraSegments紧跟SOI原样写入，Background非nil时在行读取阶段单遍融合背景色
+type JPEGEncodeOptions struct {
+	Quality        int
+	Workers        int
+	OptimizeCoding bool
+	ExtraSegments  [][]byte
+	Background     *Color
+}
+
+// jpegBgSpec 保存预解包后的可选单遍融合背景色参数
+type jpegBgSpec struct {
+	enabled bool
+	white   bool
+	r, g, b uint32
+}
+
+// jpegHuffSpec 描述DHT段所需的各码长符号计数与符号序列
+type jpegHuffSpec struct {
+	bits [16]uint8
+	vals []uint8
+}
+
+// jpegHuffLUT 将每个8位Huffman符号打包为码字与码长以支持单次查表输出
+type jpegHuffLUT [256]uint32
+
+// jpegQuantTable 预存ZigZag量化值、半步长与32位无除法倒数以消除硬件除法
+type jpegQuantTable struct {
+	zz    [64]uint8
+	half  [64]int32
+	recip [64]uint64
+}
+
+// jpegBitWriter 实现MSB-first 64位累加器与SWAR 0xFF字节填充的JPEG熵流写入器
+type jpegBitWriter struct {
+	dst   io.Writer
+	acc   uint64
+	nbits uint
+	n     int
+	buf   [16384 + 32]byte
+	err   error
+}
+
+// jpegStripeFreq 保存单个条带统计的四张Huffman符号频次表
+type jpegStripeFreq struct {
+	dcLum   [16]uint32
+	acLum   [256]uint32
+	dcChrom [16]uint32
+	acChrom [256]uint32
+}
+
+// jpegCoeffBuf 封装可池化复用的量化ZigZag系数切片指针与分档索引
+type jpegCoeffBuf struct {
+	data []int16
+	tier int
+}
+
+// jpegCoeffBucket 保存单个量化系数尺寸档位的有界复用栈
+type jpegCoeffBucket struct {
+	mu      sync.Mutex
+	entries []*jpegCoeffBuf
+}
+
+// jpegCoeffBucketPool 按尺寸分档与总字节上限管理量化系数缓冲，避免超大单页驻留撑高RSS
+type jpegCoeffBucketPool struct {
+	buckets    [7]jpegCoeffBucket
+	totalBytes atomic.Int64
+}
+
+// JPEGStreamEncoder 支持按行或按水平条带流式编码标准ITU-T T.81基线JPEG，无需驻留整页像素缓冲
+type JPEGStreamEncoder struct {
+	dst        io.Writer
+	width      int
+	height     int
+	opts       JPEGEncodeOptions
+	bg         jpegBgSpec
+	quality    int
+	workers    int
+	lumQ       jpegQuantTable
+	chromQ     jpegQuantTable
+	isGray     bool
+	headerDone bool
+	mcuW       int
+	mcuH       int
+	mcuCols    int
+	mcuRows    int
+	writtenY   int
+	mcuRowIdx  int
+	bw         *jpegBitWriter
+	prevY      int32
+	prevCb     int32
+	prevCr     int32
+	remPix     []byte
+	remRows    int
+	remPremul  bool
+	coeffBuf   *jpegCoeffBuf
+	coeffs     []int16
+	optFreq    jpegStripeFreq
+	closed     bool
+	err        error
+}
 
 // init 预建8x256色域转换查表与ITU-T T.81标准Huffman编码查找表
 func init() {
@@ -1390,99 +1390,10 @@ func (bw *jpegBitWriter) flushPadOnes() {
 	}
 }
 
-// jpegFDCTLLM 执行13位定点Loeffler-Ligtenberg-Moschytz快速8x8整数FDCT，输出精确放大8倍
+// jpegFDCTLLM 调度AVX2/NEON或纯Go执行13位定点Loeffler-Ligtenberg-Moschytz快速8x8整数FDCT，输出精确放大8倍
 // 入参: b 8x8电平平移像素块指针（就地变换）
 func jpegFDCTLLM(b *[64]int32) {
-	const (
-		fix0298 = 2446
-		fix0390 = 3196
-		fix0541 = 4433
-		fix0765 = 6270
-		fix0899 = 7373
-		fix1175 = 9633
-		fix1501 = 12299
-		fix1847 = 15137
-		fix1961 = 16069
-		fix2053 = 16819
-		fix2562 = 20995
-		fix3072 = 25172
-	)
-	for i := 0; i < 64; i += 8 {
-		tmp0 := b[i+0] + b[i+7]
-		tmp7 := b[i+0] - b[i+7]
-		tmp1 := b[i+1] + b[i+6]
-		tmp6 := b[i+1] - b[i+6]
-		tmp2 := b[i+2] + b[i+5]
-		tmp5 := b[i+2] - b[i+5]
-		tmp3 := b[i+3] + b[i+4]
-		tmp4 := b[i+3] - b[i+4]
-		tmp10 := tmp0 + tmp3
-		tmp13 := tmp0 - tmp3
-		tmp11 := tmp1 + tmp2
-		tmp12 := tmp1 - tmp2
-		b[i+0] = (tmp10 + tmp11) << 2
-		b[i+4] = (tmp10 - tmp11) << 2
-		z1 := (tmp12 + tmp13) * fix0541
-		b[i+2] = (z1 + tmp13*fix0765 + (1 << 10)) >> 11
-		b[i+6] = (z1 - tmp12*fix1847 + (1 << 10)) >> 11
-		z1 = tmp4 + tmp7
-		z2 := tmp5 + tmp6
-		z3 := tmp4 + tmp6
-		z4 := tmp5 + tmp7
-		z5 := (z3 + z4) * fix1175
-		tmp4 *= fix0298
-		tmp5 *= fix2053
-		tmp6 *= fix3072
-		tmp7 *= fix1501
-		z1 *= -fix0899
-		z2 *= -fix2562
-		z3 *= -fix1961
-		z4 *= -fix0390
-		z3 += z5
-		z4 += z5
-		b[i+7] = (tmp4 + z1 + z3 + (1 << 10)) >> 11
-		b[i+5] = (tmp5 + z2 + z4 + (1 << 10)) >> 11
-		b[i+3] = (tmp6 + z2 + z3 + (1 << 10)) >> 11
-		b[i+1] = (tmp7 + z1 + z4 + (1 << 10)) >> 11
-	}
-	for i := range 8 {
-		tmp0 := b[i+0] + b[i+56]
-		tmp7 := b[i+0] - b[i+56]
-		tmp1 := b[i+8] + b[i+48]
-		tmp6 := b[i+8] - b[i+48]
-		tmp2 := b[i+16] + b[i+40]
-		tmp5 := b[i+16] - b[i+40]
-		tmp3 := b[i+24] + b[i+32]
-		tmp4 := b[i+24] - b[i+32]
-		tmp10 := tmp0 + tmp3
-		tmp13 := tmp0 - tmp3
-		tmp11 := tmp1 + tmp2
-		tmp12 := tmp1 - tmp2
-		b[i+0] = (tmp10 + tmp11 + 2) >> 2
-		b[i+32] = (tmp10 - tmp11 + 2) >> 2
-		z1 := (tmp12 + tmp13) * fix0541
-		b[i+16] = (z1 + tmp13*fix0765 + (1 << 14)) >> 15
-		b[i+48] = (z1 - tmp12*fix1847 + (1 << 14)) >> 15
-		z1 = tmp4 + tmp7
-		z2 := tmp5 + tmp6
-		z3 := tmp4 + tmp6
-		z4 := tmp5 + tmp7
-		z5 := (z3 + z4) * fix1175
-		tmp4 *= fix0298
-		tmp5 *= fix2053
-		tmp6 *= fix3072
-		tmp7 *= fix1501
-		z1 *= -fix0899
-		z2 *= -fix2562
-		z3 *= -fix1961
-		z4 *= -fix0390
-		z3 += z5
-		z4 += z5
-		b[i+56] = (tmp4 + z1 + z3 + (1 << 14)) >> 15
-		b[i+40] = (tmp5 + z2 + z4 + (1 << 14)) >> 15
-		b[i+24] = (tmp6 + z2 + z3 + (1 << 14)) >> 15
-		b[i+8] = (tmp7 + z1 + z4 + (1 << 14)) >> 15
-	}
+	simdJPEGFDCTLLM(b)
 }
 
 // quantizeJPEGDC 对放大8倍的FDCT直流分量执行无除法精确四舍五入量化并夹紧至[-1024,1023]
@@ -1938,37 +1849,7 @@ func extractRGBABytesMCU420(pix []byte, stride, w, h, mx, my int, full bool, bg 
 	if full {
 		baseX := mx * 4
 		if !bg.enabled {
-			for by := range 8 {
-				row0 := pix[(my+by*2)*stride+baseX : (my+by*2)*stride+baseX+64]
-				row1 := pix[(my+by*2+1)*stride+baseX : (my+by*2+1)*stride+baseX+64]
-				ybRow := (by >> 2) * 2
-				localY0 := (by & 3) * 16
-				localY1 := localY0 + 8
-				cbOff := by * 8
-				for bx := range 8 {
-					o := bx * 8
-					r00, g00, b00 := row0[o], row0[o+1], row0[o+2]
-					r10, g10, b10 := row0[o+4], row0[o+5], row0[o+6]
-					r01, g01, b01 := row1[o], row1[o+1], row1[o+2]
-					r11, g11, b11 := row1[o+4], row1[o+5], row1[o+6]
-					bi := ybRow + (bx >> 2)
-					lx := (bx & 3) * 2
-					yBlocks[bi][localY0+lx] = (jpegYR[r00] + jpegYG[g00] + jpegYB[b00]) >> 16
-					yBlocks[bi][localY0+lx+1] = (jpegYR[r10] + jpegYG[g10] + jpegYB[b10]) >> 16
-					yBlocks[bi][localY1+lx] = (jpegYR[r01] + jpegYG[g01] + jpegYB[b01]) >> 16
-					yBlocks[bi][localY1+lx+1] = (jpegYR[r11] + jpegYG[g11] + jpegYB[b11]) >> 16
-					cbSum := jpegCbR[r00] + jpegCbG[g00] + jpegCbBCrR[b00] +
-						jpegCbR[r10] + jpegCbG[g10] + jpegCbBCrR[b10] +
-						jpegCbR[r01] + jpegCbG[g01] + jpegCbBCrR[b01] +
-						jpegCbR[r11] + jpegCbG[g11] + jpegCbBCrR[b11]
-					crSum := jpegCbBCrR[r00] + jpegCrG[g00] + jpegCrB[b00] +
-						jpegCbBCrR[r10] + jpegCrG[g10] + jpegCrB[b10] +
-						jpegCbBCrR[r01] + jpegCrG[g01] + jpegCrB[b01] +
-						jpegCbBCrR[r11] + jpegCrG[g11] + jpegCrB[b11]
-					cb[cbOff+bx] = clampJPEGChroma((cbSum + (1 << 17)) >> 18)
-					cr[cbOff+bx] = clampJPEGChroma((crSum + (1 << 17)) >> 18)
-				}
-			}
+			simdExtractRGBAMCU420Opaque(pix[my*stride+baseX:], stride, yBlocks, cb, cr)
 			return
 		}
 		for by := range 8 {

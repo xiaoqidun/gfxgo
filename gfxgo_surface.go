@@ -33,8 +33,9 @@ const (
 	PixelAlpha8
 	PixelGray8
 	PixelGray16
-	surfacePoolMaxTotalBytes = 48 << 20
+	surfacePoolMaxTotalBytes = 10 << 20
 	surfacePoolMaxItemBytes  = 36 << 20
+	surfacePoolSmallTiers    = 6
 )
 
 // surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
@@ -58,9 +59,9 @@ var (
 		64 << 20,
 	}
 	surfacePoolTierCaps = [16]int{
-		8, 8, 8, 8,
-		4, 4, 4, 4,
-		2, 2, 2, 2,
+		8, 8, 4, 4,
+		4, 4, 1, 1,
+		1, 1, 1, 1,
 		1, 1, 0, 0,
 	}
 	ycbcrCrToR        [256]int32
@@ -111,9 +112,11 @@ type surfacePoolBucket struct {
 	entries []*pooledBuf
 }
 
-// surfaceBufPool 按细化分档、单桶上限与总字节预算上限复用像素表面缓冲，避免超大画布长期驻留撑高RSS
+// surfaceBufPool 对2MiB及以下常规条带与小缓冲维持10MiB以内强引用热池（满载溢流sync.Pool），大于2MiB的整页大画布交由sync.Pool供GC自动回收
 type surfaceBufPool struct {
-	buckets    [16]surfacePoolBucket
+	buckets    [surfacePoolSmallTiers]surfacePoolBucket
+	overflow   [surfacePoolSmallTiers]sync.Pool
+	large      [16 - surfacePoolSmallTiers]sync.Pool
 	totalBytes atomic.Int64
 }
 
@@ -605,7 +608,7 @@ func surfacePoolTier(size int) (int, int) {
 	return -1, size
 }
 
-// get 从受单桶与总字节上限约束的分档池借出满足所需字节数的底层缓冲切片与幂等归还句柄
+// get 从轻量小块热池或可GC大块sync.Pool借出满足所需字节数的底层缓冲切片与幂等归还句柄
 // 入参: size 所需字节数
 // 返回: []byte 像素切片, *pooledSurfaceBuf 池归还句柄
 func (p *surfaceBufPool) get(size int) ([]byte, *pooledSurfaceBuf) {
@@ -613,24 +616,31 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledSurfaceBuf) {
 	if tier < 0 || surfacePoolTierCaps[tier] == 0 {
 		return make([]byte, size), nil
 	}
-	b := &p.buckets[tier]
-	b.mu.Lock()
 	var pb *pooledBuf
-	if n := len(b.entries); n > 0 {
-		pb = b.entries[n-1]
-		b.entries[n-1] = nil
-		b.entries = b.entries[:n-1]
+	if tier < surfacePoolSmallTiers {
+		b := &p.buckets[tier]
+		b.mu.Lock()
+		if n := len(b.entries); n > 0 {
+			pb = b.entries[n-1]
+			b.entries[n-1] = nil
+			b.entries = b.entries[:n-1]
+		}
+		b.mu.Unlock()
+		if pb != nil {
+			p.totalBytes.Add(-int64(allocCap))
+		} else if v := p.overflow[tier].Get(); v != nil {
+			pb = v.(*pooledBuf)
+		}
+	} else if v := p.large[tier-surfacePoolSmallTiers].Get(); v != nil {
+		pb = v.(*pooledBuf)
 	}
-	b.mu.Unlock()
-	if pb != nil {
-		p.totalBytes.Add(-int64(allocCap))
-	} else {
+	if pb == nil {
 		pb = &pooledBuf{buf: make([]byte, allocCap)}
 	}
 	return pb.buf[:size], &pooledSurfaceBuf{pb: pb, tier: tier}
 }
 
-// put 幂等归还分档缓冲切片至有界池，超出单桶或总字节预算时直接丢弃交由GC回收
+// put 幂等归还分档缓冲切片，2MiB及以下受10MiB总预算强热池与sync.Pool溢流管理，大于2MiB大画布交由sync.Pool供GC回收
 // 入参: h 池归还句柄
 func (p *surfaceBufPool) put(h *pooledSurfaceBuf) {
 	if h == nil || !h.released.CompareAndSwap(false, true) {
@@ -647,9 +657,14 @@ func (p *surfaceBufPool) put(h *pooledSurfaceBuf) {
 	if maxCount == 0 || allocCap > surfacePoolMaxItemBytes {
 		return
 	}
+	if tier >= surfacePoolSmallTiers {
+		p.large[tier-surfacePoolSmallTiers].Put(pb)
+		return
+	}
 	for {
 		cur := p.totalBytes.Load()
 		if cur+allocCap > surfacePoolMaxTotalBytes {
+			p.overflow[tier].Put(pb)
 			return
 		}
 		if p.totalBytes.CompareAndSwap(cur, cur+allocCap) {
@@ -665,6 +680,7 @@ func (p *surfaceBufPool) put(h *pooledSurfaceBuf) {
 	}
 	b.mu.Unlock()
 	p.totalBytes.Add(-allocCap)
+	p.overflow[tier].Put(pb)
 }
 
 // validImagePixBuffer 校验标准库平面图像底层切片与行跨度足以安全覆盖矩形区域
