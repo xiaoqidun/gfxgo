@@ -20,6 +20,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
@@ -33,14 +34,16 @@ const (
 	PixelAlpha8
 	PixelGray8
 	PixelGray16
-	surfacePoolMaxTotalBytes = 10 << 20
-	surfacePoolMaxItemBytes  = 36 << 20
-	surfacePoolSmallTiers    = 6
+	surfacePoolMaxItemBytes = 36 << 20
+	surfacePoolSmallTiers   = 11
 )
 
-// surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
+// surfacePoolMaxTotalBytes、surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存按核自适应热池上限、分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
 var (
-	surfacePoolSizes = [16]int{
+	surfacePoolMaxTotalBytes = surfacePoolDefaultMaxBytes()
+	surfacePoolSizes         = [18]int{
+		16 << 10,
+		32 << 10,
 		64 << 10,
 		128 << 10,
 		256 << 10,
@@ -58,11 +61,12 @@ var (
 		48 << 20,
 		64 << 20,
 	}
-	surfacePoolTierCaps = [16]int{
-		8, 8, 4, 4,
-		4, 4, 1, 1,
-		1, 1, 1, 1,
-		1, 1, 0, 0,
+	surfacePoolTierCaps = [18]int{
+		8, 8, 8, 8,
+		6, 6, 6, 6,
+		6, 6, 6, 2,
+		2, 2, 1, 1,
+		0, 0,
 	}
 	ycbcrCrToR        [256]int32
 	ycbcrCbToG        [256]int32
@@ -86,7 +90,8 @@ type Surface struct {
 	Space    ColorSpace
 	Opaque   bool
 	Data     []byte
-	pooled   *pooledSurfaceBuf
+	pooled   *pooledBuf
+	poolGen  uint64
 }
 
 // packed1BitImage 为支持1-bit打包位图零装箱直读的隐式Interface
@@ -94,16 +99,11 @@ type packed1BitImage interface {
 	Packed1Bit() ([]byte, int, bool)
 }
 
-// pooledBuf 封装池化字节切片指针以消除装箱分配
+// pooledBuf 封装池化字节切片、档位编号与64-bit原子借出代际，彻底消除外层句柄装箱分配与ABA归还风险
 type pooledBuf struct {
-	buf []byte
-}
-
-// pooledSurfaceBuf 持有池化表面底层缓冲与幂等归还标记，支持Surface值拷贝而不产生并发ABA
-type pooledSurfaceBuf struct {
-	pb       *pooledBuf
-	tier     int
-	released atomic.Bool
+	buf  []byte
+	tier int8
+	gen  atomic.Uint64
 }
 
 // surfacePoolBucket 保存单个尺寸档位的互斥有界空闲切片栈
@@ -112,12 +112,18 @@ type surfacePoolBucket struct {
 	entries []*pooledBuf
 }
 
-// surfaceBufPool 对2MiB及以下常规条带与小缓冲维持10MiB以内强引用热池（满载溢流sync.Pool），大于2MiB的整页大画布交由sync.Pool供GC自动回收
+// surfaceBufPool 对6MiB及以下常规条带与小缓冲维持按核自适应强引用热池（满载溢流sync.Pool），大于6MiB的大画布交由sync.Pool供GC自动回收
 type surfaceBufPool struct {
 	buckets    [surfacePoolSmallTiers]surfacePoolBucket
 	overflow   [surfacePoolSmallTiers]sync.Pool
-	large      [16 - surfacePoolSmallTiers]sync.Pool
+	large      [18 - surfacePoolSmallTiers]sync.Pool
 	totalBytes atomic.Int64
+}
+
+// surfacePoolDefaultMaxBytes 按CPU核心数计算强引用热池字节上限(16MiB..64MiB)
+// 返回: int64 强热池总字节上限
+func surfacePoolDefaultMaxBytes() int64 {
+	return min(max(int64(runtime.GOMAXPROCS(0))*(4<<20), 16<<20), 64<<20)
 }
 
 // init 预计算YCbCr到RGB精确整数查找表与1-bit位展开RGBA8查找表
@@ -382,13 +388,15 @@ func (s *Surface) Release() {
 		return
 	}
 	h := s.pooled
+	gen := s.poolGen
 	s.pooled = nil
+	s.poolGen = 0
 	s.Data = nil
 	s.Width = 0
 	s.Height = 0
 	s.Stride = 0
 	s.Opaque = false
-	globalSurfacePool.put(h)
+	globalSurfacePool.put(h, gen)
 }
 
 // Clear 用指定非预乘颜色高速清空整个像素表面并同步更新Opaque元数据
@@ -608,13 +616,13 @@ func surfacePoolTier(size int) (int, int) {
 	return -1, size
 }
 
-// get 从轻量小块热池或可GC大块sync.Pool借出满足所需字节数的底层缓冲切片与幂等归还句柄
+// get 从强热池或可GC大块sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
 // 入参: size 所需字节数
-// 返回: []byte 像素切片, *pooledSurfaceBuf 池归还句柄
-func (p *surfaceBufPool) get(size int) ([]byte, *pooledSurfaceBuf) {
+// 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
+func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 	tier, allocCap := surfacePoolTier(size)
 	if tier < 0 || surfacePoolTierCaps[tier] == 0 {
-		return make([]byte, size), nil
+		return make([]byte, size), nil, 0
 	}
 	var pb *pooledBuf
 	if tier < surfacePoolSmallTiers {
@@ -635,21 +643,21 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledSurfaceBuf) {
 		pb = v.(*pooledBuf)
 	}
 	if pb == nil {
-		pb = &pooledBuf{buf: make([]byte, allocCap)}
+		pb = &pooledBuf{buf: make([]byte, allocCap), tier: int8(tier)}
+	} else {
+		pb.tier = int8(tier)
 	}
-	return pb.buf[:size], &pooledSurfaceBuf{pb: pb, tier: tier}
+	return pb.buf[:size], pb, pb.gen.Add(1)
 }
 
-// put 幂等归还分档缓冲切片，2MiB及以下受10MiB总预算强热池与sync.Pool溢流管理，大于2MiB大画布交由sync.Pool供GC回收
-// 入参: h 池归还句柄
-func (p *surfaceBufPool) put(h *pooledSurfaceBuf) {
-	if h == nil || !h.released.CompareAndSwap(false, true) {
+// put 凭借出代际CAS原子幂等归还分档缓冲切片，6MiB及以下受按核自适应强热池与sync.Pool溢流管理，大于6MiB交由sync.Pool供GC回收
+// 入参: pb 池归还句柄, expected 借出时的奇数代际
+func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
+	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {
 		return
 	}
-	pb := h.pb
-	tier := h.tier
-	h.pb = nil
-	if pb == nil || len(pb.buf) == 0 || tier < 0 || tier >= len(surfacePoolTierCaps) {
+	tier := int(pb.tier)
+	if len(pb.buf) == 0 || tier < 0 || tier >= len(surfacePoolTierCaps) {
 		return
 	}
 	maxCount := surfacePoolTierCaps[tier]
@@ -733,7 +741,7 @@ func acquireSurfaceRaw(w, h int, format PixelFormat, space ColorSpace) (*Surface
 	if err != nil {
 		return nil, err
 	}
-	data, handle := globalSurfacePool.get(total)
+	data, handle, gen := globalSurfacePool.get(total)
 	return &Surface{
 		ID:       allocResourceID(),
 		Width:    w,
@@ -745,6 +753,7 @@ func acquireSurfaceRaw(w, h int, format PixelFormat, space ColorSpace) (*Surface
 		Opaque:   format == PixelGray8 || format == PixelGray16,
 		Data:     data,
 		pooled:   handle,
+		poolGen:  gen,
 	}, nil
 }
 
@@ -884,36 +893,19 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w, h) {
 			return nil, ErrInvalid
 		}
-		s, err := alloc(PixelRGBA8Premul)
+		s, err := alloc(PixelGray8)
 		if err != nil {
 			return nil, err
 		}
 		for y := range h {
-			if y&31 == 0 {
+			if y&63 == 0 {
 				if err := ctx.Err(); err != nil {
 					s.Release()
 					return nil, err
 				}
 			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
-			sRow := src.Pix[sOff : sOff+w]
-			dRow := s.Data[y*s.Stride : y*s.Stride+w*4]
-			x, do := 0, 0
-			for ; x+4 <= w; x += 4 {
-				v0, v1, v2, v3 := uint32(sRow[x]), uint32(sRow[x+1]), uint32(sRow[x+2]), uint32(sRow[x+3])
-				p0 := v0*0x010101 | 0xFF000000
-				p1 := v1*0x010101 | 0xFF000000
-				p2 := v2*0x010101 | 0xFF000000
-				p3 := v3*0x010101 | 0xFF000000
-				binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
-				binary.LittleEndian.PutUint64(dRow[do+8:], uint64(p2)|uint64(p3)<<32)
-				do += 16
-			}
-			for ; x < w; x++ {
-				v := uint32(sRow[x])
-				binary.LittleEndian.PutUint32(dRow[do:], v*0x010101|0xFF000000)
-				do += 4
-			}
+			copy(s.Data[y*s.Stride:y*s.Stride+w], src.Pix[sOff:sOff+w])
 		}
 		s.Opaque = true
 		return s, nil
@@ -1260,32 +1252,9 @@ func convertYCbCrRow42x(yRow, cbRow, crRow, dRow []byte, w int, oddStart bool) {
 	if pairs > 0 {
 		cbSub := cbRow[ci : ci+pairs]
 		crSub := crRow[ci : ci+pairs]
-		_ = cbSub[pairs-1]
-		_ = crSub[pairs-1]
-		pi := 0
-		for ; pi+2 <= pairs; pi += 2 {
-			cb0, cr0 := cbSub[pi], crSub[pi]
-			crR0, cbcrG0, cbB0 := crRTab[cr0], cbGTab[cb0]+crGTab[cr0], cbBTab[cb0]
-			p0 := ycbcrPixelPack(yRow[x], crR0, cbcrG0, cbB0)
-			p1 := ycbcrPixelPack(yRow[x+1], crR0, cbcrG0, cbB0)
-			cb1, cr1 := cbSub[pi+1], crSub[pi+1]
-			crR1, cbcrG1, cbB1 := crRTab[cr1], cbGTab[cb1]+crGTab[cr1], cbBTab[cb1]
-			p2 := ycbcrPixelPack(yRow[x+2], crR1, cbcrG1, cbB1)
-			p3 := ycbcrPixelPack(yRow[x+3], crR1, cbcrG1, cbB1)
-			binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
-			binary.LittleEndian.PutUint64(dRow[do+8:], uint64(p2)|uint64(p3)<<32)
-			x += 4
-			do += 16
-		}
-		for ; pi < pairs; pi++ {
-			cb, cr := cbSub[pi], crSub[pi]
-			crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
-			p0 := ycbcrPixelPack(yRow[x], crR, cbcrG, cbB)
-			p1 := ycbcrPixelPack(yRow[x+1], crR, cbcrG, cbB)
-			binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
-			x += 2
-			do += 8
-		}
+		simdYCbCr42xRowToRGBA(dRow[do:do+pairs*8], yRow[x:x+pairs*2], cbSub, crSub, pairs)
+		x += pairs * 2
+		do += pairs * 8
 		ci += pairs
 	}
 	if x < w {
@@ -1317,20 +1286,9 @@ func convertYCbCrDualRow420(yRow0, yRow1, cbRow, crRow, dRow0, dRow1 []byte, w i
 	if pairs > 0 {
 		cbSub := cbRow[ci : ci+pairs]
 		crSub := crRow[ci : ci+pairs]
-		_ = cbSub[pairs-1]
-		_ = crSub[pairs-1]
-		for pi := range pairs {
-			cb, cr := cbSub[pi], crSub[pi]
-			crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
-			p00 := ycbcrPixelPack(yRow0[x], crR, cbcrG, cbB)
-			p01 := ycbcrPixelPack(yRow0[x+1], crR, cbcrG, cbB)
-			p10 := ycbcrPixelPack(yRow1[x], crR, cbcrG, cbB)
-			p11 := ycbcrPixelPack(yRow1[x+1], crR, cbcrG, cbB)
-			binary.LittleEndian.PutUint64(dRow0[do:], uint64(p00)|uint64(p01)<<32)
-			binary.LittleEndian.PutUint64(dRow1[do:], uint64(p10)|uint64(p11)<<32)
-			x += 2
-			do += 8
-		}
+		simdYCbCr420DualRowToRGBA(dRow0[do:do+pairs*8], dRow1[do:do+pairs*8], yRow0[x:x+pairs*2], yRow1[x:x+pairs*2], cbSub, crSub, pairs)
+		x += pairs * 2
+		do += pairs * 8
 		ci += pairs
 	}
 	if x < w {
@@ -1419,29 +1377,7 @@ func convertYCbCrToSurface(ctx context.Context, src *image.YCbCr, b image.Rectan
 			cbRow := src.Cb[cBase : cBase+w]
 			crRow := src.Cr[cBase : cBase+w]
 			dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
-			_ = yRow[w-1]
-			_ = cbRow[w-1]
-			_ = crRow[w-1]
-			_ = dRow[w*4-1]
-			x, do := 0, 0
-			for ; x+4 <= w; x += 4 {
-				cb0, cr0 := cbRow[x], crRow[x]
-				cb1, cr1 := cbRow[x+1], crRow[x+1]
-				cb2, cr2 := cbRow[x+2], crRow[x+2]
-				cb3, cr3 := cbRow[x+3], crRow[x+3]
-				p0 := ycbcrPixelPack(yRow[x], crRTab[cr0], cbGTab[cb0]+crGTab[cr0], cbBTab[cb0])
-				p1 := ycbcrPixelPack(yRow[x+1], crRTab[cr1], cbGTab[cb1]+crGTab[cr1], cbBTab[cb1])
-				p2 := ycbcrPixelPack(yRow[x+2], crRTab[cr2], cbGTab[cb2]+crGTab[cr2], cbBTab[cb2])
-				p3 := ycbcrPixelPack(yRow[x+3], crRTab[cr3], cbGTab[cb3]+crGTab[cr3], cbBTab[cb3])
-				binary.LittleEndian.PutUint64(dRow[do:], uint64(p0)|uint64(p1)<<32)
-				binary.LittleEndian.PutUint64(dRow[do+8:], uint64(p2)|uint64(p3)<<32)
-				do += 16
-			}
-			for ; x < w; x++ {
-				cb, cr := cbRow[x], crRow[x]
-				binary.LittleEndian.PutUint32(dRow[do:], ycbcrPixelPack(yRow[x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
-				do += 4
-			}
+			simdYCbCr444RowToRGBA(dRow, yRow, cbRow, crRow, w)
 		}
 		return nil
 	}

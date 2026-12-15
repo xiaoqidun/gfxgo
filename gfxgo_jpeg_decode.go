@@ -224,7 +224,7 @@ func DecodeJPEGToSurfacePooledContext(ctx context.Context, data []byte, opts JPE
 	return decodeJPEGToSurfaceInternal(ctx, data, opts, true)
 }
 
-// decodeJPEGToSurfaceInternal 执行JPEG直解至普通或池化不透明PixelRGBA8Premul表面的公共实现
+// decodeJPEGToSurfaceInternal 执行JPEG直解至普通或池化不透明表面的公共实现（单分量灰度直出PixelGray8，其余直出PixelRGBA8Premul）
 // 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项, pooled 是否使用分档缓冲池分配
 // 返回: *Surface 像素表面, error 解码或取消错误
 func decodeJPEGToSurfaceInternal(ctx context.Context, data []byte, opts JPEGDecodeOptions, pooled bool) (*Surface, error) {
@@ -239,19 +239,24 @@ func decodeJPEGToSurfaceInternal(ctx context.Context, data []byte, opts JPEGDeco
 	}
 	frame := acquireJPEGDecFrame()
 	if parseJPEGBaselineHeader(data, frame) {
+		outGray := frame.nComp == 1
+		fmt := PixelRGBA8Premul
+		if outGray {
+			fmt = PixelGray8
+		}
 		var surf *Surface
 		var err error
 		if pooled {
-			surf, err = acquireSurfaceRaw(frame.width, frame.height, PixelRGBA8Premul, SRGB())
+			surf, err = acquireSurfaceRaw(frame.width, frame.height, fmt, SRGB())
 		} else {
-			surf, err = NewSurface(frame.width, frame.height, PixelRGBA8Premul, SRGB())
+			surf, err = NewSurface(frame.width, frame.height, fmt, SRGB())
 		}
 		if err != nil {
 			releaseJPEGDecFrame(frame)
 			return nil, err
 		}
 		surf.Opaque = true
-		decOK, cerr := decodeJPEGBaselinePixels(ctx, data, frame, surf.Data, surf.Stride, false, opts.Workers)
+		decOK, cerr := decodeJPEGBaselinePixels(ctx, data, frame, surf.Data, surf.Stride, outGray, opts.Workers)
 		releaseJPEGDecFrame(frame)
 		if cerr != nil {
 			surf.Release()

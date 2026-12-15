@@ -21,6 +21,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -39,7 +40,7 @@ const (
 	opFlagGradOpaque    = uint8(1 << 5)
 )
 
-// whiteRowTemplate、tileRGBAPool、tileAlphaPool、tileFloatPool、tileWorkspacePool与defaultEngine分别保存全白瓦片行模板、缓冲池与默认CPU引擎
+// whiteRowTemplate、tileRGBAPool、tileAlphaPool、tileFloatPool、tileWorkspacePool、renderFramePool与defaultEngine分别保存全白瓦片行模板、缓冲池与默认CPU引擎
 var (
 	whiteRowTemplate [512]byte
 	tileRGBAPool     = sync.Pool{
@@ -65,6 +66,11 @@ var (
 				alphaFree:  make([]*tileAlphaBuf, 0, 2),
 				floatFree:  make([]*tileFloatBuf, 0, 2),
 			}
+		},
+	}
+	renderFramePool = sync.Pool{
+		New: func() any {
+			return new(preparedRenderFrame)
 		},
 	}
 	defaultEngine Engine = CPUEngine{}
@@ -138,37 +144,46 @@ type compiledImageData struct {
 	opacity   float32
 }
 
-// compiledLayerData 保存opPushLayer命令的图层规格、变换矩阵、包围盒、软蒙版LUT与帧级预展平裁剪边表
+// compiledLayerData 保存opPushLayer命令的图层规格、变换矩阵、包围盒、软蒙版LUT、帧级预计算裁剪框与预展平裁剪边表
 type compiledLayerData struct {
-	layer    LayerSpec
-	matrix   Matrix
-	bounds   Rect
-	maskLUT  *[256]uint8
-	clipFlat *compiledFlatPath
+	layer        LayerSpec
+	matrix       Matrix
+	bounds       Rect
+	maskLUT      *[256]uint8
+	clipFlat     *compiledFlatPath
+	layerBounds  image.Rectangle
+	clipBounds   image.Rectangle
+	clipAxisRect image.Rectangle
+	hasClipAxis  bool
 }
 
 // glyphTileIndex 保存单调或局域化字形运行的按瓦片步长切片范围索引，实现单瓦片O(1)子切片裁剪
 type glyphTileIndex struct {
+	minBucket int32
+	off       int32
+	count     int32
 	vertical  bool
-	minBucket int
-	start     []int32
-	end       []int32
 }
 
-// compiledGlyphData 保存opDrawGlyphRun命令的已缓存字形序列、包围盒与可选瓦片切片索引
+// compiledGlyphData 保存opDrawGlyphRun命令在扁平Arena中的字形切片区间、包围盒与可选瓦片索引下标
 type compiledGlyphData struct {
-	bounds    Rect
-	glyphs    []compiledGlyph
-	tileIndex *glyphTileIndex
+	bounds     Rect
+	glyphStart int32
+	glyphEnd   int32
+	tileIdx    int32
 }
 
-// compiledOpArena 以SoA形式存放整帧命令冷数据，配合64字节热头提升Tile Binning与遍历缓存命中率
+// compiledOpArena 以SoA形式存放整帧命令冷数据与扁平字形Arena，配合64字节热头提升Tile Binning与遍历缓存命中率
 type compiledOpArena struct {
-	paths  []compiledPathData
-	paints []compiledPaintData
-	images []compiledImageData
-	layers []compiledLayerData
-	glyphs []compiledGlyphData
+	paths          []compiledPathData
+	paints         []compiledPaintData
+	images         []compiledImageData
+	layers         []compiledLayerData
+	glyphs         []compiledGlyphData
+	glyphPool      []compiledGlyph
+	glyphTileIdx   []glyphTileIndex
+	glyphTileStart []int32
+	glyphTileEnd   []int32
 }
 
 // glyphL1Entry 保存Worker本地64槽无锁直映字形缓存条目
@@ -253,7 +268,7 @@ type softMaskCacheEntry struct {
 	valid    bool
 }
 
-// tileWorkspace 为单个渲染Worker持久复用解析光栅器、图层栈、离屏/掩码/float32缓冲、64槽无锁L1字形缓存与8槽软蒙版LRU
+// tileWorkspace 为单个渲染Worker持久复用解析光栅器、图层栈、离屏/掩码/float32缓冲、64槽无锁L1字形缓存与带脏位图的8槽软蒙版LRU
 type tileWorkspace struct {
 	ras         *analyticRasterizer
 	layerStack  []tileLayerState
@@ -264,6 +279,7 @@ type tileWorkspace struct {
 	glyphRawBuf []byte
 	maskCache   [softMaskLRUCap]softMaskCacheEntry
 	maskStamp   uint32
+	maskUsed    uint8
 }
 
 // tileLayerState 保存瓦片渲染执行时的单层裁剪与离屏合成状态
@@ -294,7 +310,19 @@ type tileLayerState struct {
 	skipped         bool
 }
 
-// preparedRenderFrame 保存帧级编译后的紧凑命令热头、SoA冷数据仓库、静态灰阶证明、滤镜标记、瓦片分桶与背景编码
+// flatCompileJob 保存待并发帧级展平的跨瓦片填充路径或图层裁剪路径任务
+type flatCompileJob struct {
+	idx     int32
+	isLayer bool
+}
+
+// binTopItem 保存Tile Binning阶段的顶层图元或顶层图层命令区间与瓦片包围盒
+type binTopItem struct {
+	start, end         int
+	tx0, ty0, tx1, ty1 int
+}
+
+// preparedRenderFrame 保存帧级编译后的紧凑命令热头、SoA冷数据仓库、静态灰阶证明、滤镜标记、池化瓦片分桶与背景编码
 type preparedRenderFrame struct {
 	ops             []compiledOp
 	arena           compiledOpArena
@@ -303,7 +331,13 @@ type preparedRenderFrame struct {
 	cols            int
 	rows            int
 	bins            [][]tileOpSpan
+	flatBins        []tileOpSpan
 	coverStart      []int
+	binCounts       []int
+	binItems        []binTopItem
+	strokeJobs      []strokeCompileJob
+	flatJobs        []flatCompileJob
+	tileIndices     []int
 	hasBg           bool
 	bgEncoded       Color
 }
@@ -433,44 +467,64 @@ func RenderBands(ctx context.Context, scene *Scene, width, height int, opts Rend
 		return err
 	}
 	defer frame.release()
-	return renderBandsPrepared(b, &frame, region, space, bandH, opts, onBand)
+	return renderBandsPrepared(b, frame, region, space, bandH, nil, opts, false, onBand)
 }
 
-// renderBandsPrepared 复用已编译帧数据按定高条带流式渲染，多条带多核场景帧级单次启动持久化Worker池领任务
-// 入参: b 预算跟踪器, frame 已编译帧数据, region 渲染视口, space 目标色彩空间, bandH 对齐后的条带高度, opts 渲染选项, onBand 条带回调
+// renderBandsPrepared 复用已编译帧数据按定高或自适应条带流式渲染，owned为true时每条带独立移交池化Surface所有权以消除外部拷贝
+// 入参: b 预算跟踪器, frame 已编译帧数据, region 渲染视口, space 目标色彩空间, bandH 默认对齐条带高度, nextBandH 可选动态条带高度回调, opts 渲染选项, owned 是否向onBand移交独立池化Surface所有权, onBand 条带回调
 // 返回: error 渲染、回调或取消错误
-func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rectangle, space ColorSpace, bandH int, opts RenderOptions, onBand func(bandRect image.Rectangle, band *Surface) error) error {
+func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rectangle, space ColorSpace, bandH int, nextBandH func() int, opts RenderOptions, owned bool, onBand func(bandRect image.Rectangle, band *Surface) error) error {
 	frameOpaque := frameIsOpaque(frame, region, PixelRGBA8Premul, space, opts.HDRPeakNits)
 	if len(frame.ops) == 0 {
-		band, berr := acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
-		if berr != nil {
-			return berr
+		var shared *Surface
+		if !owned {
+			var berr error
+			shared, berr = acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
+			if berr != nil {
+				return berr
+			}
+			defer shared.Release()
 		}
-		defer band.Release()
-		for y0 := region.Min.Y; y0 < region.Max.Y; y0 += bandH {
+		for y0 := region.Min.Y; y0 < region.Max.Y; {
 			if err := b.checkContext(); err != nil {
 				return err
 			}
-			y1 := min(y0+bandH, region.Max.Y)
+			stepH := bandH
+			if nextBandH != nil {
+				stepH = nextBandH()
+			}
+			y1 := min(y0+stepH, region.Max.Y)
 			curH := y1 - y0
-			curBand := Surface{
-				Width:    region.Dx(),
-				Height:   curH,
-				Stride:   band.Stride,
-				Channels: 4,
-				Format:   PixelRGBA8Premul,
-				Space:    space,
-				Opaque:   frameOpaque,
-				Data:     band.Data[:curH*band.Stride],
+			var curBand *Surface
+			if owned {
+				var berr error
+				curBand, berr = acquireSurfaceRaw(region.Dx(), curH, PixelRGBA8Premul, space)
+				if berr != nil {
+					return berr
+				}
+				curBand.Opaque = frameOpaque
+			} else {
+				cb := Surface{
+					Width:    region.Dx(),
+					Height:   curH,
+					Stride:   shared.Stride,
+					Channels: 4,
+					Format:   PixelRGBA8Premul,
+					Space:    space,
+					Opaque:   frameOpaque,
+					Data:     shared.Data[:curH*shared.Stride],
+				}
+				curBand = &cb
 			}
 			if frame.hasBg {
 				curBand.Clear(frame.bgEncoded)
 			} else {
 				clear(curBand.Data)
 			}
-			if err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), &curBand); err != nil {
+			if err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), curBand); err != nil {
 				return err
 			}
+			y0 = y1
 		}
 		return nil
 	}
@@ -491,39 +545,64 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		if err != nil {
 			return err
 		}
-		for y0 := region.Min.Y; y0 < region.Max.Y; y0 += bandH {
+		for y0 := region.Min.Y; y0 < region.Max.Y; {
 			if err := b.checkContext(); err != nil {
 				return err
 			}
-			y1 := min(y0+bandH, region.Max.Y)
+			stepH := bandH
+			if nextBandH != nil {
+				stepH = nextBandH()
+			}
+			y1 := min(y0+stepH, region.Max.Y)
 			curH := y1 - y0
 			off := (y0 - region.Min.Y) * full.Stride
-			curBand := Surface{
-				Width:    region.Dx(),
-				Height:   curH,
-				Stride:   full.Stride,
-				Channels: 4,
-				Format:   PixelRGBA8Premul,
-				Space:    space,
-				Opaque:   frameOpaque,
-				Data:     full.Data[off : off+curH*full.Stride],
+			var curBand *Surface
+			if owned {
+				var berr error
+				curBand, berr = acquireSurfaceRaw(region.Dx(), curH, PixelRGBA8Premul, space)
+				if berr != nil {
+					return berr
+				}
+				curBand.Opaque = frameOpaque
+				copy(curBand.Data, full.Data[off:off+curH*full.Stride])
+			} else {
+				cb := Surface{
+					Width:    region.Dx(),
+					Height:   curH,
+					Stride:   full.Stride,
+					Channels: 4,
+					Format:   PixelRGBA8Premul,
+					Space:    space,
+					Opaque:   frameOpaque,
+					Data:     full.Data[off : off+curH*full.Stride],
+				}
+				curBand = &cb
 			}
-			if err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), &curBand); err != nil {
+			if err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), curBand); err != nil {
 				return err
 			}
+			y0 = y1
 		}
 		return nil
 	}
-	band, berr := acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
-	if berr != nil {
-		return berr
+	var shared *Surface
+	if !owned {
+		var berr error
+		shared, berr = acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
+		if berr != nil {
+			return berr
+		}
+		defer shared.Release()
 	}
-	defer band.Release()
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
 	bandTileRows := max(bandH/tileSize, 1)
+	maxTileRows := bandTileRows
+	if nextBandH != nil {
+		maxTileRows = max(maxTileRows, 6)
+	}
 	cols := frame.cols
 	execTile := func(ws *tileWorkspace, curBand *Surface, bandOrigin image.Point, ti int) error {
 		tx, ty := ti%cols, ti/cols
@@ -541,39 +620,58 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		}
 		return renderTile(b, ws, frame.ops, &frame.arena, frame.bins[ti], curBand, bandOrigin, tileRect, ty, opts)
 	}
-	poolWorkers := min(workers, bandTileRows*cols)
+	poolWorkers := min(workers, maxTileRows*cols)
 	if poolWorkers <= 1 {
 		ws := acquireTileWorkspace()
 		defer releaseTileWorkspace(ws)
-		for ty0 := 0; ty0 < frame.rows; ty0 += bandTileRows {
+		for ty0 := 0; ty0 < frame.rows; {
 			if err := b.checkContext(); err != nil {
 				return err
 			}
-			ty1 := min(ty0+bandTileRows, frame.rows)
+			curTileRows := bandTileRows
+			if nextBandH != nil {
+				curTileRows = max(nextBandH()/tileSize, 1)
+			}
+			ty1 := min(ty0+curTileRows, frame.rows)
 			bandY0 := region.Min.Y + ty0*tileSize
 			bandY1 := min(region.Min.Y+ty1*tileSize, region.Max.Y)
 			curH := bandY1 - bandY0
 			bandRect := image.Rect(region.Min.X, bandY0, region.Max.X, bandY1)
-			curBand := Surface{
-				Width:    region.Dx(),
-				Height:   curH,
-				Stride:   band.Stride,
-				Channels: 4,
-				Format:   PixelRGBA8Premul,
-				Space:    space,
-				Opaque:   frameOpaque,
-				Data:     band.Data[:curH*band.Stride],
+			var curBand *Surface
+			if owned {
+				var berr error
+				curBand, berr = acquireSurfaceRaw(region.Dx(), curH, PixelRGBA8Premul, space)
+				if berr != nil {
+					return berr
+				}
+				curBand.Opaque = frameOpaque
+			} else {
+				cb := Surface{
+					Width:    region.Dx(),
+					Height:   curH,
+					Stride:   shared.Stride,
+					Channels: 4,
+					Format:   PixelRGBA8Premul,
+					Space:    space,
+					Opaque:   frameOpaque,
+					Data:     shared.Data[:curH*shared.Stride],
+				}
+				curBand = &cb
 			}
 			tileStart := ty0 * cols
 			bandTiles := (ty1 - ty0) * cols
 			for k := range bandTiles {
-				if err := execTile(ws, &curBand, bandRect.Min, tileStart+k); err != nil {
+				if err := execTile(ws, curBand, bandRect.Min, tileStart+k); err != nil {
+					if owned {
+						curBand.Release()
+					}
 					return err
 				}
 			}
-			if err := onBand(bandRect, &curBand); err != nil {
+			if err := onBand(bandRect, curBand); err != nil {
 				return err
 			}
+			ty0 = ty1
 		}
 		return nil
 	}
@@ -605,29 +703,44 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		poolWG.Wait()
 	}()
 	var batch bandBatch
-	for ty0 := 0; ty0 < frame.rows; ty0 += bandTileRows {
+	for ty0 := 0; ty0 < frame.rows; {
 		if err := b.checkContext(); err != nil {
 			return err
 		}
-		ty1 := min(ty0+bandTileRows, frame.rows)
+		curTileRows := bandTileRows
+		if nextBandH != nil {
+			curTileRows = max(nextBandH()/tileSize, 1)
+		}
+		ty1 := min(ty0+curTileRows, frame.rows)
 		bandY0 := region.Min.Y + ty0*tileSize
 		bandY1 := min(region.Min.Y+ty1*tileSize, region.Max.Y)
 		curH := bandY1 - bandY0
 		bandRect := image.Rect(region.Min.X, bandY0, region.Max.X, bandY1)
-		curBand := Surface{
-			Width:    region.Dx(),
-			Height:   curH,
-			Stride:   band.Stride,
-			Channels: 4,
-			Format:   PixelRGBA8Premul,
-			Space:    space,
-			Opaque:   frameOpaque,
-			Data:     band.Data[:curH*band.Stride],
+		var curBand *Surface
+		if owned {
+			var berr error
+			curBand, berr = acquireSurfaceRaw(region.Dx(), curH, PixelRGBA8Premul, space)
+			if berr != nil {
+				return berr
+			}
+			curBand.Opaque = frameOpaque
+		} else {
+			cb := Surface{
+				Width:    region.Dx(),
+				Height:   curH,
+				Stride:   shared.Stride,
+				Channels: 4,
+				Format:   PixelRGBA8Premul,
+				Space:    space,
+				Opaque:   frameOpaque,
+				Data:     shared.Data[:curH*shared.Stride],
+			}
+			curBand = &cb
 		}
 		tileStart := ty0 * cols
 		bandTiles := (ty1 - ty0) * cols
 		active := min(poolWorkers, bandTiles)
-		batch.curBand = &curBand
+		batch.curBand = curBand
 		batch.bandRect = bandRect
 		batch.tileStart = tileStart
 		batch.bandTiles = bandTiles
@@ -640,19 +753,26 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		}
 		batch.wg.Wait()
 		if batch.firstErr != nil {
+			if owned {
+				curBand.Release()
+			}
 			return batch.firstErr
 		}
 		if err := b.checkContext(); err != nil {
+			if owned {
+				curBand.Release()
+			}
 			return err
 		}
-		if err := onBand(bandRect, &curBand); err != nil {
+		if err := onBand(bandRect, curBand); err != nil {
 			return err
 		}
+		ty0 = ty1
 	}
 	return nil
 }
 
-// RenderPNGContext 通过定高条带流式渲染、O(ops)静态灰阶证明与32KB Preset Window并行分带输出标准无损PNG
+// RenderPNGContext 通过大带零拷贝流式渲染、增量无损色深/调色板探测与复用前带已滤波窗口输出标准无损PNG
 // 入参: ctx 取消Context, w 目标输出流, scene 不可变场景, width 输出宽度, height 输出高度, renderOpts 渲染选项, pngOpts PNG编码选项
 // 返回: error 渲染、编码、写入或取消错误
 func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, height int, renderOpts RenderOptions, pngOpts PNGEncodeOptions) error {
@@ -686,7 +806,7 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 	}
 	defer frame.release()
 	outW, outH := region.Dx(), region.Dy()
-	opaque := pngOpts.KnownOpaque || frameIsOpaque(&frame, region, PixelRGBA8Premul, space, renderOpts.HDRPeakNits)
+	opaque := pngOpts.KnownOpaque || frameIsOpaque(frame, region, PixelRGBA8Premul, space, renderOpts.HDRPeakNits)
 	isGray := frame.isGray
 	pngWorkers := pngOpts.Workers
 	if pngWorkers <= 0 {
@@ -698,229 +818,277 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 			pngWorkers = min(8, runtime.GOMAXPROCS(0))
 		}
 	}
+	srcRowBytes := outW * 4
+	totalPageBytes := int64(outH) * int64(srcRowBytes)
+	const pngFullProbeMaxBytes = 4 << 20
+	const pngHotPoolMaxBandBytes = 6 << 20
 	bandH := renderOpts.BandHeight
-	if pngWorkers <= 1 {
-		if bandH <= 0 {
-			bandH = defaultBandHeight(outW, outH, 1)
-		} else {
-			bandH = ((bandH + tileSize - 1) / tileSize) * tileSize
-			if bandH > outH {
-				bandH = outH
-			}
-		}
-		enc, eerr := NewPNGStreamEncoder(w, PNGStreamOptions{
-			Width:            outW,
-			Height:           outH,
-			Opaque:           opaque,
-			Gray:             isGray,
-			CompressionLevel: pngOpts.CompressionLevel,
-			TextChunks:       pngOpts.TextChunks,
-			Encoder:          pngOpts.Encoder,
-		})
-		if eerr != nil {
-			return eerr
-		}
-		if err := renderBandsPrepared(b, &frame, region, space, bandH, renderOpts, func(_ image.Rectangle, band *Surface) error {
-			return enc.WriteSurfaceBand(ctx, band)
-		}); err != nil {
-			_ = enc.Close()
-			return err
-		}
-		return enc.Close()
-	}
-	if bandH <= 0 {
-		bandH = defaultBandHeight(outW, outH, pngWorkers)
+	var probeBandH int
+	adaptiveLarge := false
+	if bandH > 0 {
+		bandH = min(((bandH+tileSize-1)/tileSize)*tileSize, outH)
+	} else if totalPageBytes > pngFullProbeMaxBytes {
+		maxStreamH := max(tileSize, (pngFullProbeMaxBytes/srcRowBytes/tileSize)*tileSize)
+		bandH = min(outH, min(tileSize*2, maxStreamH))
+		maxProbeH := max(tileSize, (pngHotPoolMaxBandBytes/srcRowBytes/tileSize)*tileSize)
+		probeBandH = min(outH, min(tileSize*6, maxProbeH))
+		adaptiveLarge = probeBandH > bandH
+	} else if pngWorkers <= 1 || outH <= 768 {
+		pngWorkers = 1
+		bandH = outH
 	} else {
-		bandH = ((bandH + tileSize - 1) / tileSize) * tileSize
-		if bandH > outH {
+		targetBands := min(pngWorkers, max(2, (outH+319)/640))
+		ideal := (((outH+targetBands-1)/targetBands + tileSize - 1) / tileSize) * tileSize
+		bandH = min(max(ideal, 640), 1024)
+		if bandH >= outH {
 			bandH = outH
+			pngWorkers = 1
 		}
 	}
 	numBands := (outH + bandH - 1) / bandH
 	if pngWorkers > numBands {
 		pngWorkers = numBands
 	}
-	if pngWorkers <= 1 {
-		enc, eerr := NewPNGStreamEncoder(w, PNGStreamOptions{
-			Width:            outW,
-			Height:           outH,
-			Opaque:           opaque,
-			Gray:             isGray,
-			CompressionLevel: pngOpts.CompressionLevel,
-			TextChunks:       pngOpts.TextChunks,
-			Encoder:          pngOpts.Encoder,
-		})
-		if eerr != nil {
-			return eerr
-		}
-		if err := renderBandsPrepared(b, &frame, region, space, bandH, renderOpts, func(_ image.Rectangle, band *Surface) error {
-			return enc.WriteSurfaceBand(ctx, band)
-		}); err != nil {
-			_ = enc.Close()
-			return err
-		}
-		return enc.Close()
+	probeBudget := int64(40 << 20)
+	if b.limits.MaxMemoryBytes > 0 {
+		probeBudget = min(probeBudget, b.limits.MaxMemoryBytes/2)
 	}
-	var colorType byte
-	var bpp int
-	switch {
-	case isGray && opaque:
-		colorType, bpp = 0, 1
-	case isGray:
-		colorType, bpp = 4, 2
-	case opaque:
-		colorType, bpp = 2, 3
-	default:
-		colorType, bpp = 6, 4
+	probing := probeBudget >= int64(bandH)*int64(srcRowBytes)
+	var scanner pngStreamScanner
+	if probing {
+		scanner.init(true, opaque)
 	}
+	var probedBands []*Surface
+	var probedSame [][]bool
+	var sameSlab []bool
+	var sameOff int
+	var prevProbeTail []byte
+	var probedBytes int64
+	if probing {
+		sameSlab = make([]bool, outH)
+	}
+	defer func() {
+		for _, pb := range probedBands {
+			pb.Release()
+		}
+	}()
 	level := normalizePNGLevel(pngOpts.CompressionLevel)
-	if err := writePNGSignatureAndIHDR(w, outW, outH, 8, colorType, pngOpts.TextChunks); err != nil {
-		return err
-	}
-	iw := acquirePNGIDATWriter(w)
-	defer releasePNGIDATWriter(iw)
-	zlibHdr := pngZlibHeader(level)
-	if _, err := iw.Write(zlibHdr[:]); err != nil {
-		return err
-	}
-	srcRowBytes := outW * 4
-	rowLen := outW * bpp
-	warmTargetRows := min(max(1, (32768+rowLen)/(rowLen+1)), 256)
-	keepCap := warmTargetRows + 1
-	maxInflight := min(pngWorkers, min(8, max(4, (12<<20)/max(1, bandH*srcRowBytes))))
-	type pngBandSlot struct {
-		pix *[]byte
-	}
+	var streamEnc *PNGStreamEncoder
+	var iw *pngIDATWriter
+	var streamScan pngScanResult
 	type pngBandResult struct {
 		state  *pngStripeState
-		slot   *pngBandSlot
 		adler  uint32
 		rawLen int64
 		err    error
 	}
-	freeSlots := make(chan *pngBandSlot, maxInflight)
-	for range maxInflight {
-		freeSlots <- &pngBandSlot{}
-	}
-	defer func() {
-		close(freeSlots)
-		for s := range freeSlots {
-			pngOpts.Encoder.releaseBandPix(s.pix)
-		}
-	}()
-	ordered := make(chan (<-chan pngBandResult), maxInflight)
-	pipeCtx, cancel := context.WithCancel(ctx)
-	pipeBudget := newBudget(pipeCtx, renderOpts.Limits)
+	var ordered chan (<-chan pngBandResult)
+	var inflightSem chan struct{}
+	var pipeCtx context.Context
+	var cancel context.CancelFunc
 	var combinedAdler uint32
 	var writeErr error
 	var encWG sync.WaitGroup
-	consumerDone := make(chan struct{})
-	go func() {
-		defer close(consumerDone)
-		first := true
-		for ch := range ordered {
-			res := <-ch
-			if writeErr == nil {
-				if res.err != nil {
-					writeErr = res.err
-					cancel()
-				} else if _, err := iw.Write(res.state.buf.Bytes()); err != nil {
-					writeErr = err
-					cancel()
-				} else if first {
-					combinedAdler = res.adler
-					first = false
-				} else {
-					combinedAdler = pngAdler32Combine(combinedAdler, res.adler, res.rawLen)
-				}
-			}
-			pngOpts.Encoder.release(res.state)
-			freeSlots <- res.slot
-		}
-	}()
+	var consumerDone chan struct{}
+	var prevRowBuf []byte
+	var prevTailCh chan []byte
+	streamActive := false
 	pipelineClosed := false
 	closePipeline := func() {
-		if pipelineClosed {
+		if !streamActive || pipelineClosed {
 			return
 		}
 		pipelineClosed = true
+		if ordered == nil {
+			return
+		}
 		close(ordered)
 		<-consumerDone
 		encWG.Wait()
 	}
-	defer closePipeline()
-	defer cancel()
-	tailNeed := keepCap * srcRowBytes
-	tailPtr := pngOpts.Encoder.acquireBandPix(tailNeed)
-	defer pngOpts.Encoder.releaseBandPix(tailPtr)
-	tailBuf := (*tailPtr)[:tailNeed]
-	tailRows := 0
-	renderErr := renderBandsPrepared(pipeBudget, &frame, region, space, bandH, renderOpts, func(bandRect image.Rectangle, band *Surface) error {
-		var slot *pngBandSlot
+	defer func() {
+		closePipeline()
+		if cancel != nil {
+			cancel()
+		}
+		if iw != nil {
+			releasePNGIDATWriter(iw)
+		}
+		if streamEnc != nil {
+			_ = streamEnc.Close()
+		}
+	}()
+	startStreaming := func() error {
+		streamActive = true
+		if pngWorkers <= 1 {
+			var eerr error
+			streamEnc, eerr = NewPNGStreamEncoder(w, PNGStreamOptions{
+				Width:            outW,
+				Height:           outH,
+				Opaque:           opaque,
+				Gray:             isGray,
+				CompressionLevel: pngOpts.CompressionLevel,
+				TextChunks:       pngOpts.TextChunks,
+				Encoder:          pngOpts.Encoder,
+			})
+			return eerr
+		}
+		switch {
+		case isGray && opaque:
+			streamScan = pngScanResult{colorType: 0, bitDepth: 8, bpp: 1}
+		case isGray:
+			streamScan = pngScanResult{colorType: 4, bitDepth: 8, bpp: 2}
+		case opaque:
+			streamScan = pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}
+		default:
+			streamScan = pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
+		}
+		if err := writePNGSignatureAndIHDR(w, outW, outH, 8, streamScan.colorType, pngOpts.TextChunks); err != nil {
+			return err
+		}
+		iw = acquirePNGIDATWriter(w)
+		zlibHdr := pngZlibHeader(level)
+		if _, err := iw.Write(zlibHdr[:]); err != nil {
+			return err
+		}
+		maxInflight := min(pngWorkers, 4)
+		inflightSem = make(chan struct{}, maxInflight)
+		ordered = make(chan (<-chan pngBandResult), maxInflight)
+		pipeCtx, cancel = context.WithCancel(ctx)
+		consumerDone = make(chan struct{})
+		go func() {
+			defer close(consumerDone)
+			first := true
+			for ch := range ordered {
+				res := <-ch
+				if writeErr == nil {
+					if res.err != nil {
+						writeErr = res.err
+						cancel()
+					} else if _, err := iw.Write(res.state.buf.Bytes()); err != nil {
+						writeErr = err
+						cancel()
+					} else if first {
+						combinedAdler = res.adler
+						first = false
+					} else {
+						combinedAdler = pngAdler32Combine(combinedAdler, res.adler, res.rawLen)
+					}
+				}
+				pngOpts.Encoder.release(res.state)
+				<-inflightSem
+			}
+		}()
+		return nil
+	}
+	submitStreamBand := func(band *Surface, isLast bool) error {
+		if streamEnc != nil {
+			err := streamEnc.WriteSurfaceBand(ctx, band)
+			band.Release()
+			return err
+		}
 		select {
-		case slot = <-freeSlots:
+		case inflightSem <- struct{}{}:
 		case <-pipeCtx.Done():
+			band.Release()
 			return pipeCtx.Err()
 		}
-		needPix := band.Height * srcRowBytes
-		needTotal := needPix + tailNeed
-		if slot.pix == nil || cap(*slot.pix) < needTotal {
-			pngOpts.Encoder.releaseBandPix(slot.pix)
-			slot.pix = pngOpts.Encoder.acquireBandPix(needTotal)
+		var prevCopy []byte
+		if len(prevRowBuf) == srcRowBytes {
+			prevCopy = prevRowBuf
 		}
-		buf := (*slot.pix)[:needTotal]
-		pix := buf[:needPix]
-		warmRegion := buf[needPix:]
-		if band.Stride == srcRowBytes {
-			copy(pix, band.Data[:needPix])
+		if !isLast {
+			nextPrev := make([]byte, srcRowBytes)
+			copy(nextPrev, band.Data[(band.Height-1)*band.Stride:(band.Height-1)*band.Stride+srcRowBytes])
+			prevRowBuf = nextPrev
 		} else {
-			for y := range band.Height {
-				copy(pix[y*srcRowBytes:(y+1)*srcRowBytes], band.Data[y*band.Stride:y*band.Stride+srcRowBytes])
-			}
+			prevRowBuf = nil
 		}
-		var prevSlice []byte
-		var warmPixSlice []byte
-		var warmPrevSlice []byte
-		warmRows := 0
-		if tailRows > 0 {
-			copy(warmRegion[:tailRows*srcRowBytes], tailBuf[:tailRows*srcRowBytes])
-			prevSlice = warmRegion[(tailRows-1)*srcRowBytes : tailRows*srcRowBytes]
-			if tailRows == keepCap {
-				warmPrevSlice = warmRegion[:srcRowBytes]
-				warmRows = warmTargetRows
-				warmPixSlice = warmRegion[srcRowBytes : keepCap*srcRowBytes]
-			} else {
-				warmRows = tailRows
-				warmPixSlice = warmRegion[:warmRows*srcRowBytes]
-			}
+		ptCh := prevTailCh
+		var otCh chan []byte
+		if !isLast {
+			otCh = make(chan []byte, 1)
+			prevTailCh = otCh
 		}
-		if band.Height >= keepCap {
-			copy(tailBuf, pix[(band.Height-keepCap)*srcRowBytes:band.Height*srcRowBytes])
-			tailRows = keepCap
-		} else {
-			keepOld := min(tailRows, keepCap-band.Height)
-			if keepOld > 0 {
-				copy(tailBuf[:keepOld*srcRowBytes], tailBuf[(tailRows-keepOld)*srcRowBytes:tailRows*srcRowBytes])
-			}
-			copy(tailBuf[keepOld*srcRowBytes:(keepOld+band.Height)*srcRowBytes], pix)
-			tailRows = keepOld + band.Height
-		}
-		rows := band.Height
-		isLast := bandRect.Max.Y >= region.Max.Y
 		ch := make(chan pngBandResult, 1)
 		select {
 		case ordered <- ch:
 		case <-pipeCtx.Done():
-			freeSlots <- slot
+			<-inflightSem
+			band.Release()
 			return pipeCtx.Err()
 		}
 		encWG.Add(1)
-		go func(s *pngBandSlot, data, prev, wPix, wPrev []byte, wRows, nRows int, last bool, out chan<- pngBandResult) {
-			defer encWG.Done()
-			st, adler, rawLen, err := encodePNGRGBABand(pipeCtx, pngOpts.Encoder, data, prev, wPix, wPrev, wRows, outW, nRows, srcRowBytes, colorType, bpp, level, true, last)
-			out <- pngBandResult{state: st, slot: s, adler: adler, rawLen: rawLen, err: err}
-		}(slot, pix, prevSlice, warmPixSlice, warmPrevSlice, warmRows, rows, isLast, ch)
+		go func(surf *Surface, prevRow []byte, pt <-chan []byte, ot chan<- []byte, last bool, out chan<- pngBandResult) {
+			defer func() {
+				surf.Release()
+				encWG.Done()
+			}()
+			st, adler, rawLen, berr := encodePNGRGBABand(pipeCtx, pngOpts.Encoder, surf.Data, prevRow, pt, ot, nil, nil, 0, nil, outW, surf.Height, surf.Stride, &streamScan, level, true, last)
+			out <- pngBandResult{state: st, adler: adler, rawLen: rawLen, err: berr}
+		}(band, prevCopy, ptCh, otCh, isLast, ch)
 		return nil
+	}
+	firstBandDone := false
+	var nextBandH func() int
+	if adaptiveLarge {
+		nextBandH = func() int {
+			if !firstBandDone {
+				return bandH
+			}
+			if probing {
+				return probeBandH
+			}
+			return bandH
+		}
+	}
+	renderErr := renderBandsPrepared(b, frame, region, space, bandH, nextBandH, renderOpts, true, func(bandRect image.Rectangle, band *Surface) error {
+		firstBandDone = true
+		isLast := bandRect.Max.Y >= region.Max.Y
+		if probing {
+			bandBytes := int64(len(band.Data))
+			if probedBytes+bandBytes <= probeBudget {
+				bandSame := sameSlab[sameOff : sameOff+band.Height]
+				aborted := scanner.scanBandSame(band.Data, outW, band.Height, band.Stride, prevProbeTail, bandSame, pngWorkers)
+				if !aborted && isGray {
+					if opaque {
+						aborted = !scanner.gray4 && (scanner.tooMany || scanner.palCount > 16)
+					} else {
+						aborted = scanner.tooMany
+					}
+				}
+				if !aborted {
+					probedBands = append(probedBands, band)
+					probedSame = append(probedSame, bandSame)
+					sameOff += band.Height
+					prevProbeTail = band.Data[(band.Height-1)*band.Stride : (band.Height-1)*band.Stride+srcRowBytes]
+					probedBytes += bandBytes
+					return nil
+				}
+			}
+			probing = false
+		}
+		if !streamActive {
+			if err := startStreaming(); err != nil {
+				band.Release()
+				return err
+			}
+			probedSame = nil
+			for idx, pb := range probedBands {
+				probedBands[idx] = nil
+				if err := submitStreamBand(pb, false); err != nil {
+					for j := idx + 1; j < len(probedBands); j++ {
+						probedBands[j].Release()
+						probedBands[j] = nil
+					}
+					probedBands = probedBands[:0]
+					band.Release()
+					return err
+				}
+			}
+			probedBands = probedBands[:0]
+		}
+		return submitStreamBand(band, isLast)
 	})
 	closePipeline()
 	if writeErr != nil {
@@ -929,17 +1097,26 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 	if renderErr != nil {
 		return renderErr
 	}
-	var adlerBuf [4]byte
-	binary.BigEndian.PutUint32(adlerBuf[:], combinedAdler)
-	if _, err := iw.Write(adlerBuf[:]); err != nil {
+	if streamActive {
+		if streamEnc != nil {
+			enc := streamEnc
+			streamEnc = nil
+			return enc.Close()
+		}
+		var adlerBuf [4]byte
+		binary.BigEndian.PutUint32(adlerBuf[:], combinedAdler)
+		if _, err := iw.Write(adlerBuf[:]); err != nil {
+			return err
+		}
+		if err := iw.flush(); err != nil {
+			return err
+		}
+		iend := [12]byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
+		_, err = w.Write(iend[:])
 		return err
 	}
-	if err := iw.flush(); err != nil {
-		return err
-	}
-	iend := [12]byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
-	_, err = w.Write(iend[:])
-	return err
+	scan := scanner.finish(int64(outW) * int64(outH))
+	return encodePNGSurfaceBands(ctx, w, probedBands, probedSame, outW, outH, &scan, pngOpts, pngWorkers)
 }
 
 // RenderJPEGContext 通过分带流式渲染直连基线JPEG流式编码器输出标准ITU-T T.81 JPEG，无需分配整页画布
@@ -1061,12 +1238,16 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	totalTiles := cols * frame.rows
 	var tileIndices []int
 	if !frame.hasBg {
-		tileIndices = make([]int, 0, totalTiles)
+		tileIndices = frame.tileIndices[:0]
+		if cap(tileIndices) < totalTiles {
+			tileIndices = make([]int, 0, totalTiles)
+		}
 		for i := range frame.bins {
 			if len(frame.bins[i]) > 0 {
 				tileIndices = append(tileIndices, i)
 			}
 		}
+		frame.tileIndices = tileIndices
 		if len(tileIndices) == 0 {
 			updateDstOpaque()
 			return nil
@@ -1142,17 +1323,23 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	return nil
 }
 
-// prepareRenderFrame 编译展平场景至紧凑热头与SoA冷仓库、并发展开描边、按需帧级展平跨瓦片路径、完成静态灰阶证明与瓦片分桶
+// prepareRenderFrame 从帧池复用并编译展平场景至紧凑热头与SoA冷仓库、并发展开描边、按需帧级展平跨瓦片路径、完成静态灰阶证明与瓦片分桶
 // 入参: b 预算跟踪器, scene 不可变场景, region 渲染视口, format 目标像素格式, space 目标色彩空间, opts 渲染选项, forceBins 是否强制执行瓦片分桶
-// 返回: preparedRenderFrame 帧级只读渲染数据, error 编译或取消错误
-func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format PixelFormat, space ColorSpace, opts RenderOptions, forceBins bool) (preparedRenderFrame, error) {
-	var frame preparedRenderFrame
+// 返回: *preparedRenderFrame 池化帧级只读渲染数据（调用方须调用release归还）, error 编译或取消错误
+func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format PixelFormat, space ColorSpace, opts RenderOptions, forceBins bool) (*preparedRenderFrame, error) {
+	frame := renderFramePool.Get().(*preparedRenderFrame)
+	frame.hasGlobalFilter = false
+	frame.isGray = false
+	frame.cols = 0
+	frame.rows = 0
+	frame.hasBg = false
+	frame.bgEncoded = Color{}
 	if opts.Background != nil {
 		frame.hasBg = true
 		frame.bgEncoded = encodeColorForSpace(*opts.Background, space)
 	}
 	if scene == nil || scene.Empty() {
-		frame.isGray = frameIsStaticGray(&frame, space)
+		frame.isGray = frameIsStaticGray(frame, space)
 		return frame, nil
 	}
 	rootMat := normalizeMatrix(opts.Transform)
@@ -1168,23 +1355,31 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 	if glyphCache == nil {
 		glyphCache = DefaultGlyphCache()
 	}
-	ops := make([]compiledOp, 0, len(scene.ops))
-	var strokeJobs []strokeCompileJob
-	patCache := make(map[patternCacheKey]compiledPattern)
+	ops := frame.ops[:0]
+	if cap(ops) < len(scene.ops) {
+		ops = make([]compiledOp, 0, len(scene.ops))
+	}
+	strokeJobs := frame.strokeJobs[:0]
+	var patCache map[patternCacheKey]compiledPattern
 	ws := acquireTileWorkspace()
-	err := compileSceneOps(b, scene, rootMat, tol, 0, 0, format, space, opts.HDRPeakNits, glyphCache, ws, patCache, &ops, &frame.arena, &strokeJobs)
+	err := compileSceneOps(b, scene, rootMat, tol, 0, 0, format, space, opts.HDRPeakNits, glyphCache, ws, &patCache, &ops, &frame.arena, &strokeJobs)
 	releaseTileWorkspace(ws)
+	frame.ops = ops
+	frame.strokeJobs = strokeJobs
 	if err != nil {
-		return frame, err
+		frame.release()
+		return nil, err
 	}
 	ops = foldSingleOpBlendLayers(ops, &frame.arena, strokeJobs)
+	frame.ops = ops
 	if len(strokeJobs) > 0 {
 		if err := runStrokeJobs(b, ops, &frame.arena, strokeJobs, workers); err != nil {
-			return frame, err
+			frame.release()
+			return nil, err
 		}
 	}
 	if len(ops) == 0 {
-		frame.isGray = frameIsStaticGray(&frame, space)
+		frame.isGray = frameIsStaticGray(frame, space)
 		return frame, nil
 	}
 	regionBounds := Rect{
@@ -1208,17 +1403,12 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 			}
 		}
 	}
-	frame.ops = ops
 	frame.hasGlobalFilter = hasGlobalFilter
-	frame.isGray = frameIsStaticGray(&frame, space)
+	frame.isGray = frameIsStaticGray(frame, space)
 	if !hasGlobalFilter && (forceBins || region.Dx() > tileSize || region.Dy() > tileSize) {
 		frame.cols = (region.Dx() + tileSize - 1) / tileSize
 		frame.rows = (region.Dy() + tileSize - 1) / tileSize
-		type flatJob struct {
-			idx     int32
-			isLayer bool
-		}
-		var flatJobs []flatJob
+		flatJobs := frame.flatJobs[:0]
 		for i := range ops {
 			cmd := &ops[i]
 			switch cmd.op {
@@ -1239,17 +1429,14 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 				ty0 := (clipped.Min.Y - region.Min.Y) / tileSize
 				ty1 := (clipped.Max.Y - 1 - region.Min.Y) / tileSize
 				if (tx1-tx0+1)*(ty1-ty0+1) > 1 {
-					flatJobs = append(flatJobs, flatJob{idx: cmd.dataIdx})
+					flatJobs = append(flatJobs, flatCompileJob{idx: cmd.dataIdx})
 				}
 			case opPushLayer:
 				ld := &frame.arena.layers[cmd.dataIdx]
-				if ld.layer.Clip.Empty() || (!ld.layer.Clip.hasCurves() && ld.matrix.IsAffine()) {
+				if ld.layer.Clip.Empty() || ld.hasClipAxis || (!ld.layer.Clip.hasCurves() && ld.matrix.IsAffine()) {
 					continue
 				}
-				if _, isRect := pathAxisAlignedPixelRect(ld.layer.Clip, ld.matrix); isRect {
-					continue
-				}
-				clipped := rectToPixelBounds(ld.layer.Clip.Bounds().Transform(ld.matrix)).Intersect(region)
+				clipped := ld.clipBounds.Intersect(region)
 				if clipped.Empty() {
 					continue
 				}
@@ -1258,12 +1445,13 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 				ty0 := (clipped.Min.Y - region.Min.Y) / tileSize
 				ty1 := (clipped.Max.Y - 1 - region.Min.Y) / tileSize
 				if (tx1-tx0+1)*(ty1-ty0+1) > 1 {
-					flatJobs = append(flatJobs, flatJob{idx: cmd.dataIdx, isLayer: true})
+					flatJobs = append(flatJobs, flatCompileJob{idx: cmd.dataIdx, isLayer: true})
 				}
 			}
 		}
+		frame.flatJobs = flatJobs
 		if len(flatJobs) > 0 {
-			runFlat := func(job flatJob) {
+			runFlat := func(job flatCompileJob) {
 				if job.isLayer {
 					ld := &frame.arena.layers[job.idx]
 					ld.clipFlat = compileFlatPath(ld.layer.Clip, ld.matrix, region, tol)
@@ -1296,19 +1484,126 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 				fwg.Wait()
 			}
 		}
-		frame.bins, frame.coverStart = binTileOps(ops, &frame.arena, region, frame.cols, frame.rows, format, space, opts.HDRPeakNits)
+		binTileOps(frame, region, format, space, opts.HDRPeakNits)
 	}
 	return frame, nil
 }
 
-// release 归还帧级命令仓库中预编译图像计划自有的池化mipmap表面
+// release 归还预编译图像计划自有的池化mipmap表面、清理引用并归还帧对象至池复用
 func (f *preparedRenderFrame) release() {
+	if f == nil {
+		return
+	}
 	for i := range f.arena.images {
 		if f.arena.images[i].imgPlan != nil {
 			f.arena.images[i].imgPlan.release()
 			f.arena.images[i].imgPlan = nil
 		}
 	}
+	if cap(f.ops) > 65536 {
+		f.ops = nil
+	} else {
+		f.ops = f.ops[:0]
+	}
+	clear(f.arena.paths)
+	if cap(f.arena.paths) > 32768 {
+		f.arena.paths = nil
+	} else {
+		f.arena.paths = f.arena.paths[:0]
+	}
+	clear(f.arena.paints)
+	if cap(f.arena.paints) > 8192 {
+		f.arena.paints = nil
+	} else {
+		f.arena.paints = f.arena.paints[:0]
+	}
+	clear(f.arena.images)
+	if cap(f.arena.images) > 4096 {
+		f.arena.images = nil
+	} else {
+		f.arena.images = f.arena.images[:0]
+	}
+	clear(f.arena.layers)
+	if cap(f.arena.layers) > 4096 {
+		f.arena.layers = nil
+	} else {
+		f.arena.layers = f.arena.layers[:0]
+	}
+	if cap(f.arena.glyphs) > 16384 {
+		f.arena.glyphs = nil
+	} else {
+		f.arena.glyphs = f.arena.glyphs[:0]
+	}
+	clear(f.arena.glyphPool)
+	if cap(f.arena.glyphPool) > 131072 {
+		f.arena.glyphPool = nil
+	} else {
+		f.arena.glyphPool = f.arena.glyphPool[:0]
+	}
+	if cap(f.arena.glyphTileIdx) > 8192 {
+		f.arena.glyphTileIdx = nil
+	} else {
+		f.arena.glyphTileIdx = f.arena.glyphTileIdx[:0]
+	}
+	if cap(f.arena.glyphTileStart) > 65536 {
+		f.arena.glyphTileStart = nil
+	} else {
+		f.arena.glyphTileStart = f.arena.glyphTileStart[:0]
+	}
+	if cap(f.arena.glyphTileEnd) > 65536 {
+		f.arena.glyphTileEnd = nil
+	} else {
+		f.arena.glyphTileEnd = f.arena.glyphTileEnd[:0]
+	}
+	clear(f.bins)
+	if cap(f.bins) > 16384 {
+		f.bins = nil
+	} else {
+		f.bins = f.bins[:0]
+	}
+	if cap(f.flatBins) > 131072 {
+		f.flatBins = nil
+	} else {
+		f.flatBins = f.flatBins[:0]
+	}
+	if cap(f.coverStart) > 16384 {
+		f.coverStart = nil
+	} else {
+		f.coverStart = f.coverStart[:0]
+	}
+	if cap(f.binCounts) > 16384 {
+		f.binCounts = nil
+	} else {
+		f.binCounts = f.binCounts[:0]
+	}
+	if cap(f.binItems) > 65536 {
+		f.binItems = nil
+	} else {
+		f.binItems = f.binItems[:0]
+	}
+	clear(f.strokeJobs)
+	if cap(f.strokeJobs) > 16384 {
+		f.strokeJobs = nil
+	} else {
+		f.strokeJobs = f.strokeJobs[:0]
+	}
+	if cap(f.flatJobs) > 16384 {
+		f.flatJobs = nil
+	} else {
+		f.flatJobs = f.flatJobs[:0]
+	}
+	if cap(f.tileIndices) > 16384 {
+		f.tileIndices = nil
+	} else {
+		f.tileIndices = f.tileIndices[:0]
+	}
+	f.hasGlobalFilter = false
+	f.isGray = false
+	f.cols = 0
+	f.rows = 0
+	f.hasBg = false
+	f.bgEncoded = Color{}
+	renderFramePool.Put(f)
 }
 
 // frameIsOpaque 静态判断已编译帧在指定视口与格式下渲染结果是否必然全不透明
@@ -1423,7 +1718,7 @@ func frameIsStaticGray(frame *preparedRenderFrame, space ColorSpace) bool {
 	return true
 }
 
-// foldSingleOpBlendLayers 将仅包裹单个图元且仅含混合模式的图层折叠为单图元直绘，消除多余离屏分配
+// foldSingleOpBlendLayers 原地将仅包裹单个图元且仅含混合模式的图层折叠为单图元直绘，消除多余离屏与切片分配
 // 入参: ops 展平后的命令列表, arena 冷数据仓库, jobs 待展开描边任务列表
 // 返回: []compiledOp 折叠后的命令列表
 func foldSingleOpBlendLayers(ops []compiledOp, arena *compiledOpArena, jobs []strokeCompileJob) []compiledOp {
@@ -1440,24 +1735,35 @@ func foldSingleOpBlendLayers(ops []compiledOp, arena *compiledOpArena, jobs []st
 	if !hasFold {
 		return ops
 	}
-	oldToNew := make([]int, len(ops))
-	out := make([]compiledOp, 0, len(ops))
+	var oldToNew []int
+	if len(jobs) > 0 {
+		oldToNew = make([]int, len(ops))
+	}
+	w := 0
 	for i := 0; i < len(ops); i++ {
 		if i+2 < len(ops) && isSingleOpBlendLayer(ops, arena, i) {
 			child := ops[i+1]
 			child.blend = arena.layers[ops[i].dataIdx].layer.Blend
-			oldToNew[i+1] = len(out)
-			out = append(out, child)
+			if oldToNew != nil {
+				oldToNew[i+1] = w
+			}
+			ops[w] = child
+			w++
 			i += 2
 			continue
 		}
-		oldToNew[i] = len(out)
-		out = append(out, ops[i])
+		if oldToNew != nil {
+			oldToNew[i] = w
+		}
+		ops[w] = ops[i]
+		w++
 	}
-	for i := range jobs {
-		jobs[i].opIdx = oldToNew[jobs[i].opIdx]
+	if oldToNew != nil {
+		for i := range jobs {
+			jobs[i].opIdx = oldToNew[jobs[i].opIdx]
+		}
 	}
-	return out
+	return ops[:w]
 }
 
 // isSingleOpBlendLayer 检查索引i处是否为可无损折叠为单图元直绘的纯混合图层
@@ -1468,7 +1774,16 @@ func isSingleOpBlendLayer(ops []compiledOp, arena *compiledOpArena, i int) bool 
 		return false
 	}
 	childOp := ops[i+1].op
-	if (childOp != opFill && childOp != opDrawImage && childOp != opDrawMask && (childOp != opDrawGlyphRun || len(arena.glyphs[ops[i+1].dataIdx].glyphs) > 1)) || ops[i+1].blend != BlendNormal {
+	if childOp != opFill && childOp != opDrawImage && childOp != opDrawMask {
+		if childOp != opDrawGlyphRun {
+			return false
+		}
+		gd := &arena.glyphs[ops[i+1].dataIdx]
+		if gd.glyphEnd-gd.glyphStart > 1 {
+			return false
+		}
+	}
+	if ops[i+1].blend != BlendNormal {
 		return false
 	}
 	l := &arena.layers[ops[i].dataIdx].layer
@@ -1681,20 +1996,24 @@ func opsHasFullOpaqueCover(ops []compiledOp, arena *compiledOpArena, region imag
 	return false
 }
 
-// binTileOps 使用两遍平铺分配将顶层图元与顶层图层子树按像素包围盒保序分桶，并追踪瓦片级不透明遮挡剔除起点
-// 入参: ops 已编译命令列表, arena 冷数据仓库, region 渲染视口矩形, cols 瓦片列数, rows 瓦片行数, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度
-// 返回: [][]tileOpSpan 各瓦片命中的保序命令区间列表, []int 各瓦片不透明遮挡起始命令索引（未命中为-1）
-func binTileOps(ops []compiledOp, arena *compiledOpArena, region image.Rectangle, cols, rows int, format PixelFormat, space ColorSpace, hdrPeakNits float64) ([][]tileOpSpan, []int) {
-	type topItem struct {
-		start, end         int
-		tx0, ty0, tx1, ty1 int
-	}
+// binTileOps 复用帧级池化缓冲将顶层图元与顶层图层子树按像素包围盒保序分桶，并追踪瓦片级不透明遮挡剔除起点
+// 入参: frame 已编译帧对象, region 渲染视口矩形, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度
+func binTileOps(frame *preparedRenderFrame, region image.Rectangle, format PixelFormat, space ColorSpace, hdrPeakNits float64) {
+	ops := frame.ops
+	arena := &frame.arena
+	cols, rows := frame.cols, frame.rows
 	totalTiles := cols * rows
-	coverStart := make([]int, totalTiles)
+	coverStart := frame.coverStart
+	if cap(coverStart) < totalTiles {
+		coverStart = make([]int, totalTiles)
+	} else {
+		coverStart = coverStart[:totalTiles]
+	}
 	for i := range coverStart {
 		coverStart[i] = -1
 	}
-	items := make([]topItem, 0, min(len(ops), 256))
+	frame.coverStart = coverStart
+	items := frame.binItems[:0]
 	for i := 0; i < len(ops); i++ {
 		start := i
 		end := i + 1
@@ -1732,7 +2051,7 @@ func binTileOps(ops []compiledOp, arena *compiledOpArena, region image.Rectangle
 		ty0 := (clipped.Min.Y - region.Min.Y) / tileSize
 		tx1 := (clipped.Max.X - 1 - region.Min.X) / tileSize
 		ty1 := (clipped.Max.Y - 1 - region.Min.Y) / tileSize
-		items = append(items, topItem{
+		items = append(items, binTopItem{
 			start: start,
 			end:   end,
 			tx0:   tx0,
@@ -1759,7 +2078,15 @@ func binTileOps(ops []compiledOp, arena *compiledOpArena, region image.Rectangle
 			}
 		}
 	}
-	counts := make([]int, totalTiles)
+	frame.binItems = items
+	counts := frame.binCounts
+	if cap(counts) < totalTiles {
+		counts = make([]int, totalTiles)
+	} else {
+		counts = counts[:totalTiles]
+		clear(counts)
+	}
+	frame.binCounts = counts
 	totalEntries := 0
 	for _, it := range items {
 		for ty := it.ty0; ty <= it.ty1; ty++ {
@@ -1774,11 +2101,24 @@ func binTileOps(ops []compiledOp, arena *compiledOpArena, region image.Rectangle
 			}
 		}
 	}
-	bins := make([][]tileOpSpan, totalTiles)
-	if totalEntries == 0 {
-		return bins, coverStart
+	bins := frame.bins
+	if cap(bins) < totalTiles {
+		bins = make([][]tileOpSpan, totalTiles)
+	} else {
+		bins = bins[:totalTiles]
+		clear(bins)
 	}
-	flat := make([]tileOpSpan, 0, totalEntries)
+	frame.bins = bins
+	if totalEntries == 0 {
+		return
+	}
+	flat := frame.flatBins
+	if cap(flat) < totalEntries {
+		flat = make([]tileOpSpan, 0, totalEntries)
+	} else {
+		flat = flat[:0]
+	}
+	frame.flatBins = flat
 	pos := 0
 	for i, c := range counts {
 		if c > 0 {
@@ -1803,7 +2143,6 @@ func binTileOps(ops []compiledOp, arena *compiledOpArena, region image.Rectangle
 			}
 		}
 	}
-	return bins, coverStart
 }
 
 // defaultBandHeight 计算对齐tileSize且单条带严格不超过2MiB池化档位的默认流式条带高度
@@ -1836,9 +2175,9 @@ func makeTileRect(region image.Rectangle, tx, ty int) image.Rectangle {
 }
 
 // addCompiledPaint 编译单个着色器：纯色直接返回内联颜色与paintIdx=-1，非纯色写入arena.paints并返回索引与标志位
-// 入参: b 预算跟踪器, arena 冷数据仓库, paint 源着色器, m 设备矩阵, tol 容差, fastGrad 是否sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, patCache 帧内底纹缓存
+// 入参: b 预算跟踪器, arena 冷数据仓库, paint 源着色器, m 设备矩阵, tol 容差, fastGrad 是否sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, patCache 帧内底纹缓存指针
 // 返回: Color 内联纯色, int32 着色器索引(-1表示纯色), uint8 标志位, error 预算或底纹错误
-func addCompiledPaint(b *budget, arena *compiledOpArena, paint Paint, m Matrix, tol float64, fastGrad bool, hdrPeakNits float64, patCache map[patternCacheKey]compiledPattern) (Color, int32, uint8, error) {
+func addCompiledPaint(b *budget, arena *compiledOpArena, paint Paint, m Matrix, tol float64, fastGrad bool, hdrPeakNits float64, patCache *map[patternCacheKey]compiledPattern) (Color, int32, uint8, error) {
 	if paint.Kind == PaintSolid {
 		return paint.Color, -1, 0, nil
 	}
@@ -1875,9 +2214,9 @@ func addCompiledPaint(b *budget, arena *compiledOpArena, paint Paint, m Matrix, 
 }
 
 // compileSceneOps 递归展平嵌套Scene并填充64字节紧凑热头与SoA冷数据仓库，同时校验图层深度限额与收集描边任务
-// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 子场景嵌套深度, layerDepth 图层嵌套深度, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度, glyphCache 字形缓存, ws 编译期工作区(供无锁L1字形缓存), patCache 帧内底纹缓存, out 热头切片指针, arena 冷仓库指针, jobs 待展开描边任务列表指针
+// 入参: b 预算跟踪器, s 源场景, parentMat 累积矩阵, tol 容差, depth 子场景嵌套深度, layerDepth 图层嵌套深度, format 目标像素格式, space 目标色彩空间, hdrPeakNits HDR峰值亮度, glyphCache 字形缓存, ws 编译期工作区(供无锁L1字形缓存), patCache 帧内底纹缓存指针, out 热头切片指针, arena 冷仓库指针, jobs 待展开描边任务列表指针
 // 返回: error 预算或取消错误
-func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, layerDepth int, format PixelFormat, space ColorSpace, hdrPeakNits float64, glyphCache *GlyphCache, ws *tileWorkspace, patCache map[patternCacheKey]compiledPattern, out *[]compiledOp, arena *compiledOpArena, jobs *[]strokeCompileJob) error {
+func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, layerDepth int, format PixelFormat, space ColorSpace, hdrPeakNits float64, glyphCache *GlyphCache, ws *tileWorkspace, patCache *map[patternCacheKey]compiledPattern, out *[]compiledOp, arena *compiledOpArena, jobs *[]strokeCompileJob) error {
 	if b.limits.MaxLayers > 0 && (depth > b.limits.MaxLayers || layerDepth > b.limits.MaxLayers) {
 		return ErrLimit
 	}
@@ -2041,12 +2380,20 @@ func compileSceneOps(b *budget, s *Scene, parentMat Matrix, tol float64, depth, 
 			c := s.layerCmds[idx]
 			m := parentMat.Mul(s.matrices[c.matIdx])
 			spec := s.layers[c.layerIdx]
-			lIdx := int32(len(arena.layers))
-			arena.layers = append(arena.layers, compiledLayerData{
+			ld := compiledLayerData{
 				layer:   spec,
 				matrix:  m,
 				maskLUT: compileSoftMaskLUT(spec.Mask),
-			})
+			}
+			if spec.Bounds != nil {
+				ld.layerBounds = rectToPixelBounds(spec.Bounds.Transform(m))
+			}
+			if !spec.Clip.Empty() {
+				ld.clipBounds = rectToPixelBounds(spec.Clip.Bounds().Transform(m))
+				ld.clipAxisRect, ld.hasClipAxis = pathAxisAlignedPixelRect(spec.Clip, m)
+			}
+			lIdx := int32(len(arena.layers))
+			arena.layers = append(arena.layers, ld)
 			*out = append(*out, compiledOp{op: opPushLayer, dataIdx: lIdx, paintIdx: -1})
 		case opPopLayer:
 			if layerDepth > 0 {
@@ -2067,20 +2414,20 @@ func glyphL1Slot(k glyphCacheKey) int {
 	return int(h & (glyphL1Slots - 1))
 }
 
-// buildGlyphTileIndex 为跨多瓦片的水平或垂直排列字形序列构建按tileSize分桶的[start,end)切片范围索引
-// 入参: glyphs 已编译字形切片, minX 包围盒最小X, minY 最小Y, maxX 最大X, maxY 最大Y
-// 返回: *glyphTileIndex 瓦片范围索引（收益不足或单瓦片时返回nil）
-func buildGlyphTileIndex(glyphs []compiledGlyph, minX, minY, maxX, maxY int) *glyphTileIndex {
+// buildGlyphTileIndexArena 在扁平Arena中为跨多瓦片的水平或垂直字形序列构建按tileSize分桶的[start,end)切片范围索引
+// 入参: arena 冷数据仓库, glyphs 已编译字形子切片, minX 包围盒最小X, minY 最小Y, maxX 最大X, maxY 最大Y
+// 返回: int32 瓦片范围索引在arena.glyphTileIdx中的下标（收益不足或单瓦片时返回-1）
+func buildGlyphTileIndexArena(arena *compiledOpArena, glyphs []compiledGlyph, minX, minY, maxX, maxY int) int32 {
 	n := len(glyphs)
 	if n < 16 || maxX <= minX || maxY <= minY {
-		return nil
+		return -1
 	}
 	bxMin, bxMax := minX>>7, (maxX-1)>>7
 	byMin, byMax := minY>>7, (maxY-1)>>7
 	dx := bxMax - bxMin + 1
 	dy := byMax - byMin + 1
 	if dx <= 1 && dy <= 1 {
-		return nil
+		return -1
 	}
 	vertical := dy > dx
 	minB, buckets := bxMin, dx
@@ -2088,12 +2435,29 @@ func buildGlyphTileIndex(glyphs []compiledGlyph, minX, minY, maxX, maxY int) *gl
 		minB, buckets = byMin, dy
 	}
 	if buckets <= 1 || buckets > 4096 {
-		return nil
+		return -1
 	}
-	start := make([]int32, buckets)
-	end := make([]int32, buckets)
+	baseOff := len(arena.glyphTileStart)
+	need := baseOff + buckets
+	if cap(arena.glyphTileStart) < need {
+		ns := make([]int32, need, max(need, cap(arena.glyphTileStart)*2))
+		copy(ns, arena.glyphTileStart)
+		arena.glyphTileStart = ns
+	} else {
+		arena.glyphTileStart = arena.glyphTileStart[:need]
+	}
+	if cap(arena.glyphTileEnd) < need {
+		ne := make([]int32, need, max(need, cap(arena.glyphTileEnd)*2))
+		copy(ne, arena.glyphTileEnd)
+		arena.glyphTileEnd = ne
+	} else {
+		arena.glyphTileEnd = arena.glyphTileEnd[:need]
+	}
+	start := arena.glyphTileStart[baseOff:need]
+	end := arena.glyphTileEnd[baseOff:need]
 	for i := range start {
 		start[i] = int32(n)
+		end[i] = 0
 	}
 	for i, g := range glyphs {
 		bm := g.bm
@@ -2131,20 +2495,24 @@ func buildGlyphTileIndex(glyphs []compiledGlyph, minX, minY, maxX, maxY int) *gl
 		}
 	}
 	if totalSpan*4 > int64(n)*int64(buckets)*3 {
-		return nil
+		arena.glyphTileStart = arena.glyphTileStart[:baseOff]
+		arena.glyphTileEnd = arena.glyphTileEnd[:baseOff]
+		return -1
 	}
-	return &glyphTileIndex{
+	idx := int32(len(arena.glyphTileIdx))
+	arena.glyphTileIdx = append(arena.glyphTileIdx, glyphTileIndex{
+		minBucket: int32(minB),
+		off:       int32(baseOff),
+		count:     int32(buckets),
 		vertical:  vertical,
-		minBucket: minB,
-		start:     start,
-		end:       end,
-	}
+	})
+	return idx
 }
 
-// compileGlyphRunOp 将定位字形运行编译为子像素Alpha8位图贴图指令，优先查询64槽无锁L1缓存并构建瓦片切片范围索引
-// 入参: b 预算跟踪器, run 字形运行指针, m 设备矩阵, paint 着色器, tol 容差, fastGrad 是否为sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, cache 字形缓存, ws 可选编译工作区, patCache 帧内底纹缓存, out 热头列表指针, arena 冷仓库指针
+// compileGlyphRunOp 将定位字形运行编译为扁平Arena中的子像素Alpha8位图贴图指令，优先查询64槽无锁L1缓存并构建瓦片切片范围索引
+// 入参: b 预算跟踪器, run 字形运行指针, m 设备矩阵, paint 着色器, tol 容差, fastGrad 是否为sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, cache 字形缓存, ws 可选编译工作区, patCache 帧内底纹缓存指针, out 热头列表指针, arena 冷仓库指针
 // 返回: error 预算或底纹编译错误
-func compileGlyphRunOp(b *budget, run *GlyphRun, m Matrix, paint Paint, tol float64, fastGrad bool, hdrPeakNits float64, cache *GlyphCache, ws *tileWorkspace, patCache map[patternCacheKey]compiledPattern, out *[]compiledOp, arena *compiledOpArena) error {
+func compileGlyphRunOp(b *budget, run *GlyphRun, m Matrix, paint Paint, tol float64, fastGrad bool, hdrPeakNits float64, cache *GlyphCache, ws *tileWorkspace, patCache *map[patternCacheKey]compiledPattern, out *[]compiledOp, arena *compiledOpArena) error {
 	if run == nil || len(run.Glyphs) == 0 {
 		return nil
 	}
@@ -2162,19 +2530,22 @@ func compileGlyphRunOp(b *budget, run *GlyphRun, m Matrix, paint Paint, tol floa
 	if !canCache {
 		return expandGlyphRunToFills(b, run, m, paint, tol, fastGrad, hdrPeakNits, patCache, out, arena)
 	}
-	compiled := make([]compiledGlyph, 0, len(run.Glyphs))
+	batchStart := len(arena.glyphPool)
 	minX, minY := math.MaxInt, math.MaxInt
 	maxX, maxY := math.MinInt, math.MinInt
 	flushBatch := func() {
-		if len(compiled) == 0 {
+		batchEnd := len(arena.glyphPool)
+		if batchEnd == batchStart {
 			return
 		}
 		pb := image.Rect(minX, minY, maxX, maxY)
 		gIdx := int32(len(arena.glyphs))
+		ti := buildGlyphTileIndexArena(arena, arena.glyphPool[batchStart:batchEnd], minX, minY, maxX, maxY)
 		arena.glyphs = append(arena.glyphs, compiledGlyphData{
-			bounds:    Rect{Min: Point{X: float64(minX), Y: float64(minY)}, Max: Point{X: float64(maxX), Y: float64(maxY)}},
-			glyphs:    compiled,
-			tileIndex: buildGlyphTileIndex(compiled, minX, minY, maxX, maxY),
+			bounds:     Rect{Min: Point{X: float64(minX), Y: float64(minY)}, Max: Point{X: float64(maxX), Y: float64(maxY)}},
+			glyphStart: int32(batchStart),
+			glyphEnd:   int32(batchEnd),
+			tileIdx:    ti,
 		})
 		*out = append(*out, compiledOp{
 			pxBounds:   pb,
@@ -2183,7 +2554,7 @@ func compileGlyphRunOp(b *budget, run *GlyphRun, m Matrix, paint Paint, tol floa
 			paintIdx:   -1,
 			op:         opDrawGlyphRun,
 		})
-		compiled = nil
+		batchStart = batchEnd
 		minX, minY = math.MaxInt, math.MaxInt
 		maxX, maxY = math.MinInt, math.MinInt
 	}
@@ -2283,16 +2654,16 @@ func compileGlyphRunOp(b *budget, run *GlyphRun, m Matrix, paint Paint, tol floa
 		if by1 > maxY {
 			maxY = by1
 		}
-		compiled = append(compiled, compiledGlyph{gx: ix, gy: iy, bm: bm})
+		arena.glyphPool = append(arena.glyphPool, compiledGlyph{gx: ix, gy: iy, bm: bm})
 	}
 	flushBatch()
 	return nil
 }
 
 // expandGlyphRunToFills 将无法走Alpha8位图缓存的字形运行展开为共享着色器资源的精确矢量填充命令
-// 入参: b 预算跟踪器, run 字形运行指针, m 设备矩阵, paint 着色器, tol 容差, fastGrad 是否为sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, patCache 帧内底纹缓存, out 热头列表指针, arena 冷仓库指针
+// 入参: b 预算跟踪器, run 字形运行指针, m 设备矩阵, paint 着色器, tol 容差, fastGrad 是否为sRGB RGBA8目标, hdrPeakNits HDR峰值亮度, patCache 帧内底纹缓存指针, out 热头列表指针, arena 冷仓库指针
 // 返回: error 预算或底纹编译错误
-func expandGlyphRunToFills(b *budget, run *GlyphRun, m Matrix, paint Paint, tol float64, fastGrad bool, hdrPeakNits float64, patCache map[patternCacheKey]compiledPattern, out *[]compiledOp, arena *compiledOpArena) error {
+func expandGlyphRunToFills(b *budget, run *GlyphRun, m Matrix, paint Paint, tol float64, fastGrad bool, hdrPeakNits float64, patCache *map[patternCacheKey]compiledPattern, out *[]compiledOp, arena *compiledOpArena) error {
 	if run == nil || run.Outline == nil || len(run.Glyphs) == 0 {
 		return nil
 	}
@@ -2455,12 +2826,16 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 	var curTracker *shapeTracker
 	stack := ws.layerStack[:0]
 	defer func() {
-		ws.clearSoftMasks(b)
-		for i := len(stack) - 1; i >= 0; i-- {
-			releaseLayerBuffers(b, ws, &stack[i])
+		if ws.maskUsed != 0 {
+			ws.clearSoftMasks(b)
 		}
-		clear(stack)
-		ws.layerStack = stack[:0]
+		if len(stack) > 0 {
+			for i := len(stack) - 1; i >= 0; i-- {
+				releaseLayerBuffers(b, ws, &stack[i])
+			}
+			clear(stack)
+			ws.layerStack = stack[:0]
+		}
 	}()
 	step := 0
 	for _, sp := range spans {
@@ -2502,16 +2877,14 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 					curClip = curClip.Intersect(cmd.pxBounds)
 				}
 				if ld.layer.Bounds != nil && !curClip.Empty() {
-					lb := ld.layer.Bounds.Transform(ld.matrix)
-					curClip = curClip.Intersect(rectToPixelBounds(lb))
+					curClip = curClip.Intersect(ld.layerBounds)
 				}
 				needOffscreen := ld.layer.needsOffscreen() || curKnockout != nil
 				if !ld.layer.Clip.Empty() && !curClip.Empty() {
-					cb := ld.layer.Clip.Bounds().Transform(ld.matrix)
-					curClip = curClip.Intersect(rectToPixelBounds(cb))
+					curClip = curClip.Intersect(ld.clipBounds)
 					if !curClip.Empty() {
-						if rectBounds, isRect := pathAxisAlignedPixelRect(ld.layer.Clip, ld.matrix); isRect {
-							curClip = curClip.Intersect(rectBounds)
+						if ld.hasClipAxis {
+							curClip = curClip.Intersect(ld.clipAxisRect)
 						} else {
 							maskBuf, maskPoolBuf, maskBytes, err := allocTileMask(b, ws, tileRect)
 							if err != nil {
@@ -2531,21 +2904,7 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 								return err
 							}
 							tw := tileRect.Dx()
-							ras.sweepBatch(ld.layer.ClipRule, func(batch []aaSpan) {
-								for _, sp := range batch {
-									rowOff := (sp.y - tileRect.Min.Y) * tw
-									if curMask != nil {
-										for x := sp.x0; x < sp.x1; x++ {
-											idx := rowOff + (x - tileRect.Min.X)
-											maskBuf[idx] = uint8(div255(uint32(sp.cov) * uint32(curMask[idx])))
-										}
-									} else {
-										for x := sp.x0; x < sp.x1; x++ {
-											maskBuf[rowOff+(x-tileRect.Min.X)] = sp.cov
-										}
-									}
-								}
-							})
+							ras.sweepToAlphaMask(ld.layer.ClipRule, maskBuf, tw, tileRect.Min, curMask)
 							if needOffscreen {
 								st.layerMask = maskBuf
 							} else {
@@ -2800,7 +3159,7 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 				if drawClip.Empty() {
 					continue
 				}
-				drawCompiledGlyphRun(cmd, &arena.glyphs[cmd.dataIdx], curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curNonIso, curTracker, opts)
+				drawCompiledGlyphRun(cmd, arena, &arena.glyphs[cmd.dataIdx], curTarget, curOrigin, tileRect, drawClip, curMask, curKnockout, curNonIso, curTracker, opts)
 			case opDrawImage:
 				img := &arena.images[cmd.dataIdx]
 				if cmd.flags&opFlagHasInv == 0 || img.surface == nil {
@@ -2827,24 +3186,24 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 	return nil
 }
 
-// sliceGlyphsByClip 利用瓦片范围索引O(1)截取与当前绘制裁剪框相交的连续字形子切片
-// 入参: gd 编译字形数据, drawClip 当前裁剪矩形
+// sliceGlyphsByClip 利用扁平Arena中的瓦片范围索引O(1)截取与当前绘制裁剪框相交的连续字形子切片
+// 入参: arena 冷数据仓库, gd 编译字形数据, drawClip 当前裁剪矩形
 // 返回: []compiledGlyph 相交子切片
-func sliceGlyphsByClip(gd *compiledGlyphData, drawClip image.Rectangle) []compiledGlyph {
-	glyphs := gd.glyphs
-	ti := gd.tileIndex
-	if ti == nil || len(glyphs) == 0 {
+func sliceGlyphsByClip(arena *compiledOpArena, gd *compiledGlyphData, drawClip image.Rectangle) []compiledGlyph {
+	glyphs := arena.glyphPool[gd.glyphStart:gd.glyphEnd]
+	if gd.tileIdx < 0 || len(glyphs) == 0 {
 		return glyphs
 	}
+	ti := &arena.glyphTileIdx[gd.tileIdx]
 	var b0, b1 int
 	if ti.vertical {
-		b0 = (drawClip.Min.Y >> 7) - ti.minBucket
-		b1 = ((drawClip.Max.Y - 1) >> 7) - ti.minBucket
+		b0 = (drawClip.Min.Y >> 7) - int(ti.minBucket)
+		b1 = ((drawClip.Max.Y - 1) >> 7) - int(ti.minBucket)
 	} else {
-		b0 = (drawClip.Min.X >> 7) - ti.minBucket
-		b1 = ((drawClip.Max.X - 1) >> 7) - ti.minBucket
+		b0 = (drawClip.Min.X >> 7) - int(ti.minBucket)
+		b1 = ((drawClip.Max.X - 1) >> 7) - int(ti.minBucket)
 	}
-	nBuckets := len(ti.start)
+	nBuckets := int(ti.count)
 	if b1 < 0 || b0 >= nBuckets {
 		return nil
 	}
@@ -2854,8 +3213,11 @@ func sliceGlyphsByClip(gd *compiledGlyphData, drawClip image.Rectangle) []compil
 	if b1 >= nBuckets {
 		b1 = nBuckets - 1
 	}
+	off := int(ti.off)
+	starts := arena.glyphTileStart[off : off+nBuckets]
+	ends := arena.glyphTileEnd[off : off+nBuckets]
 	if b0 == b1 {
-		s, e := int(ti.start[b0]), int(ti.end[b0])
+		s, e := int(starts[b0]), int(ends[b0])
 		if s >= e {
 			return nil
 		}
@@ -2864,8 +3226,8 @@ func sliceGlyphsByClip(gd *compiledGlyphData, drawClip image.Rectangle) []compil
 	s := len(glyphs)
 	e := 0
 	for b := b0; b <= b1; b++ {
-		sb := int(ti.start[b])
-		eb := int(ti.end[b])
+		sb := int(starts[b])
+		eb := int(ends[b])
 		if sb < eb {
 			if sb < s {
 				s = sb
@@ -2882,9 +3244,9 @@ func sliceGlyphsByClip(gd *compiledGlyphData, drawClip image.Rectangle) []compil
 }
 
 // drawCompiledGlyphRun 将已缓存的字形Alpha8位图序列按瓦片范围裁剪并贴图合成至目标表面
-// 入参: cmd 编译后的字形运行热头, gd 字形冷数据, target 目标表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态, ng 可选非隔离透明组, tr 可选形状跟踪器, opts 渲染选项
-func drawCompiledGlyphRun(cmd *compiledOp, gd *compiledGlyphData, target *Surface, origin image.Point, tileRect, drawClip image.Rectangle, clipMask []byte, ks *knockoutState, ng *nonIsolatedGroup, tr *shapeTracker, opts RenderOptions) {
-	glyphs := sliceGlyphsByClip(gd, drawClip)
+// 入参: cmd 编译后的字形运行热头, arena 冷数据仓库, gd 字形冷数据, target 目标表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态, ng 可选非隔离透明组, tr 可选形状跟踪器, opts 渲染选项
+func drawCompiledGlyphRun(cmd *compiledOp, arena *compiledOpArena, gd *compiledGlyphData, target *Surface, origin image.Point, tileRect, drawClip image.Rectangle, clipMask []byte, ks *knockoutState, ng *nonIsolatedGroup, tr *shapeTracker, opts RenderOptions) {
+	glyphs := sliceGlyphsByClip(arena, gd, drawClip)
 	if len(glyphs) == 0 {
 		return
 	}
@@ -3125,7 +3487,7 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, arena *compiledOp
 	const inv255 = float32(1.0 / 255.0)
 	ras.sweepBatch(cmd.rule, func(spans []aaSpan) {
 		for _, sp := range spans {
-			y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
+			y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
 			dy := y - origin.Y
 			mRow := (y - tileRect.Min.Y) * tw
 			row := pe.beginRow(y, x0)
@@ -3173,7 +3535,7 @@ func fillMeshSpansRGBA8(ras *analyticRasterizer, rule FillRule, mesh *meshBVH, p
 	normalBlend := blend == BlendNormal
 	ras.sweepBatch(rule, func(spans []aaSpan) {
 		for _, sp := range spans {
-			y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
+			y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
 			dy := y - origin.Y
 			row := target.Data[dy*target.Stride:]
 			mRow := (y - tileRect.Min.Y) * tw
@@ -3325,7 +3687,7 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 		fastPad := affine && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
 		ras.sweepBatch(rule, func(spans []aaSpan) {
 			for _, sp := range spans {
-				y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
+				y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
 				dy := y - origin.Y
 				row := target.Data[dy*target.Stride:]
 				mRow := (y - tileRect.Min.Y) * tw
@@ -3486,7 +3848,7 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 			r8, g8, b8, a8 := uint8(bgPx), uint8(bgPx>>8), uint8(bgPx>>16), uint8(bgPx>>24)
 			ras.sweepBatch(rule, func(spans []aaSpan) {
 				for _, sp := range spans {
-					y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
+					y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
 					dy := y - origin.Y
 					row := target.Data[dy*target.Stride:]
 					if normalBlend && clipMask == nil {
@@ -3522,7 +3884,7 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 		}
 		ras.sweepBatch(rule, func(spans []aaSpan) {
 			for _, sp := range spans {
-				y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
+				y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
 				dy := y - origin.Y
 				row := target.Data[dy*target.Stride:]
 				mRow := (y - tileRect.Min.Y) * tw
@@ -3619,7 +3981,7 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 	}
 	ras.sweepBatch(rule, func(spans []aaSpan) {
 		for _, sp := range spans {
-			y, x0, x1, cov := sp.y, sp.x0, sp.x1, sp.cov
+			y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
 			dy := y - origin.Y
 			row := target.Data[dy*target.Stride:]
 			mRow := (y - tileRect.Min.Y) * tw
@@ -4055,10 +4417,10 @@ func evalGradientLUTAt(kind PaintKind, g *GradientSpec, lut *[1024]uint32, bgPx 
 	return 0, false
 }
 
-// compilePatternSurface 在场景编译阶段按各向异性缩放预光栅化底纹瓷砖（支持重叠平铺周期合并与帧内去重缓存）
-// 入参: b 预算跟踪器, paint 着色器, mat 图元设备矩阵, cache 帧内底纹缓存
+// compilePatternSurface 在场景编译阶段按各向异性缩放预光栅化底纹瓷砖（支持重叠平铺周期合并与帧内懒建去重缓存）
+// 入参: b 预算跟踪器, paint 着色器, mat 图元设备矩阵, cache 帧内底纹缓存指针
 // 返回: *Surface 瓷砖像素表面, Rect 逻辑瓷砖区域, error 内存限额或渲染错误
-func compilePatternSurface(b *budget, paint Paint, mat Matrix, cache map[patternCacheKey]compiledPattern) (*Surface, Rect, error) {
+func compilePatternSurface(b *budget, paint Paint, mat Matrix, cache *map[patternCacheKey]compiledPattern) (*Surface, Rect, error) {
 	if paint.Kind != PaintPattern || paint.Pattern == nil {
 		return nil, Rect{}, nil
 	}
@@ -4100,8 +4462,8 @@ func compilePatternSurface(b *budget, paint Paint, mat Matrix, cache map[pattern
 		w:       w,
 		h:       h,
 	}
-	if cache != nil {
-		if hit, ok := cache[key]; ok {
+	if cache != nil && *cache != nil {
+		if hit, ok := (*cache)[key]; ok {
 			return hit.surf, hit.tile, nil
 		}
 	}
@@ -4148,7 +4510,10 @@ func compilePatternSurface(b *budget, paint Paint, mat Matrix, cache map[pattern
 		}
 	}
 	if cache != nil {
-		cache[key] = compiledPattern{surf: surf, tile: tile}
+		if *cache == nil {
+			*cache = make(map[patternCacheKey]compiledPattern)
+		}
+		(*cache)[key] = compiledPattern{surf: surf, tile: tile}
 	}
 	return surf, tile, nil
 }
@@ -4965,6 +5330,7 @@ func (ws *tileWorkspace) lookupSoftMask(b *budget, mask *SoftMask, mat Matrix, r
 		*old = softMaskCacheEntry{}
 	}
 	ws.maskStamp++
+	ws.maskUsed |= 1 << uint(slotIdx)
 	ws.maskCache[slotIdx] = softMaskCacheEntry{
 		mask:     mask,
 		mat:      mat,
@@ -4978,10 +5344,16 @@ func (ws *tileWorkspace) lookupSoftMask(b *budget, mask *SoftMask, mat Matrix, r
 	return surf, nil
 }
 
-// clearSoftMasks 归还瓦片工作区LRU缓存中全部软蒙版离屏缓冲并扣减预算记账
+// clearSoftMasks 按脏位图精确归还瓦片工作区LRU缓存中活跃的软蒙版离屏缓冲并扣减预算记账
 // 入参: b 预算跟踪器
 func (ws *tileWorkspace) clearSoftMasks(b *budget) {
-	for i := range softMaskLRUCap {
+	used := ws.maskUsed
+	if used == 0 {
+		return
+	}
+	for used != 0 {
+		i := bits.TrailingZeros8(used)
+		used &= used - 1
 		e := &ws.maskCache[i]
 		if !e.valid {
 			continue
@@ -4992,6 +5364,7 @@ func (ws *tileWorkspace) clearSoftMasks(b *budget) {
 		}
 		*e = softMaskCacheEntry{}
 	}
+	ws.maskUsed = 0
 	ws.maskStamp = 0
 }
 

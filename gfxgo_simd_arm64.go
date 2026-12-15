@@ -71,10 +71,10 @@ func blitGlyphSolidNEON(dst, alpha *byte, srcRGBA uint32, count int, dstOpaque u
 //go:noescape
 func blendPremulRowNEON(dst, src *byte, count int, opByte uint32)
 
-// resampleHorizBilinearU16NEON 使用NEON内核执行2-tap双线性14位定点水平卷积
+// resampleHorizBilinearU16NEON 使用NEON内核执行12B紧凑2-tap双线性14位定点水平卷积
 //
 //go:noescape
-func resampleHorizBilinearU16NEON(sRow *byte, taps *axisTap, hRow *[4]uint16, outN int)
+func resampleHorizBilinearU16NEON(sRow *byte, taps *horizBilinearTap, hRow *[4]uint16, outN int)
 
 // writeVertFixedRowNEON 使用NEON内核执行14位定点垂直卷积并输出RGBA8行
 //
@@ -95,6 +95,21 @@ func jpegFDCTLLMNEON(b *[64]int32)
 //
 //go:noescape
 func rgbaAllOpaqueNEON(pix *byte, n int) bool
+
+// ycbcr444RowToRGBANEON 使用NEON内核将4:4:4/4:4:0行精确饱和打包为不透明RGBA8行
+//
+//go:noescape
+func ycbcr444RowToRGBANEON(dst, yRow, cbRow, crRow *byte, count int)
+
+// ycbcr42xRowToRGBANEON 使用NEON内核将4:2:0/4:2:2单行色度对精确饱和打包为不透明RGBA8行
+//
+//go:noescape
+func ycbcr42xRowToRGBANEON(dst, yRow, cbRow, crRow *byte, pairs int)
+
+// ycbcr420DualRowToRGBANEON 使用NEON内核将4:2:0双行共享色度对精确饱和打包为两行不透明RGBA8
+//
+//go:noescape
+func ycbcr420DualRowToRGBANEON(dst0, dst1, yRow0, yRow1, cbRow, crRow *byte, pairs int)
 
 // simdAdler32Update 通过NEON内核增量更新Adler-32校验和并处理尾段
 // 入参: adler 当前校验和, p 待累加字节切片
@@ -253,27 +268,31 @@ func simdBlendSolidSpan(dst []byte, sr, sg, sb, sa uint8, count int) {
 	}
 }
 
-// simdBlitGlyphSolid 通过NEON精确div255内核执行不透明纯色字形贴图合成
-// 入参: dst 目标RGBA8行, alpha 覆盖率行, r/g/b 源颜色, count 像素数, dstOpaque 目标表面是否全不透明
-func simdBlitGlyphSolid(dst, alpha []byte, r, g, b uint8, count int, dstOpaque bool) {
-	if count <= 0 {
+// simdBlitGlyphRectSolid 按行通过NEON内核执行不透明纯色字形2D矩形合成
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, r/g/b 源颜色, w 宽度, h 高度, dstOpaque 目标表面是否全不透明
+func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride int, r, g, b uint8, w, h int, dstOpaque bool) {
+	if w <= 0 || h <= 0 {
 		return
 	}
-	if count < 4 {
-		simdBlitGlyphSolidGeneric(dst, alpha, r, g, b, count, dstOpaque)
+	if w < 4 {
+		simdBlitGlyphRectSolidGeneric(dst, dstStride, alpha, alphaStride, r, g, b, w, h, dstOpaque)
 		return
 	}
-	_ = dst[count*4-1]
-	_ = alpha[count-1]
-	vec := count &^ 3
+	vec := w &^ 3
 	srcRGBA := uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
 	var opFlag uint32
 	if dstOpaque {
 		opFlag = 1
 	}
-	blitGlyphSolidNEON(&dst[0], &alpha[0], srcRGBA, vec, opFlag)
-	if vec < count {
-		simdBlitGlyphSolidGeneric(dst[vec*4:], alpha[vec:], r, g, b, count-vec, dstOpaque)
+	for y := range h {
+		dRow := dst[y*dstStride:]
+		aRow := alpha[y*alphaStride:]
+		_ = dRow[w*4-1]
+		_ = aRow[w-1]
+		blitGlyphSolidNEON(&dRow[0], &aRow[0], srcRGBA, vec, opFlag)
+		if vec < w {
+			simdBlitGlyphSolidGeneric(dRow[vec*4:], aRow[vec:], r, g, b, w-vec, dstOpaque)
+		}
 	}
 }
 
@@ -296,9 +315,9 @@ func simdBlendPremulRow(dst, src []byte, count int, opByte uint32) {
 	}
 }
 
-// simdResampleHorizBilinearU16 通过NEON内核执行2-tap双线性14位定点水平卷积
-// 入参: sRow 源RGBA8行, taps 采样权重数组, hRow 输出uint16行, outN 输出像素数
-func simdResampleHorizBilinearU16(sRow []byte, taps []axisTap, hRow [][4]uint16, outN int) {
+// simdResampleHorizBilinearU16 通过NEON 12B紧凑tap内核执行2-tap双线性14位定点水平卷积
+// 入参: sRow 源RGBA8行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizBilinearU16(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
 	if outN <= 0 {
 		return
 	}
@@ -306,12 +325,12 @@ func simdResampleHorizBilinearU16(sRow []byte, taps []axisTap, hRow [][4]uint16,
 		simdResampleHorizBilinearU16Generic(sRow, taps, hRow, outN)
 		return
 	}
-	_ = taps[outN*2-1]
+	_ = taps[outN-1]
 	_ = hRow[outN-1]
 	vec := outN &^ 1
 	resampleHorizBilinearU16NEON(&sRow[0], &taps[0], &hRow[0], vec)
 	if vec < outN {
-		simdResampleHorizBilinearU16Generic(sRow, taps[vec*2:], hRow[vec:], outN-vec)
+		simdResampleHorizBilinearU16Generic(sRow, taps[vec:], hRow[vec:], outN-vec)
 	}
 }
 
@@ -361,6 +380,13 @@ func simdJPEGFDCTLLM(b *[64]int32) {
 	jpegFDCTLLMNEON(b)
 }
 
+// simdJPEGQuantizeNatural 按自然序无除法量化8x8块并产出64-bit非零位图
+// 入参: raw 8x8 FDCT系数块, half 自然序半步长表, recip 自然序32位倒数表, dst 自然序int16量化输出
+// 返回: uint64 64-bit自然序非零位图
+func simdJPEGQuantizeNatural(raw *[64]int32, half *[64]int32, recip *[64]uint32, dst *[64]int16) uint64 {
+	return simdJPEGQuantizeNaturalGeneric(raw, half, recip, dst)
+}
+
 // simdRGBAAllOpaque 通过NEON 64B/拍内核检查RGBA行像素是否全不透明
 // 入参: row 4字节对齐的RGBA像素行字节切片
 // 返回: bool 是否全不透明
@@ -377,4 +403,69 @@ func simdRGBAAllOpaque(row []byte) bool {
 		return simdRGBAAllOpaqueGeneric(row[vecN:n])
 	}
 	return true
+}
+
+// simdYCbCr444RowToRGBA 通过NEON精确饱和打包内核转换4:4:4/4:4:0行至不透明RGBA8行
+// 入参: dst 目标RGBA8行, yRow 亮度行, cbRow Cb行, crRow Cr行, count 像素数
+func simdYCbCr444RowToRGBA(dst, yRow, cbRow, crRow []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 8 {
+		simdYCbCr444RowToRGBAGeneric(dst, yRow, cbRow, crRow, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = yRow[count-1]
+	_ = cbRow[count-1]
+	_ = crRow[count-1]
+	vec := count &^ 7
+	ycbcr444RowToRGBANEON(&dst[0], &yRow[0], &cbRow[0], &crRow[0], vec)
+	if vec < count {
+		simdYCbCr444RowToRGBAGeneric(dst[vec*4:], yRow[vec:], cbRow[vec:], crRow[vec:], count-vec)
+	}
+}
+
+// simdYCbCr42xRowToRGBA 通过NEON精确饱和打包内核转换4:2:0/4:2:2单行色度对至不透明RGBA8行
+// 入参: dst 目标RGBA8行, yRow 亮度行, cbRow Cb行, crRow Cr行, pairs 色度对数
+func simdYCbCr42xRowToRGBA(dst, yRow, cbRow, crRow []byte, pairs int) {
+	if pairs <= 0 {
+		return
+	}
+	if pairs < 4 {
+		simdYCbCr42xRowToRGBAGeneric(dst, yRow, cbRow, crRow, pairs)
+		return
+	}
+	_ = dst[pairs*8-1]
+	_ = yRow[pairs*2-1]
+	_ = cbRow[pairs-1]
+	_ = crRow[pairs-1]
+	vec := pairs &^ 3
+	ycbcr42xRowToRGBANEON(&dst[0], &yRow[0], &cbRow[0], &crRow[0], vec)
+	if vec < pairs {
+		simdYCbCr42xRowToRGBAGeneric(dst[vec*8:], yRow[vec*2:], cbRow[vec:], crRow[vec:], pairs-vec)
+	}
+}
+
+// simdYCbCr420DualRowToRGBA 通过NEON双行共享色度精确饱和打包内核转换4:2:0两行至不透明RGBA8
+// 入参: dst0 偶行RGBA8, dst1 奇行RGBA8, yRow0 偶行亮度, yRow1 奇行亮度, cbRow 共享Cb行, crRow 共享Cr行, pairs 色度对数
+func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pairs int) {
+	if pairs <= 0 {
+		return
+	}
+	if pairs < 4 {
+		simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow, pairs)
+		return
+	}
+	_ = dst0[pairs*8-1]
+	_ = dst1[pairs*8-1]
+	_ = yRow0[pairs*2-1]
+	_ = yRow1[pairs*2-1]
+	_ = cbRow[pairs-1]
+	_ = crRow[pairs-1]
+	vec := pairs &^ 3
+	ycbcr420DualRowToRGBANEON(&dst0[0], &dst1[0], &yRow0[0], &yRow1[0], &cbRow[0], &crRow[0], vec)
+	if vec < pairs {
+		simdYCbCr420DualRowToRGBAGeneric(dst0[vec*8:], dst1[vec*8:], yRow0[vec*2:], yRow1[vec*2:], cbRow[vec:], crRow[vec:], pairs-vec)
+	}
 }

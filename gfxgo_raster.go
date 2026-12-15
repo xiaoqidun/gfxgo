@@ -15,6 +15,7 @@
 package gfxgo
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -45,11 +46,11 @@ type aaCell struct {
 	next  int32
 }
 
-// aaSpan 表示单条水平覆盖率跨度，供栈上批量回调复用
+// aaSpan 表示单条水平覆盖率跨度，供结构体复用批缓冲零逃逸批量回调
 type aaSpan struct {
-	y   int
-	x0  int
-	x1  int
+	y   int32
+	x0  int32
+	x1  int32
 	cov uint8
 }
 
@@ -91,6 +92,7 @@ type analyticRasterizer struct {
 	edgeCells  int
 	minY       int
 	maxY       int
+	spanBatch  [64]aaSpan
 }
 
 // acquireRasterizer 从复用池借出并初始化裁剪区域的解析光栅器
@@ -1342,7 +1344,7 @@ func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
 	r.addCellSparse(row, x, cover, area)
 }
 
-// sweepBatch 仅扫描活跃行活跃区间并以64项栈上批缓冲批量回调输出覆盖率跨度
+// sweepBatch 仅扫描活跃行活跃区间并以64项内嵌批缓冲零逃逸批量回调输出覆盖率跨度
 // 入参: rule 填充规则, emit 跨度批回调
 func (r *analyticRasterizer) sweepBatch(rule FillRule, emit func(spans []aaSpan)) {
 	if r.minY >= r.maxY {
@@ -1351,10 +1353,10 @@ func (r *analyticRasterizer) sweepBatch(rule FillRule, emit func(spans []aaSpan)
 	w := r.clip.Dx()
 	minX := r.clip.Min.X
 	minY := r.clip.Min.Y
-	var batch [64]aaSpan
+	batch := r.spanBatch[:]
 	nb := 0
 	push := func(y, x0, x1 int, cov uint8) {
-		batch[nb] = aaSpan{y: y, x0: x0, x1: x1, cov: cov}
+		batch[nb] = aaSpan{y: int32(y), x0: int32(x0), x1: int32(x1), cov: cov}
 		nb++
 		if nb == len(batch) {
 			emit(batch[:nb])
@@ -1557,7 +1559,465 @@ func (r *analyticRasterizer) sweepBatch(rule FillRule, emit func(spans []aaSpan)
 	}
 }
 
-// blendSolidClippedSpanRGBA8 将纯色预乘RGBA8跨度结合可选裁剪掩码与混合模式写入目标行
+// writeAlphaMaskSpan 将单条覆盖率跨度写入Alpha8掩码行（可选与前序掩码按div255相乘）
+// 入参: dstRow 目标掩码行切片, prevRow 可选前序掩码行切片, lx0 起始相对X, lx1 结束相对X, cov 覆盖率
+func writeAlphaMaskSpan(dstRow, prevRow []byte, lx0, lx1 int, cov uint8) {
+	if prevRow == nil {
+		dstSpan := dstRow[lx0:lx1]
+		for i := range dstSpan {
+			dstSpan[i] = cov
+		}
+		return
+	}
+	if cov == 255 {
+		copy(dstRow[lx0:lx1], prevRow[lx0:lx1])
+		return
+	}
+	dstSpan := dstRow[lx0:lx1]
+	prevSpan := prevRow[lx0:lx1]
+	c32 := uint32(cov)
+	for i := range dstSpan {
+		dstSpan[i] = uint8(div255(c32 * uint32(prevSpan[i])))
+	}
+}
+
+// sweepToAlphaMask 零闭包直写解析光栅器覆盖率至Alpha8掩码缓冲并返回实际非零相对包围盒
+// 入参: rule 填充规则, dst 目标Alpha8缓冲, stride 目标行步长, origin 缓冲左上角像素原点, prevMask 可选前序裁剪掩码
+// 返回: minX 最小相对X, minY 最小相对Y, maxX 最大相对X, maxY 最大相对Y
+func (r *analyticRasterizer) sweepToAlphaMask(rule FillRule, dst []byte, stride int, origin image.Point, prevMask []byte) (minX, minY, maxX, maxY int) {
+	minX, minY = math.MaxInt, math.MaxInt
+	maxX, maxY = -1, -1
+	if r.minY >= r.maxY {
+		return minX, minY, maxX, maxY
+	}
+	w := r.clip.Dx()
+	offX := r.clip.Min.X - origin.X
+	offY := r.clip.Min.Y - origin.Y
+	if r.dense {
+		if r.denseBit {
+			for row := r.minY; row < r.maxY; row++ {
+				m0 := r.rowMask[row][0]
+				m1 := r.rowMask[row][1]
+				if m0|m1 == 0 {
+					continue
+				}
+				base := row * w
+				cellRow := r.denseCells[base : base+w]
+				ly := offY + row
+				rowOff := ly * stride
+				dstRow := dst[rowOff : rowOff+stride]
+				var prevRow []byte
+				if prevMask != nil {
+					prevRow = prevMask[rowOff : rowOff+stride]
+				}
+				rowMinX, rowMaxX := math.MaxInt, -1
+				cover := int32(0)
+				for m0 != 0 {
+					x := bits.TrailingZeros64(m0)
+					m0 &= m0 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m0 != 0 {
+						spanEnd = bits.TrailingZeros64(m0)
+					} else if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if a == spanA {
+								lx0, lx1 := offX+x, offX+spanEnd
+								writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, a)
+								if lx0 < rowMinX {
+									rowMinX = lx0
+								}
+								if lx1-1 > rowMaxX {
+									rowMaxX = lx1 - 1
+								}
+								continue
+							}
+							lx0 := offX + x
+							writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+							if lx0 < rowMinX {
+								rowMinX = lx0
+							}
+							if lx0 > rowMaxX {
+								rowMaxX = lx0
+							}
+						}
+						if spanA > 0 {
+							lx0, lx1 := offX+spanStart, offX+spanEnd
+							writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, spanA)
+							if lx0 < rowMinX {
+								rowMinX = lx0
+							}
+							if lx1-1 > rowMaxX {
+								rowMaxX = lx1 - 1
+							}
+						}
+					} else if a > 0 {
+						lx0 := offX + x
+						writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+						if lx0 < rowMinX {
+							rowMinX = lx0
+						}
+						if lx0 > rowMaxX {
+							rowMaxX = lx0
+						}
+					}
+				}
+				for m1 != 0 {
+					x := 64 + bits.TrailingZeros64(m1)
+					m1 &= m1 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if a == spanA {
+								lx0, lx1 := offX+x, offX+spanEnd
+								writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, a)
+								if lx0 < rowMinX {
+									rowMinX = lx0
+								}
+								if lx1-1 > rowMaxX {
+									rowMaxX = lx1 - 1
+								}
+								continue
+							}
+							lx0 := offX + x
+							writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+							if lx0 < rowMinX {
+								rowMinX = lx0
+							}
+							if lx0 > rowMaxX {
+								rowMaxX = lx0
+							}
+						}
+						if spanA > 0 {
+							lx0, lx1 := offX+spanStart, offX+spanEnd
+							writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, spanA)
+							if lx0 < rowMinX {
+								rowMinX = lx0
+							}
+							if lx1-1 > rowMaxX {
+								rowMaxX = lx1 - 1
+							}
+						}
+					} else if a > 0 {
+						lx0 := offX + x
+						writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+						if lx0 < rowMinX {
+							rowMinX = lx0
+						}
+						if lx0 > rowMaxX {
+							rowMaxX = lx0
+						}
+					}
+				}
+				if rowMinX <= rowMaxX {
+					if rowMinX < minX {
+						minX = rowMinX
+					}
+					if rowMaxX > maxX {
+						maxX = rowMaxX
+					}
+					if ly < minY {
+						minY = ly
+					}
+					if ly > maxY {
+						maxY = ly
+					}
+				}
+			}
+			return minX, minY, maxX, maxY
+		}
+		for row := r.minY; row < r.maxY; row++ {
+			lo := int(r.rowMinX[row])
+			hi := int(r.rowMaxX[row])
+			if lo > hi {
+				continue
+			}
+			limit := hi + 1
+			base := row * w
+			cellRow := r.denseCells[base : base+limit]
+			ly := offY + row
+			rowOff := ly * stride
+			dstRow := dst[rowOff : rowOff+stride]
+			var prevRow []byte
+			if prevMask != nil {
+				prevRow = prevMask[rowOff : rowOff+stride]
+			}
+			rowMinX, rowMaxX := math.MaxInt, -1
+			cover := int32(0)
+			x := lo
+			for x < limit {
+				c := cellRow[x]
+				if c == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					x0 := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if spanA > 0 {
+						lx0, lx1 := offX+x0, offX+x
+						writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, spanA)
+						if lx0 < rowMinX {
+							rowMinX = lx0
+						}
+						if lx1-1 > rowMaxX {
+							rowMaxX = lx1 - 1
+						}
+					}
+					continue
+				}
+				area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+				a := calcCoverage(area, rule)
+				cover += c.cover
+				x0 := x
+				x++
+				if x < limit && cellRow[x] == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					spanStart := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if a > 0 {
+						if a == spanA {
+							lx0, lx1 := offX+x0, offX+x
+							writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, a)
+							if lx0 < rowMinX {
+								rowMinX = lx0
+							}
+							if lx1-1 > rowMaxX {
+								rowMaxX = lx1 - 1
+							}
+							continue
+						}
+						lx0 := offX + x0
+						writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+						if lx0 < rowMinX {
+							rowMinX = lx0
+						}
+						if lx0 > rowMaxX {
+							rowMaxX = lx0
+						}
+					}
+					if spanA > 0 {
+						lx0, lx1 := offX+spanStart, offX+x
+						writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, spanA)
+						if lx0 < rowMinX {
+							rowMinX = lx0
+						}
+						if lx1-1 > rowMaxX {
+							rowMaxX = lx1 - 1
+						}
+					}
+				} else if a > 0 {
+					lx0 := offX + x0
+					writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+					if lx0 < rowMinX {
+						rowMinX = lx0
+					}
+					if lx0 > rowMaxX {
+						rowMaxX = lx0
+					}
+				}
+			}
+			if limit < w {
+				if tailA := calcCoverage(cover<<(aaShift+1), rule); tailA > 0 {
+					lx0, lx1 := offX+limit, offX+w
+					writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, tailA)
+					if lx0 < rowMinX {
+						rowMinX = lx0
+					}
+					if lx1-1 > rowMaxX {
+						rowMaxX = lx1 - 1
+					}
+				}
+			}
+			if rowMinX <= rowMaxX {
+				if rowMinX < minX {
+					minX = rowMinX
+				}
+				if rowMaxX > maxX {
+					maxX = rowMaxX
+				}
+				if ly < minY {
+					minY = ly
+				}
+				if ly > maxY {
+					maxY = ly
+				}
+			}
+		}
+		return minX, minY, maxX, maxY
+	}
+	for row := r.minY; row < r.maxY; row++ {
+		head := r.rowHead[row]
+		if head == -1 {
+			continue
+		}
+		rc := r.rowCells[:0]
+		for idx := head; idx != -1; idx = r.cells[idx].next {
+			rc = append(rc, r.cells[idx])
+		}
+		r.rowCells = rc
+		sortAACells(rc)
+		ly := offY + row
+		rowOff := ly * stride
+		dstRow := dst[rowOff : rowOff+stride]
+		var prevRow []byte
+		if prevMask != nil {
+			prevRow = prevMask[rowOff : rowOff+stride]
+		}
+		rowMinX, rowMaxX := math.MaxInt, -1
+		cover := int32(0)
+		i := 0
+		n := len(rc)
+		for i < n {
+			x := int(rc[i].x)
+			cellCov := rc[i].cover
+			cellArea := rc[i].area
+			i++
+			for i < n && int(rc[i].x) == x {
+				cellCov += rc[i].cover
+				cellArea += rc[i].area
+				i++
+			}
+			area := (cover << (aaShift + 1)) + (cellCov << (aaShift + 1)) - cellArea
+			a := calcCoverage(area, rule)
+			cover += cellCov
+			spanEnd := w
+			if i < n {
+				if nx := int(rc[i].x); nx < spanEnd {
+					spanEnd = nx
+				}
+			}
+			spanStart := x + 1
+			if spanStart < spanEnd {
+				spanA := calcCoverage(cover<<(aaShift+1), rule)
+				if a > 0 && x >= 0 && x < w {
+					if a == spanA {
+						lx0, lx1 := offX+x, offX+spanEnd
+						writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, a)
+						if lx0 < rowMinX {
+							rowMinX = lx0
+						}
+						if lx1-1 > rowMaxX {
+							rowMaxX = lx1 - 1
+						}
+						continue
+					}
+					lx0 := offX + x
+					writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+					if lx0 < rowMinX {
+						rowMinX = lx0
+					}
+					if lx0 > rowMaxX {
+						rowMaxX = lx0
+					}
+				}
+				if spanA > 0 {
+					lx0, lx1 := offX+spanStart, offX+spanEnd
+					writeAlphaMaskSpan(dstRow, prevRow, lx0, lx1, spanA)
+					if lx0 < rowMinX {
+						rowMinX = lx0
+					}
+					if lx1-1 > rowMaxX {
+						rowMaxX = lx1 - 1
+					}
+				}
+			} else if a > 0 && x >= 0 && x < w {
+				lx0 := offX + x
+				writeAlphaMaskSpan(dstRow, prevRow, lx0, lx0+1, a)
+				if lx0 < rowMinX {
+					rowMinX = lx0
+				}
+				if lx0 > rowMaxX {
+					rowMaxX = lx0
+				}
+			}
+		}
+		if rowMinX <= rowMaxX {
+			if rowMinX < minX {
+				minX = rowMinX
+			}
+			if rowMaxX > maxX {
+				maxX = rowMaxX
+			}
+			if ly < minY {
+				minY = ly
+			}
+			if ly > maxY {
+				maxY = ly
+			}
+		}
+	}
+	return minX, minY, maxX, maxY
+}
+
+// blendSolidNormalSpanRGBA8 对无裁剪掩码的常规SourceOver纯色跨度执行零分支快速直写或SWAR混合
+// 入参: rowBase 对齐至clip.Min.X的目标行切片, x0 相对起始X, x1 相对结束X, px 预乘纯色, px32 小端打包纯色, opaque 源是否全不透明, cov 覆盖率[1..255]
+func blendSolidNormalSpanRGBA8(rowBase []byte, x0, x1 int, px color.RGBA, px32 uint32, opaque bool, cov uint8) {
+	cnt := x1 - x0
+	off := x0 * 4
+	if cov == 255 && opaque {
+		if cnt == 1 {
+			binary.LittleEndian.PutUint32(rowBase[off:], px32)
+			return
+		}
+		simdFillSolid32(rowBase[off:], px32, cnt)
+		return
+	}
+	if cnt == 1 {
+		var cr, cg, cb, ca uint32
+		if cov == 255 {
+			cr, cg, cb, ca = uint32(px.R), uint32(px.G), uint32(px.B), uint32(px.A)
+		} else {
+			c := uint32(cov)
+			cr = div255(uint32(px.R) * c)
+			cg = div255(uint32(px.G) * c)
+			cb = div255(uint32(px.B) * c)
+			ca = div255(uint32(px.A) * c)
+		}
+		if ca == 0 {
+			return
+		}
+		inv := 255 - ca
+		dst := rowBase[off:]
+		if cr <= ca && cg <= ca && cb <= ca {
+			d := binary.LittleEndian.Uint32(dst)
+			rb := (d&0x00FF00FF)*inv + 0x00800080
+			rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+			ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			binary.LittleEndian.PutUint32(dst, ((cr|cb<<16)+rb)|(((cg|ca<<16)+ga)<<8))
+			return
+		}
+		dst[0] = uint8(min(255, cr+div255(uint32(dst[0])*inv)))
+		dst[1] = uint8(min(255, cg+div255(uint32(dst[1])*inv)))
+		dst[2] = uint8(min(255, cb+div255(uint32(dst[2])*inv)))
+		dst[3] = uint8(min(255, ca+div255(uint32(dst[3])*inv)))
+		return
+	}
+	blendSolidSpanRGBA8(rowBase[off:], px.R, px.G, px.B, px.A, cov, cnt)
+}
+
+// blendSolidClippedSpanRGBA8 将纯色预乘RGBA8跨度结合可选裁剪掩码（64-bit SWAR跳过全0与合并全255）及混合模式写入目标行
 // 入参: rowData 目标行字节切片, px 预乘RGBA8像素, blend 混合模式, origin 目标原点, tileRect 瓦片矩形, tw 瓦片宽度, clipMask 可选裁剪掩码, y 设备行Y, x0 起始X, x1 结束X, cov 覆盖率
 func blendSolidClippedSpanRGBA8(rowData []byte, px color.RGBA, blend BlendMode, origin image.Point, tileRect image.Rectangle, tw int, clipMask []byte, y, x0, x1 int, cov uint8) {
 	if cov == 0 || x0 >= x1 {
@@ -1574,47 +2034,70 @@ func blendSolidClippedSpanRGBA8(rowData []byte, px color.RGBA, blend BlendMode, 
 	}
 	mRow := (y - tileRect.Min.Y) * tw
 	if clipMask != nil && blend == BlendNormal {
-		x := x0
-		for x < x1 {
-			mc := clipMask[mRow+(x-tileRect.Min.X)]
-			if mc == 0 {
-				x++
-				continue
+		maskRow := clipMask[mRow : mRow+tw]
+		lx := x0 - tileRect.Min.X
+		lxEnd := x1 - tileRect.Min.X
+		dOff := tileRect.Min.X - origin.X
+		for lx < lxEnd {
+			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
+				lx += 8
 			}
+			for lx < lxEnd && maskRow[lx] == 0 {
+				lx++
+			}
+			if lx >= lxEnd {
+				break
+			}
+			mc := maskRow[lx]
 			if mc == 255 {
-				runStart := x
-				x++
-				for x < x1 && clipMask[mRow+(x-tileRect.Min.X)] == 255 {
-					x++
+				runStart := lx
+				lx++
+				for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == ^uint64(0) {
+					lx += 8
 				}
-				blendSolidSpanRGBA8(rowData[(runStart-origin.X)*4:], px.R, px.G, px.B, px.A, cov, x-runStart)
+				for lx < lxEnd && maskRow[lx] == 255 {
+					lx++
+				}
+				blendSolidSpanRGBA8(rowData[(runStart+dOff)*4:], px.R, px.G, px.B, px.A, cov, lx-runStart)
 				continue
 			}
 			c := uint8(div255(uint32(cov) * uint32(mc)))
 			if c != 0 {
-				blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, c, BlendNormal)
+				blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, BlendNormal)
 			}
-			x++
+			lx++
+		}
+		return
+	}
+	if clipMask != nil {
+		maskRow := clipMask[mRow : mRow+tw]
+		lx := x0 - tileRect.Min.X
+		lxEnd := x1 - tileRect.Min.X
+		dOff := tileRect.Min.X - origin.X
+		for lx < lxEnd {
+			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
+				lx += 8
+			}
+			for lx < lxEnd && maskRow[lx] == 0 {
+				lx++
+			}
+			if lx >= lxEnd {
+				break
+			}
+			c := uint8(div255(uint32(cov) * uint32(maskRow[lx])))
+			if c != 0 {
+				blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, blend)
+			}
+			lx++
 		}
 		return
 	}
 	for x := x0; x < x1; x++ {
-		c := cov
-		if clipMask != nil {
-			mc := clipMask[mRow+(x-tileRect.Min.X)]
-			if mc == 0 {
-				continue
-			}
-			c = uint8(div255(uint32(cov) * uint32(mc)))
-			if c == 0 {
-				continue
-			}
-		}
-		blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, c, blend)
+		blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, cov, blend)
 	}
 }
 
-// sweepSolidRGBA8 零闭包仅扫活跃跨度将解析光栅器覆盖率直接合成纯色到RGBA8 sRGB表面
+// sweepSolidRGBA8 零闭包仅扫活跃跨度将解析光栅器覆盖率直接合成纯色到RGBA8 sRGB表面（无裁剪常规混合外提快路）
 // 入参: rule 填充规则, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码, px 预乘纯色, blend 混合模式
 func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte, px color.RGBA, blend BlendMode) {
 	if r.minY >= r.maxY {
@@ -1623,10 +2106,210 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 	w := r.clip.Dx()
 	minX := r.clip.Min.X
 	minY := r.clip.Min.Y
-	tw := tileRect.Dx()
-	drawSpan := func(rowData []byte, y, x0, x1 int, cov uint8) {
-		blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, x0, x1, cov)
+	if clipMask == nil && blend == BlendNormal {
+		if px.A == 0 {
+			return
+		}
+		px32 := uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
+		opaque := px.A == 255
+		xBaseOff := (minX - origin.X) * 4
+		if r.dense {
+			if r.denseBit {
+				for row := r.minY; row < r.maxY; row++ {
+					m0 := r.rowMask[row][0]
+					m1 := r.rowMask[row][1]
+					if m0|m1 == 0 {
+						continue
+					}
+					base := row * w
+					cellRow := r.denseCells[base : base+w]
+					y := minY + row
+					rowBase := target.Data[(y-origin.Y)*target.Stride+xBaseOff:]
+					cover := int32(0)
+					for m0 != 0 {
+						x := bits.TrailingZeros64(m0)
+						m0 &= m0 - 1
+						c := cellRow[x]
+						area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+						a := calcCoverage(area, rule)
+						cover += c.cover
+						spanEnd := w
+						if m0 != 0 {
+							spanEnd = bits.TrailingZeros64(m0)
+						} else if m1 != 0 {
+							spanEnd = 64 + bits.TrailingZeros64(m1)
+						}
+						spanStart := x + 1
+						if spanStart < spanEnd {
+							spanA := calcCoverage(cover<<(aaShift+1), rule)
+							if a > 0 {
+								if a == spanA {
+									blendSolidNormalSpanRGBA8(rowBase, x, spanEnd, px, px32, opaque, a)
+									continue
+								}
+								blendSolidNormalSpanRGBA8(rowBase, x, x+1, px, px32, opaque, a)
+							}
+							if spanA > 0 {
+								blendSolidNormalSpanRGBA8(rowBase, spanStart, spanEnd, px, px32, opaque, spanA)
+							}
+						} else if a > 0 {
+							blendSolidNormalSpanRGBA8(rowBase, x, x+1, px, px32, opaque, a)
+						}
+					}
+					for m1 != 0 {
+						x := 64 + bits.TrailingZeros64(m1)
+						m1 &= m1 - 1
+						c := cellRow[x]
+						area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+						a := calcCoverage(area, rule)
+						cover += c.cover
+						spanEnd := w
+						if m1 != 0 {
+							spanEnd = 64 + bits.TrailingZeros64(m1)
+						}
+						spanStart := x + 1
+						if spanStart < spanEnd {
+							spanA := calcCoverage(cover<<(aaShift+1), rule)
+							if a > 0 {
+								if a == spanA {
+									blendSolidNormalSpanRGBA8(rowBase, x, spanEnd, px, px32, opaque, a)
+									continue
+								}
+								blendSolidNormalSpanRGBA8(rowBase, x, x+1, px, px32, opaque, a)
+							}
+							if spanA > 0 {
+								blendSolidNormalSpanRGBA8(rowBase, spanStart, spanEnd, px, px32, opaque, spanA)
+							}
+						} else if a > 0 {
+							blendSolidNormalSpanRGBA8(rowBase, x, x+1, px, px32, opaque, a)
+						}
+					}
+				}
+				return
+			}
+			for row := r.minY; row < r.maxY; row++ {
+				lo := int(r.rowMinX[row])
+				hi := int(r.rowMaxX[row])
+				if lo > hi {
+					continue
+				}
+				limit := hi + 1
+				base := row * w
+				cellRow := r.denseCells[base : base+limit]
+				y := minY + row
+				rowBase := target.Data[(y-origin.Y)*target.Stride+xBaseOff:]
+				cover := int32(0)
+				x := lo
+				for x < limit {
+					c := cellRow[x]
+					if c == (denseCell{}) {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						x0 := x
+						x++
+						for x+4 <= limit && cellRow[x] == (denseCell{}) && cellRow[x+1] == (denseCell{}) && cellRow[x+2] == (denseCell{}) && cellRow[x+3] == (denseCell{}) {
+							x += 4
+						}
+						for x < limit && cellRow[x] == (denseCell{}) {
+							x++
+						}
+						if spanA > 0 {
+							blendSolidNormalSpanRGBA8(rowBase, x0, x, px, px32, opaque, spanA)
+						}
+						continue
+					}
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					x0 := x
+					x++
+					if x < limit && cellRow[x] == (denseCell{}) {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						spanStart := x
+						x++
+						for x+4 <= limit && cellRow[x] == (denseCell{}) && cellRow[x+1] == (denseCell{}) && cellRow[x+2] == (denseCell{}) && cellRow[x+3] == (denseCell{}) {
+							x += 4
+						}
+						for x < limit && cellRow[x] == (denseCell{}) {
+							x++
+						}
+						if a > 0 {
+							if a == spanA {
+								blendSolidNormalSpanRGBA8(rowBase, x0, x, px, px32, opaque, a)
+								continue
+							}
+							blendSolidNormalSpanRGBA8(rowBase, x0, x0+1, px, px32, opaque, a)
+						}
+						if spanA > 0 {
+							blendSolidNormalSpanRGBA8(rowBase, spanStart, x, px, px32, opaque, spanA)
+						}
+					} else if a > 0 {
+						blendSolidNormalSpanRGBA8(rowBase, x0, x0+1, px, px32, opaque, a)
+					}
+				}
+				if limit < w {
+					if tailA := calcCoverage(cover<<(aaShift+1), rule); tailA > 0 {
+						blendSolidNormalSpanRGBA8(rowBase, limit, w, px, px32, opaque, tailA)
+					}
+				}
+			}
+			return
+		}
+		for row := r.minY; row < r.maxY; row++ {
+			head := r.rowHead[row]
+			if head == -1 {
+				continue
+			}
+			rc := r.rowCells[:0]
+			for idx := head; idx != -1; idx = r.cells[idx].next {
+				rc = append(rc, r.cells[idx])
+			}
+			r.rowCells = rc
+			sortAACells(rc)
+			y := minY + row
+			rowBase := target.Data[(y-origin.Y)*target.Stride+xBaseOff:]
+			cover := int32(0)
+			i := 0
+			n := len(rc)
+			for i < n {
+				x := int(rc[i].x)
+				cellCov := rc[i].cover
+				cellArea := rc[i].area
+				i++
+				for i < n && int(rc[i].x) == x {
+					cellCov += rc[i].cover
+					cellArea += rc[i].area
+					i++
+				}
+				area := (cover << (aaShift + 1)) + (cellCov << (aaShift + 1)) - cellArea
+				a := calcCoverage(area, rule)
+				cover += cellCov
+				spanEnd := w
+				if i < n {
+					if nx := int(rc[i].x); nx < spanEnd {
+						spanEnd = nx
+					}
+				}
+				spanStart := x + 1
+				if spanStart < spanEnd {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					if a > 0 && x >= 0 && x < w {
+						if a == spanA {
+							blendSolidNormalSpanRGBA8(rowBase, x, spanEnd, px, px32, opaque, a)
+							continue
+						}
+						blendSolidNormalSpanRGBA8(rowBase, x, x+1, px, px32, opaque, a)
+					}
+					if spanA > 0 {
+						blendSolidNormalSpanRGBA8(rowBase, spanStart, spanEnd, px, px32, opaque, spanA)
+					}
+				} else if a > 0 && x >= 0 && x < w {
+					blendSolidNormalSpanRGBA8(rowBase, x, x+1, px, px32, opaque, a)
+				}
+			}
+		}
+		return
 	}
+	tw := tileRect.Dx()
 	if r.dense {
 		if r.denseBit {
 			for row := r.minY; row < r.maxY; row++ {
@@ -1658,16 +2341,16 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 						spanA := calcCoverage(cover<<(aaShift+1), rule)
 						if a > 0 {
 							if a == spanA {
-								drawSpan(rowData, y, minX+x, minX+spanEnd, a)
+								blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+spanEnd, a)
 								continue
 							}
-							drawSpan(rowData, y, minX+x, minX+x+1, a)
+							blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+x+1, a)
 						}
 						if spanA > 0 {
-							drawSpan(rowData, y, minX+spanStart, minX+spanEnd, spanA)
+							blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+spanStart, minX+spanEnd, spanA)
 						}
 					} else if a > 0 {
-						drawSpan(rowData, y, minX+x, minX+x+1, a)
+						blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+x+1, a)
 					}
 				}
 				for m1 != 0 {
@@ -1686,16 +2369,16 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 						spanA := calcCoverage(cover<<(aaShift+1), rule)
 						if a > 0 {
 							if a == spanA {
-								drawSpan(rowData, y, minX+x, minX+spanEnd, a)
+								blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+spanEnd, a)
 								continue
 							}
-							drawSpan(rowData, y, minX+x, minX+x+1, a)
+							blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+x+1, a)
 						}
 						if spanA > 0 {
-							drawSpan(rowData, y, minX+spanStart, minX+spanEnd, spanA)
+							blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+spanStart, minX+spanEnd, spanA)
 						}
 					} else if a > 0 {
-						drawSpan(rowData, y, minX+x, minX+x+1, a)
+						blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+x+1, a)
 					}
 				}
 			}
@@ -1720,11 +2403,14 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 					spanA := calcCoverage(cover<<(aaShift+1), rule)
 					x0 := x
 					x++
+					for x+4 <= limit && cellRow[x] == (denseCell{}) && cellRow[x+1] == (denseCell{}) && cellRow[x+2] == (denseCell{}) && cellRow[x+3] == (denseCell{}) {
+						x += 4
+					}
 					for x < limit && cellRow[x] == (denseCell{}) {
 						x++
 					}
 					if spanA > 0 {
-						drawSpan(rowData, y, minX+x0, minX+x, spanA)
+						blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x0, minX+x, spanA)
 					}
 					continue
 				}
@@ -1737,26 +2423,29 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 					spanA := calcCoverage(cover<<(aaShift+1), rule)
 					spanStart := x
 					x++
+					for x+4 <= limit && cellRow[x] == (denseCell{}) && cellRow[x+1] == (denseCell{}) && cellRow[x+2] == (denseCell{}) && cellRow[x+3] == (denseCell{}) {
+						x += 4
+					}
 					for x < limit && cellRow[x] == (denseCell{}) {
 						x++
 					}
 					if a > 0 {
 						if a == spanA {
-							drawSpan(rowData, y, minX+x0, minX+x, a)
+							blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x0, minX+x, a)
 							continue
 						}
-						drawSpan(rowData, y, minX+x0, minX+x0+1, a)
+						blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x0, minX+x0+1, a)
 					}
 					if spanA > 0 {
-						drawSpan(rowData, y, minX+spanStart, minX+x, spanA)
+						blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+spanStart, minX+x, spanA)
 					}
 				} else if a > 0 {
-					drawSpan(rowData, y, minX+x0, minX+x0+1, a)
+					blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x0, minX+x0+1, a)
 				}
 			}
 			if limit < w {
 				if tailA := calcCoverage(cover<<(aaShift+1), rule); tailA > 0 {
-					drawSpan(rowData, y, minX+limit, minX+w, tailA)
+					blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+limit, minX+w, tailA)
 				}
 			}
 		}
@@ -1802,16 +2491,16 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 				spanA := calcCoverage(cover<<(aaShift+1), rule)
 				if a > 0 && x >= 0 && x < w {
 					if a == spanA {
-						drawSpan(rowData, y, minX+x, minX+spanEnd, a)
+						blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+spanEnd, a)
 						continue
 					}
-					drawSpan(rowData, y, minX+x, minX+x+1, a)
+					blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+x+1, a)
 				}
 				if spanA > 0 {
-					drawSpan(rowData, y, minX+spanStart, minX+spanEnd, spanA)
+					blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+spanStart, minX+spanEnd, spanA)
 				}
 			} else if a > 0 && x >= 0 && x < w {
-				drawSpan(rowData, y, minX+x, minX+x+1, a)
+				blendSolidClippedSpanRGBA8(rowData, px, blend, origin, tileRect, tw, clipMask, y, minX+x, minX+x+1, a)
 			}
 		}
 	}

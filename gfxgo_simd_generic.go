@@ -69,10 +69,10 @@ func simdBlendSolidSpan(dst []byte, sr, sg, sb, sa uint8, count int) {
 	simdBlendSolidSpanGeneric(dst, sr, sg, sb, sa, count)
 }
 
-// simdBlitGlyphSolid 调度纯Go回退不透明纯色字形贴图合成
-// 入参: dst 目标RGBA8行, alpha 覆盖率行, r/g/b 源颜色, count 像素数, dstOpaque 目标表面是否全不透明
-func simdBlitGlyphSolid(dst, alpha []byte, r, g, b uint8, count int, dstOpaque bool) {
-	simdBlitGlyphSolidGeneric(dst, alpha, r, g, b, count, dstOpaque)
+// simdBlitGlyphRectSolid 调度纯Go回退不透明纯色字形2D矩形合成
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, r/g/b 源颜色, w 宽度, h 高度, dstOpaque 目标表面是否全不透明
+func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride int, r, g, b uint8, w, h int, dstOpaque bool) {
+	simdBlitGlyphRectSolidGeneric(dst, dstStride, alpha, alphaStride, r, g, b, w, h, dstOpaque)
 }
 
 // simdBlendPremulRow 调度纯Go回退预乘RGBA8行SrcOver合成
@@ -81,9 +81,9 @@ func simdBlendPremulRow(dst, src []byte, count int, opByte uint32) {
 	simdBlendPremulRowGeneric(dst, src, count, opByte)
 }
 
-// simdResampleHorizBilinearU16 调度纯Go回退水平双线性14位定点卷积
-// 入参: sRow 源RGBA8行, taps 采样权重数组, hRow 输出uint16行, outN 输出像素数
-func simdResampleHorizBilinearU16(sRow []byte, taps []axisTap, hRow [][4]uint16, outN int) {
+// simdResampleHorizBilinearU16 调度纯Go回退12B紧凑水平双线性14位定点卷积
+// 入参: sRow 源RGBA8行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizBilinearU16(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
 	simdResampleHorizBilinearU16Generic(sRow, taps, hRow, outN)
 }
 
@@ -105,9 +105,34 @@ func simdJPEGFDCTLLM(b *[64]int32) {
 	simdJPEGFDCTLLMGeneric(b)
 }
 
+// simdJPEGQuantizeNatural 调度纯Go回退按自然序无除法量化8x8块并产出64-bit非零位图
+// 入参: raw 8x8 FDCT系数块, half 自然序半步长表, recip 自然序32位倒数表, dst 自然序int16量化输出
+// 返回: uint64 64-bit自然序非零位图
+func simdJPEGQuantizeNatural(raw *[64]int32, half *[64]int32, recip *[64]uint32, dst *[64]int16) uint64 {
+	return simdJPEGQuantizeNaturalGeneric(raw, half, recip, dst)
+}
+
 // simdRGBAAllOpaque 调度纯Go回退RGBA行不透明检查
 // 入参: row 4字节对齐的RGBA像素行字节切片
 // 返回: bool 是否全不透明
 func simdRGBAAllOpaque(row []byte) bool {
 	return simdRGBAAllOpaqueGeneric(row)
+}
+
+// simdYCbCr444RowToRGBA 调度纯Go回退4:4:4/4:4:0行转换至不透明RGBA8行
+// 入参: dst 目标RGBA8行, yRow 亮度行, cbRow Cb行, crRow Cr行, count 像素数
+func simdYCbCr444RowToRGBA(dst, yRow, cbRow, crRow []byte, count int) {
+	simdYCbCr444RowToRGBAGeneric(dst, yRow, cbRow, crRow, count)
+}
+
+// simdYCbCr42xRowToRGBA 调度纯Go回退4:2:0/4:2:2单行色度对转换至不透明RGBA8行
+// 入参: dst 目标RGBA8行, yRow 亮度行, cbRow Cb行, crRow Cr行, pairs 色度对数
+func simdYCbCr42xRowToRGBA(dst, yRow, cbRow, crRow []byte, pairs int) {
+	simdYCbCr42xRowToRGBAGeneric(dst, yRow, cbRow, crRow, pairs)
+}
+
+// simdYCbCr420DualRowToRGBA 调度纯Go回退4:2:0双行共享色度对转换至两行不透明RGBA8
+// 入参: dst0 偶行RGBA8, dst1 奇行RGBA8, yRow0 偶行亮度, yRow1 奇行亮度, cbRow 共享Cb行, crRow 共享Cr行, pairs 色度对数
+func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pairs int) {
+	simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow, pairs)
 }

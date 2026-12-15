@@ -65,17 +65,26 @@ type axisTap struct {
 	wi  int32
 }
 
-// axisPlan 保存目标轴上各像素对应的一维采样权重表、非负核标记与源坐标范围
+// horizBilinearTap 以12字节紧凑布局保存2-tap双线性水平卷积的成对源索引与打包14位定点权重
+type horizBilinearTap struct {
+	i0 int32
+	i1 int32
+	w0 uint16
+	w1 uint16
+}
+
+// axisPlan 保存目标轴上各像素对应的一维采样权重表、紧凑双线性表、非负核标记与源坐标范围
 type axisPlan struct {
-	dst         []int
-	tapOff      []int
-	tapLen      []int
-	taps        []axisTap
-	minSrc      int
-	maxSrc      int
-	nonNegative bool
-	bilinear    bool
-	nearest     bool
+	dst          []int
+	tapOff       []int
+	tapLen       []int
+	taps         []axisTap
+	bilinearTaps []horizBilinearTap
+	minSrc       int
+	maxSrc       int
+	nonNegative  bool
+	bilinear     bool
+	nearest      bool
 }
 
 // compiledImagePlan 保存帧级预编译的轴对齐图像重采样计划与可选mipmap表面，供全帧所有瓦片只读切片共享
@@ -684,6 +693,9 @@ func sliceAxisPlan(full *axisPlan, clipMin, clipMax int) (axisPlan, bool) {
 		bilinear:    full.bilinear,
 		nearest:     full.nearest,
 	}
+	if len(full.bilinearTaps) == n {
+		sub.bilinearTaps = full.bilinearTaps[s:e]
+	}
 	lo, hi := sub.taps[sub.tapOff[0]].idx, sub.taps[sub.tapOff[0]].idx
 	for _, pos := range [2]int{0, e - s - 1} {
 		off := sub.tapOff[pos]
@@ -1042,6 +1054,7 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 	plan.tapOff = plan.tapOff[:0]
 	plan.tapLen = plan.tapLen[:0]
 	plan.taps = plan.taps[:0]
+	plan.bilinearTaps = plan.bilinearTaps[:0]
 	plan.minSrc = srcLen
 	plan.maxSrc = -1
 	plan.nonNegative = boxArea || filter != FilterBicubic
@@ -1059,6 +1072,9 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 	}
 	if cap(plan.tapLen) < count {
 		plan.tapLen = make([]int, 0, count)
+	}
+	if plan.bilinear && cap(plan.bilinearTaps) < count {
+		plan.bilinearTaps = make([]horizBilinearTap, 0, count)
 	}
 	estTaps := count * 2
 	if boxArea {
@@ -1165,6 +1181,7 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 				}
 				plan.taps = append(plan.taps, axisTap{idx: c0, w: 1 - t, wi: w0})
 				plan.taps = append(plan.taps, axisTap{idx: c1, w: t, wi: w1})
+				plan.bilinearTaps = append(plan.bilinearTaps, horizBilinearTap{i0: int32(c0), i1: int32(c1), w0: uint16(w0), w1: uint16(w1)})
 			}
 		}
 		plan.dst = append(plan.dst, d)
@@ -1181,6 +1198,16 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 		}
 		if allTwo {
 			plan.bilinear = true
+			nDst := len(plan.dst)
+			if cap(plan.bilinearTaps) < nDst {
+				plan.bilinearTaps = make([]horizBilinearTap, nDst)
+			} else {
+				plan.bilinearTaps = plan.bilinearTaps[:nDst]
+			}
+			for i := range nDst {
+				t0, t1 := plan.taps[i*2], plan.taps[i*2+1]
+				plan.bilinearTaps[i] = horizBilinearTap{i0: int32(t0.idx), i1: int32(t1.idx), w0: uint16(t0.wi), w1: uint16(t1.wi)}
+			}
 		}
 	}
 }
@@ -1266,8 +1293,7 @@ func resampleRowRGBA8FixedU16(sRow []byte, plan *axisPlan, hRow [][4]uint16) {
 		_ = sRow[plan.maxSrc*4+3]
 	}
 	if plan.bilinear {
-		taps := plan.taps[plan.tapOff[0] : plan.tapOff[0]+outN*2]
-		simdResampleHorizBilinearU16(sRow, taps, hRow, outN)
+		simdResampleHorizBilinearU16(sRow, plan.bilinearTaps[:outN], hRow, outN)
 		return
 	}
 	if plan.nearest {
@@ -1611,10 +1637,178 @@ func writeVertFixedDirectRow(dRow []byte, tapRows [][][4]uint16, tapW []uint32, 
 	}
 }
 
-// writeVertFixedGeneralRow 对带裁剪掩码、透明度或任意混合模式的非负核RGBA8行执行无clampByte的16位定点垂直卷积合成
-// 入参: dRow 目标行切片, dstXs 目标X数组, originX 目标原点X, tileMinX 瓦片最小X, clipMaskRow 当前行裁剪掩码, tapRows 垂直采样行数组, tapW 14位定点权重, nTaps 采样行数, opaque 源是否不透明, op16 16位定点透明度(65536表示1.0), blend 混合模式
-func writeVertFixedGeneralRow(dRow []byte, dstXs []int, originX, tileMinX int, clipMaskRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps int, opaque bool, op16 uint32, blend BlendMode) {
+// writeVertFixedGeneralRow 对带裁剪掩码、透明度或任意混合模式的非负核RGBA8行执行64-bit SWAR裁剪分段与16位定点垂直卷积合成
+// 入参: dRow 目标行切片, dstXs 目标X数组, originX 目标原点X, tileMinX 瓦片最小X, contiguousX 目标X是否连续, clipMaskRow 当前行裁剪掩码, tapRows 垂直采样行数组, tapW 14位定点权重, nTaps 采样行数, opaque 源是否不透明, op16 16位定点透明度(65536表示1.0), blend 混合模式
+func writeVertFixedGeneralRow(dRow []byte, dstXs []int, originX, tileMinX int, contiguousX bool, clipMaskRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps int, opaque bool, op16 uint32, blend BlendMode) {
 	normalBlend := blend == BlendNormal
+	outW := len(dstXs)
+	if outW == 0 {
+		return
+	}
+	if contiguousX && clipMaskRow != nil {
+		x0 := dstXs[0]
+		mBase := x0 - tileMinX
+		mask := clipMaskRow[mBase : mBase+outW]
+		dBase := x0 - originX
+		if normalBlend && op16 >= 65536 && nTaps <= 64 {
+			var subRows [64][][4]uint16
+			xi := 0
+			for xi < outW {
+				for xi+8 <= outW && binary.LittleEndian.Uint64(mask[xi:]) == 0 {
+					xi += 8
+				}
+				for xi < outW && mask[xi] == 0 {
+					xi++
+				}
+				if xi >= outW {
+					break
+				}
+				cov := mask[xi]
+				if cov == 255 {
+					end := xi + 1
+					for end+8 <= outW && binary.LittleEndian.Uint64(mask[end:]) == ^uint64(0) {
+						end += 8
+					}
+					for end < outW && mask[end] == 255 {
+						end++
+					}
+					runLen := end - xi
+					if runLen >= 4 {
+						for k := range nTaps {
+							subRows[k] = tapRows[k][xi:end]
+						}
+						off := (dBase + xi) * 4
+						if opaque {
+							writeVertFixedOpaqueRow(dRow[off:off+runLen*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, runLen)
+						} else {
+							writeVertFixedAlphaRow(dRow[off:off+runLen*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, runLen)
+						}
+						xi = end
+						continue
+					}
+					for ; xi < end; xi++ {
+						var r, g, b, a uint32
+						if opaque {
+							for k := range nTaps {
+								q := tapRows[k][xi]
+								w := tapW[k]
+								r += uint32(q[0]) * w
+								g += uint32(q[1]) * w
+								b += uint32(q[2]) * w
+							}
+							r8 := (r + fixedVertHalf) >> fixedVertShift
+							g8 := (g + fixedVertHalf) >> fixedVertShift
+							b8 := (b + fixedVertHalf) >> fixedVertShift
+							binary.LittleEndian.PutUint32(dRow[(dBase+xi)*4:], r8|g8<<8|b8<<16|0xFF000000)
+							continue
+						}
+						for k := range nTaps {
+							q := tapRows[k][xi]
+							w := tapW[k]
+							r += uint32(q[0]) * w
+							g += uint32(q[1]) * w
+							b += uint32(q[2]) * w
+							a += uint32(q[3]) * w
+						}
+						a8 := (a + fixedVertHalf) >> fixedVertShift
+						if a8 == 0 {
+							continue
+						}
+						r8 := (r + fixedVertHalf) >> fixedVertShift
+						g8 := (g + fixedVertHalf) >> fixedVertShift
+						b8 := (b + fixedVertHalf) >> fixedVertShift
+						blendPremulPixel32SWAR(dRow[(dBase+xi)*4:], r8|g8<<8|b8<<16|a8<<24)
+					}
+					continue
+				}
+				var r, g, b, a uint32
+				if opaque {
+					for k := range nTaps {
+						q := tapRows[k][xi]
+						w := tapW[k]
+						r += uint32(q[0]) * w
+						g += uint32(q[1]) * w
+						b += uint32(q[2]) * w
+					}
+					a = 255 << fixedVertShift
+				} else {
+					for k := range nTaps {
+						q := tapRows[k][xi]
+						w := tapW[k]
+						r += uint32(q[0]) * w
+						g += uint32(q[1]) * w
+						b += uint32(q[2]) * w
+						a += uint32(q[3]) * w
+					}
+				}
+				a8 := uint8((a + fixedVertHalf) >> fixedVertShift)
+				if a8 != 0 {
+					r8 := uint8((r + fixedVertHalf) >> fixedVertShift)
+					g8 := uint8((g + fixedVertHalf) >> fixedVertShift)
+					b8 := uint8((b + fixedVertHalf) >> fixedVertShift)
+					blendPixelRGBA8(dRow[(dBase+xi)*4:], r8, g8, b8, a8, cov, BlendNormal)
+				}
+				xi++
+			}
+			return
+		}
+		xi := 0
+		for xi < outW {
+			for xi+8 <= outW && binary.LittleEndian.Uint64(mask[xi:]) == 0 {
+				xi += 8
+			}
+			for xi < outW && mask[xi] == 0 {
+				xi++
+			}
+			if xi >= outW {
+				break
+			}
+			cov := mask[xi]
+			var r, g, b, a uint32
+			if opaque {
+				for k := range nTaps {
+					q := tapRows[k][xi]
+					w := tapW[k]
+					r += uint32(q[0]) * w
+					g += uint32(q[1]) * w
+					b += uint32(q[2]) * w
+				}
+				a = 255 << fixedVertShift
+			} else {
+				for k := range nTaps {
+					q := tapRows[k][xi]
+					w := tapW[k]
+					r += uint32(q[0]) * w
+					g += uint32(q[1]) * w
+					b += uint32(q[2]) * w
+					a += uint32(q[3]) * w
+				}
+			}
+			var r8, g8, b8, a8 uint8
+			if op16 >= 65536 {
+				r8 = uint8((r + fixedVertHalf) >> fixedVertShift)
+				g8 = uint8((g + fixedVertHalf) >> fixedVertShift)
+				b8 = uint8((b + fixedVertHalf) >> fixedVertShift)
+				a8 = uint8((a + fixedVertHalf) >> fixedVertShift)
+			} else {
+				op64 := uint64(op16)
+				r8 = uint8((uint64((r+(1<<13))>>14)*op64 + (1 << 23)) >> 24)
+				g8 = uint8((uint64((g+(1<<13))>>14)*op64 + (1 << 23)) >> 24)
+				b8 = uint8((uint64((b+(1<<13))>>14)*op64 + (1 << 23)) >> 24)
+				a8 = uint8((uint64((a+(1<<13))>>14)*op64 + (1 << 23)) >> 24)
+			}
+			if a8 != 0 || !normalBlend {
+				off := (dBase + xi) * 4
+				if normalBlend && cov == 255 && a8 == 255 {
+					binary.LittleEndian.PutUint32(dRow[off:], uint32(r8)|uint32(g8)<<8|uint32(b8)<<16|0xFF000000)
+				} else {
+					blendPixelRGBA8(dRow[off:], r8, g8, b8, a8, cov, blend)
+				}
+			}
+			xi++
+		}
+		return
+	}
 	for xi, x := range dstXs {
 		cov := uint8(255)
 		if clipMaskRow != nil {
@@ -1963,7 +2157,7 @@ func drawAxisAlignedImage(img *compiledImageData, blend BlendMode, target *Surfa
 				mOff := (y - tileRect.Min.Y) * tw
 				maskRow = clipMask[mOff : mOff+tw]
 			}
-			writeVertFixedGeneralRow(target.Data[dy*target.Stride:], xPlan.dst, origin.X, tileRect.Min.X, maskRow, tRows, tW, nTaps, src.Opaque, op16, blend)
+			writeVertFixedGeneralRow(target.Data[dy*target.Stride:], xPlan.dst, origin.X, tileRect.Min.X, contiguousX, maskRow, tRows, tW, nTaps, src.Opaque, op16, blend)
 		}
 		return true
 	}

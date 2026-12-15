@@ -20,9 +20,6 @@ import (
 	"slices"
 )
 
-// sceneOp 定义SoA紧凑场景指令集操作码
-type sceneOp uint8
-
 // 场景指令操作码枚举
 const (
 	opFill sceneOp = iota
@@ -36,6 +33,9 @@ const (
 	opPopTag
 	opDrawGlyphRun
 )
+
+// sceneOp 定义SoA紧凑场景指令集操作码
+type sceneOp uint8
 
 // Tag 为导出器（如SVG对象分组）提供语义标签与属性，光栅后端零开销跳过
 type Tag struct {
@@ -103,30 +103,37 @@ type glyphRunCmd struct {
 	matIdx   int
 }
 
-// Scene 表示不可变、并发只读安全的SoA紧凑二维显示列表（Display List），面向多核CPU与GPU复用
-type Scene struct {
-	id        uint64
-	bounds    Rect
-	ops       []sceneOp
-	opIndex   []int
-	matrices  []Matrix
-	paths     []Path
-	paints    []Paint
-	strokes   []StrokeStyle
-	surfaces  []*Surface
-	layers    []LayerSpec
-	tags      []Tag
-	subScenes []*Scene
-	glyphRuns []GlyphRun
-	fills     []fillCmd
-	strokeOps []strokeCmd
-	images    []imageCmd
-	subCmds   []subSceneCmd
-	layerCmds []layerCmd
-	glyphCmds []glyphRunCmd
+// glyphRunSpan 记录字形运行在扁平glyphItems Arena中的切片起止区间，start<0表示零拷贝外部切片
+type glyphRunSpan struct {
+	start int
+	end   int
 }
 
-// Recorder 录制二维绘图命令并冻结为不可变Scene，零值可用且支持变换栈与图层栈
+// Scene 表示不可变、并发只读安全的SoA紧凑二维显示列表（Display List），面向多核CPU与GPU复用
+type Scene struct {
+	id         uint64
+	bounds     Rect
+	ops        []sceneOp
+	opIndex    []int
+	matrices   []Matrix
+	paths      []Path
+	paints     []Paint
+	strokes    []StrokeStyle
+	surfaces   []*Surface
+	layers     []LayerSpec
+	tags       []Tag
+	subScenes  []*Scene
+	glyphItems []GlyphItem
+	glyphRuns  []GlyphRun
+	fills      []fillCmd
+	strokeOps  []strokeCmd
+	images     []imageCmd
+	subCmds    []subSceneCmd
+	layerCmds  []layerCmd
+	glyphCmds  []glyphRunCmd
+}
+
+// Recorder 录制二维绘图命令并冻结为不可变Scene，零值可用且支持变换栈、图层栈、扁平字形Arena与Reset复用
 type Recorder struct {
 	matStack   []Matrix
 	curMat     Matrix
@@ -142,6 +149,8 @@ type Recorder struct {
 	layers     []LayerSpec
 	tags       []Tag
 	subScenes  []*Scene
+	glyphItems []GlyphItem
+	glyphSpans []glyphRunSpan
 	glyphRuns  []GlyphRun
 	fills      []fillCmd
 	strokeOps  []strokeCmd
@@ -157,6 +166,43 @@ type Recorder struct {
 // 返回: *Recorder 录制器
 func NewRecorder() *Recorder {
 	return &Recorder{curMat: Identity()}
+}
+
+// Reset 重置录制器状态并清空引用元素以保留底层切片容量供再次录制复用
+func (r *Recorder) Reset() {
+	r.matStack = r.matStack[:0]
+	r.curMat = Identity()
+	r.layerDepth = 0
+	r.tagDepth = 0
+	r.ops = r.ops[:0]
+	r.opIndex = r.opIndex[:0]
+	r.matrices = r.matrices[:0]
+	clear(r.paths)
+	r.paths = r.paths[:0]
+	clear(r.paints)
+	r.paints = r.paints[:0]
+	clear(r.strokes)
+	r.strokes = r.strokes[:0]
+	clear(r.surfaces)
+	r.surfaces = r.surfaces[:0]
+	clear(r.layers)
+	r.layers = r.layers[:0]
+	clear(r.tags)
+	r.tags = r.tags[:0]
+	clear(r.subScenes)
+	r.subScenes = r.subScenes[:0]
+	r.glyphItems = r.glyphItems[:0]
+	r.glyphSpans = r.glyphSpans[:0]
+	clear(r.glyphRuns)
+	r.glyphRuns = r.glyphRuns[:0]
+	r.fills = r.fills[:0]
+	r.strokeOps = r.strokeOps[:0]
+	r.images = r.images[:0]
+	r.subCmds = r.subCmds[:0]
+	r.layerCmds = r.layerCmds[:0]
+	r.glyphCmds = r.glyphCmds[:0]
+	r.bounds = Rect{}
+	r.hasBounds = false
 }
 
 // Save 保存当前变换矩阵到栈顶
@@ -272,40 +318,66 @@ func (r *Recorder) DrawMask(mask *Surface, dst Rect, filter FilterMode, paint Pa
 	r.unionBounds(dst.Transform(cur))
 }
 
-// DrawGlyphRun 录制一条原生定位字形运行指令，光栅渲染时自动走子像素Alpha8位图缓存并在必要时回退矢量路径
+// DrawGlyphRun 录制一条原生定位字形运行指令，将Glyphs追加至扁平Arena以消除逐次独立堆分配
 // 入参: run 字形运行配置, paint 填充着色器
 func (r *Recorder) DrawGlyphRun(run GlyphRun, paint Paint) {
+	r.recordGlyphRun(run, paint, false)
+}
+
+// DrawGlyphRunOwned 零拷贝录制一条定位字形运行指令，直接接管调用方不再修改的run.Glyphs切片所有权
+// 入参: run 字形运行配置, paint 填充着色器
+func (r *Recorder) DrawGlyphRunOwned(run GlyphRun, paint Paint) {
+	r.recordGlyphRun(run, paint, true)
+}
+
+// recordGlyphRun 执行字形运行指令的扁平Arena或零拷贝录制及保守包围盒更新
+// 入参: run 字形运行配置, paint 填充着色器, owned 是否零拷贝接管run.Glyphs所有权
+func (r *Recorder) recordGlyphRun(run GlyphRun, paint Paint, owned bool) {
 	if len(run.Glyphs) == 0 {
 		return
 	}
 	cur := r.curMatrix()
-	cloned := cloneGlyphRun(run)
+	run.FontMatrix = normalizeMatrix(run.FontMatrix)
+	var span glyphRunSpan
+	if owned {
+		span = glyphRunSpan{start: -1}
+	} else {
+		start := len(r.glyphItems)
+		r.glyphItems = append(r.glyphItems, run.Glyphs...)
+		span = glyphRunSpan{start: start, end: len(r.glyphItems)}
+		run.Glyphs = nil
+	}
 	mi := r.addMatrix(cur)
 	ri := len(r.glyphRuns)
-	r.glyphRuns = append(r.glyphRuns, cloned)
+	r.glyphRuns = append(r.glyphRuns, run)
+	r.glyphSpans = append(r.glyphSpans, span)
 	pni := r.addPaint(paint)
 	idx := len(r.glyphCmds)
 	r.glyphCmds = append(r.glyphCmds, glyphRunCmd{runIdx: ri, paintIdx: pni, matIdx: mi})
 	r.ops = append(r.ops, opDrawGlyphRun)
 	r.opIndex = append(r.opIndex, idx)
-	if !cloned.Bounds.Empty() {
-		r.unionBounds(cloned.Bounds.Transform(cur))
+	if !run.Bounds.Empty() {
+		r.unionBounds(run.Bounds.Transform(cur))
 		return
 	}
-	if cloned.Outline == nil {
+	if run.Outline == nil {
 		return
 	}
-	glyphBoxCache := make(map[uint32]Rect, min(len(cloned.Glyphs), 64))
-	for _, g := range cloned.Glyphs {
+	glyphs := run.Glyphs
+	if span.start >= 0 {
+		glyphs = r.glyphItems[span.start:span.end]
+	}
+	glyphBoxCache := make(map[uint32]Rect, min(len(glyphs), 64))
+	for _, g := range glyphs {
 		gb, ok := glyphBoxCache[g.GID]
 		if !ok {
-			if p, pok := cloned.Outline(g.GID); pok && !p.Empty() {
+			if p, pok := run.Outline(g.GID); pok && !p.Empty() {
 				gb = p.Bounds()
 			}
 			glyphBoxCache[g.GID] = gb
 		}
 		if !gb.Empty() {
-			r.unionBounds(gb.Transform(cur.Mul(Translate(g.X, g.Y)).Mul(cloned.FontMatrix)))
+			r.unionBounds(gb.Transform(cur.Mul(Translate(g.X, g.Y)).Mul(run.FontMatrix)))
 		}
 	}
 }
@@ -392,28 +464,36 @@ func (r *Recorder) Finish() *Scene {
 	for r.tagDepth > 0 {
 		r.PopTag()
 	}
-	s := &Scene{
-		id:        allocResourceID(),
-		bounds:    r.bounds,
-		ops:       r.ops,
-		opIndex:   r.opIndex,
-		matrices:  r.matrices,
-		paths:     r.paths,
-		paints:    r.paints,
-		strokes:   r.strokes,
-		surfaces:  r.surfaces,
-		layers:    r.layers,
-		tags:      r.tags,
-		subScenes: r.subScenes,
-		glyphRuns: r.glyphRuns,
-		fills:     r.fills,
-		strokeOps: r.strokeOps,
-		images:    r.images,
-		subCmds:   r.subCmds,
-		layerCmds: r.layerCmds,
-		glyphCmds: r.glyphCmds,
+	for i, sp := range r.glyphSpans {
+		if sp.start >= 0 {
+			r.glyphRuns[i].Glyphs = r.glyphItems[sp.start:sp.end:sp.end]
+		}
 	}
-	*r = Recorder{curMat: Identity()}
+	s := &Scene{
+		id:         allocResourceID(),
+		bounds:     r.bounds,
+		ops:        r.ops,
+		opIndex:    r.opIndex,
+		matrices:   r.matrices,
+		paths:      r.paths,
+		paints:     r.paints,
+		strokes:    r.strokes,
+		surfaces:   r.surfaces,
+		layers:     r.layers,
+		tags:       r.tags,
+		subScenes:  r.subScenes,
+		glyphItems: r.glyphItems,
+		glyphRuns:  r.glyphRuns,
+		fills:      r.fills,
+		strokeOps:  r.strokeOps,
+		images:     r.images,
+		subCmds:    r.subCmds,
+		layerCmds:  r.layerCmds,
+		glyphCmds:  r.glyphCmds,
+	}
+	matStack := r.matStack[:0]
+	glyphSpans := r.glyphSpans[:0]
+	*r = Recorder{curMat: Identity(), matStack: matStack, glyphSpans: glyphSpans}
 	return s
 }
 
@@ -545,10 +625,17 @@ func (r *Recorder) addPath(p Path) int {
 	return len(r.paths) - 1
 }
 
-// addPaint 快照复制着色器可变引用后追加并返回索引，保障Scene并发不可变
+// addPaint 快照复制着色器可变引用后追加并返回索引，PaintSolid相邻同色直接复用
 // 入参: p 着色器
 // 返回: int 着色器索引
 func (r *Recorder) addPaint(p Paint) int {
+	if p.Kind == PaintSolid {
+		if n := len(r.paints); n > 0 && r.paints[n-1].Kind == PaintSolid && r.paints[n-1].Color == p.Color {
+			return n - 1
+		}
+		r.paints = append(r.paints, p)
+		return len(r.paints) - 1
+	}
 	r.paints = append(r.paints, clonePaint(p))
 	return len(r.paints) - 1
 }

@@ -18,7 +18,6 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -26,7 +25,7 @@ import (
 // 字形Alpha8位图缓存的分片数、默认容量、尺寸阈值与线性矩阵量化倍率常量
 const (
 	glyphCacheShards       = 16
-	defaultGlyphCacheBytes = 4 << 20
+	defaultGlyphCacheBytes = 16 << 20
 	glyphCacheMaxDim       = 256
 	glyphCacheMaxPixels    = 16384
 	glyphMatQuantScale     = 4096.0
@@ -34,7 +33,7 @@ const (
 	glyphEntryOverhead     = 96
 )
 
-// defaultGlyphCache 保存全局共享的4MiB默认字形缓存实例
+// defaultGlyphCache 保存全局共享的16MiB默认字形缓存实例
 var defaultGlyphCache = NewGlyphCache(defaultGlyphCacheBytes)
 
 // GlyphOutlineFunc 按字形编号按需返回字形局部轮廓路径，无可见轮廓时返回false
@@ -120,7 +119,7 @@ type compiledGlyph struct {
 }
 
 // NewGlyphCache 创建指定内存字节上限的并发安全有界字形Alpha8位图缓存
-// 入参: maxBytes 缓存最大字节数（非正时采用默认4MiB）
+// 入参: maxBytes 缓存最大字节数（非正时采用默认16MiB）
 // 返回: *GlyphCache 字形缓存实例
 func NewGlyphCache(maxBytes int64) *GlyphCache {
 	if maxBytes <= 0 {
@@ -369,34 +368,7 @@ func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, 
 	} else {
 		raw = make([]byte, need)
 	}
-	minX, minY := w, h
-	maxX, maxY := -1, -1
-	ras.sweepBatch(rule, func(spans []aaSpan) {
-		for _, sp := range spans {
-			if sp.cov == 0 {
-				continue
-			}
-			ly := sp.y - pb.Min.Y
-			lx0 := sp.x0 - pb.Min.X
-			lx1 := sp.x1 - pb.Min.X
-			rowOff := ly * w
-			for x := lx0; x < lx1; x++ {
-				raw[rowOff+x] = sp.cov
-			}
-			if lx0 < minX {
-				minX = lx0
-			}
-			if lx1-1 > maxX {
-				maxX = lx1 - 1
-			}
-			if ly < minY {
-				minY = ly
-			}
-			if ly > maxY {
-				maxY = ly
-			}
-		}
-	})
+	minX, minY, maxX, maxY := ras.sweepToAlphaMask(rule, raw, w, pb.Min, nil)
 	releaseRasterizer(ras)
 	if minX > maxX || minY > maxY {
 		return c.put(key, &glyphBitmap{}), true
@@ -423,15 +395,6 @@ func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, 
 	return c.put(key, bm), true
 }
 
-// cloneGlyphRun 对GlyphRun的字形切片做独立快照并规范化FontMatrix，确保Scene不可变安全
-// 入参: run 源字形运行
-// 返回: GlyphRun 不可变字形运行快照
-func cloneGlyphRun(run GlyphRun) GlyphRun {
-	run.Glyphs = slices.Clone(run.Glyphs)
-	run.FontMatrix = normalizeMatrix(run.FontMatrix)
-	return run
-}
-
 // blitGlyphAlpha8RGBA8 将缓存的字形Alpha8位图单遍高效合成至RGBA8 sRGB目标表面
 // 入参: dst 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipRect 有效裁剪矩形, clipMask 可选裁剪掩码, gx 字形设备整像素X, gy 字形设备整像素Y, bm 只读字形位图, px 预乘纯色, blend 混合模式
 func blitGlyphAlpha8RGBA8(dst *Surface, origin image.Point, tileRect, clipRect image.Rectangle, clipMask []byte, gx, gy int, bm *glyphBitmap, px color.RGBA, blend BlendMode) {
@@ -452,14 +415,10 @@ func blitGlyphAlpha8RGBA8(dst *Surface, origin image.Point, tileRect, clipRect i
 	if blend == BlendNormal && clipMask == nil {
 		if px.A == 255 {
 			spanW := draw.Max.X - draw.Min.X
-			dstOffX := (draw.Min.X - origin.X) * 4
-			srcOffX := draw.Min.X - x0
-			dstOpaque := dst.Opaque
-			for y := draw.Min.Y; y < draw.Max.Y; y++ {
-				dRow := dst.Data[(y-origin.Y)*dst.Stride+dstOffX:]
-				aRow := alpha[(y-y0)*bmW+srcOffX:]
-				simdBlitGlyphSolid(dRow, aRow, px.R, px.G, px.B, spanW, dstOpaque)
-			}
+			spanH := draw.Max.Y - draw.Min.Y
+			dstOff := (draw.Min.Y-origin.Y)*dst.Stride + (draw.Min.X-origin.X)*4
+			srcOff := (draw.Min.Y-y0)*bmW + (draw.Min.X - x0)
+			simdBlitGlyphRectSolid(dst.Data[dstOff:], dst.Stride, alpha[srcOff:], bmW, px.R, px.G, px.B, spanW, spanH, dst.Opaque)
 			return
 		}
 		for y := draw.Min.Y; y < draw.Max.Y; y++ {

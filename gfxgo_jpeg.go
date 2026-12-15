@@ -45,6 +45,7 @@ var (
 		58, 59, 52, 45, 38, 31, 39, 46,
 		53, 60, 61, 54, 47, 55, 62, 63,
 	}
+	jpegZigZagPos   [64]uint8
 	jpegStdLumQuant = [64]uint8{
 		16, 11, 10, 16, 24, 40, 51, 61,
 		12, 12, 14, 19, 26, 58, 60, 55,
@@ -186,20 +187,22 @@ type jpegHuffSpec struct {
 // jpegHuffLUT 将每个8位Huffman符号打包为码字与码长以支持单次查表输出
 type jpegHuffLUT [256]uint32
 
-// jpegQuantTable 预存ZigZag量化值、半步长与32位无除法倒数以消除硬件除法
+// jpegQuantTable 预存ZigZag与自然序量化值、半步长及无除法倒数以消除硬件除法并支持AVX2顺序量化
 type jpegQuantTable struct {
-	zz    [64]uint8
-	half  [64]int32
-	recip [64]uint64
+	zz       [64]uint8
+	half     [64]int32
+	recip    [64]uint64
+	natHalf  [64]int32
+	natRecip [64]uint32
 }
 
-// jpegBitWriter 实现MSB-first 64位累加器与SWAR 0xFF字节填充的JPEG熵流写入器
+// jpegBitWriter 实现MSB-first 64位累加器与64-bit SWAR 0xFF字节填充的JPEG熵流写入器
 type jpegBitWriter struct {
 	dst   io.Writer
 	acc   uint64
 	nbits uint
 	n     int
-	buf   [16384 + 32]byte
+	buf   [16384 + 512]byte
 	err   error
 }
 
@@ -211,21 +214,22 @@ type jpegStripeFreq struct {
 	acChrom [256]uint32
 }
 
-// jpegCoeffBuf 封装可池化复用的量化ZigZag系数切片指针与分档索引
+// jpegCoeffBuf 封装可池化复用的紧凑RLE熵编码Token切片与分档索引
 type jpegCoeffBuf struct {
-	data []int16
+	data []uint32
 	tier int
 }
 
-// jpegCoeffBucket 保存单个量化系数尺寸档位的有界复用栈
+// jpegCoeffBucket 保存单个Token缓冲尺寸档位的有界复用栈
 type jpegCoeffBucket struct {
 	mu      sync.Mutex
 	entries []*jpegCoeffBuf
 }
 
-// jpegCoeffBucketPool 按尺寸分档与总字节上限管理量化系数缓冲，避免超大单页驻留撑高RSS
+// jpegCoeffBucketPool 按尺寸分档与总字节上限管理Token缓冲，满载时溢流至sync.Pool减少高峰堆分配
 type jpegCoeffBucketPool struct {
 	buckets    [7]jpegCoeffBucket
+	overflow   [7]sync.Pool
 	totalBytes atomic.Int64
 }
 
@@ -256,14 +260,17 @@ type JPEGStreamEncoder struct {
 	remRows    int
 	remPremul  bool
 	coeffBuf   *jpegCoeffBuf
-	coeffs     []int16
+	tokens     []uint32
 	optFreq    jpegStripeFreq
 	closed     bool
 	err        error
 }
 
-// init 预建8x256色域转换查表与ITU-T T.81标准Huffman编码查找表
+// init 预建ZigZag逆映射、8x256色域转换查表与ITU-T T.81标准Huffman编码查找表
 func init() {
+	for k := range 64 {
+		jpegZigZagPos[jpegNaturalOrder[k]] = uint8(k)
+	}
 	for i := range 256 {
 		v := int32(i)
 		jpegYR[i] = 19595 * v
@@ -445,9 +452,10 @@ func (e *JPEGStreamEncoder) Close() error {
 			e.bw = nil
 		}
 		if e.coeffBuf != nil {
+			e.coeffBuf.data = e.tokens
 			releaseJPEGCoeffBuf(e.coeffBuf)
 			e.coeffBuf = nil
-			e.coeffs = nil
+			e.tokens = nil
 		}
 	}()
 	if e.err != nil {
@@ -480,36 +488,16 @@ func (e *JPEGStreamEncoder) Close() error {
 		dcLumSpec, acLumSpec, dcChromSpec, acChromSpec); err != nil {
 		return err
 	}
+	var huff4 [1024]uint32
+	copy(huff4[0:256], dcLumLUT[:])
+	copy(huff4[256:512], acLumLUT[:])
+	copy(huff4[512:768], dcChromLUT[:])
+	copy(huff4[768:1024], acChromLUT[:])
 	bw := acquireJPEGBitWriter(e.dst)
 	defer releaseJPEGBitWriter(bw)
-	if e.isGray {
-		var prevY int32
-		for mr := range e.mcuRows {
-			rowBase := mr * e.mcuCols * 64
-			for mc := range e.mcuCols {
-				prevY = writeJPEGBlockQuantized(bw, e.coeffs[rowBase+mc*64:rowBase+(mc+1)*64], &dcLumLUT, &acLumLUT, prevY)
-				if bw.err != nil {
-					return bw.err
-				}
-			}
-		}
-	} else {
-		var prevY, prevCb, prevCr int32
-		for mr := range e.mcuRows {
-			rowBase := mr * e.mcuCols * 384
-			for mc := range e.mcuCols {
-				base := rowBase + mc*384
-				prevY = writeJPEGBlockQuantized(bw, e.coeffs[base:base+64], &dcLumLUT, &acLumLUT, prevY)
-				prevY = writeJPEGBlockQuantized(bw, e.coeffs[base+64:base+128], &dcLumLUT, &acLumLUT, prevY)
-				prevY = writeJPEGBlockQuantized(bw, e.coeffs[base+128:base+192], &dcLumLUT, &acLumLUT, prevY)
-				prevY = writeJPEGBlockQuantized(bw, e.coeffs[base+192:base+256], &dcLumLUT, &acLumLUT, prevY)
-				prevCb = writeJPEGBlockQuantized(bw, e.coeffs[base+256:base+320], &dcChromLUT, &acChromLUT, prevCb)
-				prevCr = writeJPEGBlockQuantized(bw, e.coeffs[base+320:base+384], &dcChromLUT, &acChromLUT, prevCr)
-				if bw.err != nil {
-					return bw.err
-				}
-			}
-		}
+	emitJPEGTokenStream(bw, e.tokens, &huff4)
+	if bw.err != nil {
+		return bw.err
 	}
 	bw.flushPadOnes()
 	if err := bw.flushBuf(); err != nil {
@@ -670,13 +658,13 @@ func jpegCoeffTier(n int) (int, int) {
 	return -1, n
 }
 
-// acquireJPEGCoeffBuf 从受尺寸分档与总字节上限管控的对象池借用量化系数缓冲
-// 入参: n 所需int16元素个数
-// 返回: *jpegCoeffBuf 池缓冲封装, []int16 目标切片
-func acquireJPEGCoeffBuf(n int) (*jpegCoeffBuf, []int16) {
+// acquireJPEGCoeffBuf 从受尺寸分档与总字节上限管控的强热池与sync.Pool溢流层借用Token缓冲
+// 入参: n 预估所需uint32元素容量
+// 返回: *jpegCoeffBuf 池缓冲封装, []uint32 长度为0的目标切片
+func acquireJPEGCoeffBuf(n int) (*jpegCoeffBuf, []uint32) {
 	tier, allocLen := jpegCoeffTier(n)
 	if tier < 0 {
-		data := make([]int16, n)
+		data := make([]uint32, 0, max(n, 0))
 		return &jpegCoeffBuf{data: data, tier: -1}, data
 	}
 	b := &jpegCoeffPool.buckets[tier]
@@ -689,28 +677,36 @@ func acquireJPEGCoeffBuf(n int) (*jpegCoeffBuf, []int16) {
 	}
 	b.mu.Unlock()
 	if cb != nil {
-		jpegCoeffPool.totalBytes.Add(-int64(allocLen) * 2)
-		return cb, cb.data[:n]
+		jpegCoeffPool.totalBytes.Add(-int64(allocLen) * 4)
+		return cb, cb.data[:0]
 	}
-	data := make([]int16, allocLen)
-	return &jpegCoeffBuf{data: data, tier: tier}, data[:n]
+	if v := jpegCoeffPool.overflow[tier].Get(); v != nil {
+		cb = v.(*jpegCoeffBuf)
+		return cb, cb.data[:0]
+	}
+	data := make([]uint32, 0, allocLen)
+	return &jpegCoeffBuf{data: data, tier: tier}, data
 }
 
-// releaseJPEGCoeffBuf 按分档上限与总字节预算归还量化系数缓冲，超限直接丢弃交由GC回收
-// 入参: cb 量化系数缓冲封装
+// releaseJPEGCoeffBuf 按分档上限与总字节预算归还Token缓冲，超预算时退入sync.Pool溢流层复用
+// 入参: cb Token缓冲封装
 func releaseJPEGCoeffBuf(cb *jpegCoeffBuf) {
-	if cb == nil || cb.tier < 0 || cb.tier >= len(jpegCoeffTierCaps) {
+	if cb == nil {
 		return
 	}
-	tier := cb.tier
-	allocBytes := int64(cap(cb.data)) * 2
-	if allocBytes <= 0 || cap(cb.data) > jpegMaxPooledCoeffLen {
+	c := cap(cb.data)
+	tier, allocLen := jpegCoeffTier(c)
+	if tier < 0 || c != allocLen || tier >= len(jpegCoeffTierCaps) {
 		return
 	}
+	cb.tier = tier
+	cb.data = cb.data[:0]
+	allocBytes := int64(allocLen) * 4
 	maxCount := jpegCoeffTierCaps[tier]
 	for {
 		cur := jpegCoeffPool.totalBytes.Load()
 		if cur+allocBytes > jpegMaxPooledCoeffBytes {
+			jpegCoeffPool.overflow[tier].Put(cb)
 			return
 		}
 		if jpegCoeffPool.totalBytes.CompareAndSwap(cur, cur+allocBytes) {
@@ -726,6 +722,7 @@ func releaseJPEGCoeffBuf(cb *jpegCoeffBuf) {
 	}
 	b.mu.Unlock()
 	jpegCoeffPool.totalBytes.Add(-allocBytes)
+	jpegCoeffPool.overflow[tier].Put(cb)
 }
 
 // acquireJPEGStripeBuf 从对象池借用条带输出缓冲并按预估容量扩容
@@ -834,7 +831,7 @@ func (e *JPEGStreamEncoder) initHeader(isGray bool) error {
 		if isGray {
 			blocksPerMCU = 1
 		}
-		e.coeffBuf, e.coeffs = acquireJPEGCoeffBuf(e.mcuRows * e.mcuCols * blocksPerMCU * 64)
+		e.coeffBuf, e.tokens = acquireJPEGCoeffBuf(e.mcuRows * e.mcuCols * blocksPerMCU * 16)
 		return nil
 	}
 	if err := writeJPEGHeaders(e.dst, e.width, e.height, isGray, e.opts.ExtraSegments, &e.lumQ, &e.chromQ, 0,
@@ -934,13 +931,11 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []
 		}
 		my := localMR * 16
 		if e.opts.OptimizeCoding {
-			rowBase := e.mcuRowIdx * e.mcuCols * 384
 			for mc := range e.mcuCols {
 				mx := mc * 16
-				base := rowBase + mc*384
 				full := mx+16 <= e.width && my+16 <= sliceH
 				if p0, ok := detectUniformRGBA16x16(pix, stride, e.width, sliceH, mx, my, full); ok {
-					e.prevY, e.prevCb, e.prevCr = quantizeUniformColorMCU(p0, premul, e.bg, &e.lumQ, &e.chromQ, e.coeffs[base:base+384], &e.optFreq, e.prevY, e.prevCb, e.prevCr)
+					e.tokens, e.prevY, e.prevCb, e.prevCr = encodeUniformColorMCUTokens(p0, premul, e.bg, &e.lumQ, &e.chromQ, &e.optFreq, e.prevY, e.prevCb, e.prevCr, e.tokens)
 					continue
 				}
 				if premul {
@@ -949,19 +944,10 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []
 					extractNRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
 				}
 				for bi := range 4 {
-					jpegFDCTLLM(&yBlocks[bi])
-					zz := e.coeffs[base+bi*64 : base+(bi+1)*64]
-					quantizeJPEGBlock(&yBlocks[bi], &e.lumQ, zz)
-					e.prevY = countJPEGBlockFreq(zz, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY)
+					e.tokens, e.prevY = encodeJPEGBlockToTokens(&yBlocks[bi], &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
 				}
-				jpegFDCTLLM(&cb)
-				zzCb := e.coeffs[base+256 : base+320]
-				quantizeJPEGBlock(&cb, &e.chromQ, zzCb)
-				e.prevCb = countJPEGBlockFreq(zzCb, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCb)
-				jpegFDCTLLM(&cr)
-				zzCr := e.coeffs[base+320 : base+384]
-				quantizeJPEGBlock(&cr, &e.chromQ, zzCr)
-				e.prevCr = countJPEGBlockFreq(zzCr, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCr)
+				e.tokens, e.prevCb = encodeJPEGBlockToTokens(&cb, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCb, 512, 768, e.tokens)
+				e.tokens, e.prevCr = encodeJPEGBlockToTokens(&cr, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCr, 512, 768, e.tokens)
 			}
 			e.mcuRowIdx++
 			continue
@@ -1014,18 +1000,14 @@ func (e *JPEGStreamEncoder) encodeStreamGrayMCUSlice(ctx context.Context, pix []
 		}
 		my := localMR * 8
 		if e.opts.OptimizeCoding {
-			rowBase := e.mcuRowIdx * e.mcuCols * 64
 			for mc := range e.mcuCols {
 				mx := mc * 8
-				zz := e.coeffs[rowBase+mc*64 : rowBase+(mc+1)*64]
 				if v, ok := detectUniformGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
-					e.prevY = quantizeUniformGrayBlock(v, &e.lumQ, zz, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY)
+					e.tokens, e.prevY = encodeUniformGrayBlockTokens(v, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, e.tokens)
 					continue
 				}
 				extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
-				jpegFDCTLLM(&blk)
-				quantizeJPEGBlock(&blk, &e.lumQ, zz)
-				e.prevY = countJPEGBlockFreq(zz, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY)
+				e.tokens, e.prevY = encodeJPEGBlockToTokens(&blk, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
 			}
 			e.mcuRowIdx++
 			continue
@@ -1073,8 +1055,13 @@ func buildJPEGQuantTable(base *[64]uint8, quality int) jpegQuantTable {
 		}
 		qt.zz[k] = uint8(q)
 		q8 := uint64(q) * 8
-		qt.half[k] = int32(q) * 4
-		qt.recip[k] = ((uint64(1) << 32) + q8 - 1) / q8
+		half := int32(q) * 4
+		rec := ((uint64(1) << 32) + q8 - 1) / q8
+		qt.half[k] = half
+		qt.recip[k] = rec
+		natIdx := jpegNaturalOrder[k]
+		qt.natHalf[natIdx] = half
+		qt.natRecip[natIdx] = uint32(rec)
 	}
 	return qt
 }
@@ -1313,54 +1300,49 @@ func (bw *jpegBitWriter) flushBuf() error {
 	return bw.err
 }
 
-// putBits 以MSB-first顺序写入低n位比特并使用SWAR 0xFF探测高速执行字节填充
+// writeJPEGStuffed64 将含0xFF字节的64位大端比特字逐字节执行ITU-T T.81 0xFF00字节填充写出
+// 入参: buf 目标字节切片, pos 当前写偏移, w 待写出64位大端字
+// 返回: int 更新后的写偏移
+func writeJPEGStuffed64(buf []byte, pos int, w uint64) int {
+	for shift := 56; shift >= 0; shift -= 8 {
+		b := byte(w >> uint(shift))
+		buf[pos] = b
+		pos++
+		if b == 0xFF {
+			buf[pos] = 0
+			pos++
+		}
+	}
+	return pos
+}
+
+// putBits 以MSB-first顺序写入低n位比特并使用64-bit无0xFF SWAR批量写出8字节
 // 入参: bitsVal 待写入比特值, n 有效比特数(1..32)
 func (bw *jpegBitWriter) putBits(bitsVal uint64, n uint) {
-	bw.acc = (bw.acc << n) | bitsVal
-	bw.nbits += n
-	if bw.nbits >= 32 {
-		bw.nbits -= 32
-		w := uint32(bw.acc >> bw.nbits)
-		nw := ^w
-		if ((nw - 0x01010101) & w & 0x80808080) == 0 {
-			binary.BigEndian.PutUint32(bw.buf[bw.n:], w)
-			bw.n += 4
-		} else {
-			buf := bw.buf[:]
-			pos := bw.n
-			b0 := byte(w >> 24)
-			buf[pos] = b0
-			pos++
-			if b0 == 0xFF {
-				buf[pos] = 0
-				pos++
-			}
-			b1 := byte(w >> 16)
-			buf[pos] = b1
-			pos++
-			if b1 == 0xFF {
-				buf[pos] = 0
-				pos++
-			}
-			b2 := byte(w >> 8)
-			buf[pos] = b2
-			pos++
-			if b2 == 0xFF {
-				buf[pos] = 0
-				pos++
-			}
-			b3 := byte(w)
-			buf[pos] = b3
-			pos++
-			if b3 == 0xFF {
-				buf[pos] = 0
-				pos++
-			}
-			bw.n = pos
-		}
-		if bw.n >= 16384 {
-			_ = bw.flushBuf()
-		}
+	nb := bw.nbits
+	if nb+n < 64 {
+		bw.acc = (bw.acc << n) | bitsVal
+		bw.nbits = nb + n
+		return
+	}
+	rem := nb + n - 64
+	w64 := (bw.acc << (64 - nb)) | (bitsVal >> rem)
+	if rem == 0 {
+		bw.acc = 0
+	} else {
+		bw.acc = bitsVal & ((uint64(1) << rem) - 1)
+	}
+	bw.nbits = rem
+	pos := bw.n
+	if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+		binary.BigEndian.PutUint64(bw.buf[pos:], w64)
+		pos += 8
+	} else {
+		pos = writeJPEGStuffed64(bw.buf[:], pos, w64)
+	}
+	bw.n = pos
+	if pos >= 16384 {
+		_ = bw.flushBuf()
 	}
 }
 
@@ -1571,210 +1553,340 @@ func writeUniformColorMCUDirect(bw *jpegBitWriter, p0 uint32, premul bool, bg jp
 	return prevY, prevCb, prevCr
 }
 
-// quantizeUniformColorMCU 跳过6次FDCT直接填充纯色16x16 MCU的量化系数并O(1)统计Huffman频次
-// 入参: p0 统一像素, premul 是否预乘, bg 背景色参数, lumQ/chromQ 量化表, dst 384项系数切片, sf 频次统计, prevY/prevCb/prevCr 上一DC值
-// 返回: int32/int32/int32 更新后的Y/Cb/Cr直流值
-func quantizeUniformColorMCU(p0 uint32, premul bool, bg jpegBgSpec, lumQ, chromQ *jpegQuantTable, dst []int16, sf *jpegStripeFreq, prevY, prevCb, prevCr int32) (int32, int32, int32) {
+// encodeUniformColorMCUTokens 跳过6次FDCT直接向紧凑RLE Token流写入纯色16x16 MCU的12个符号并统计频次
+// 入参: p0 统一像素, premul 是否预乘, bg 背景色参数, lumQ/chromQ 量化表, sf 频次统计, prevY/prevCb/prevCr 上一DC值, tokens 目标Token流
+// 返回: []uint32 更新后的Token流, int32/int32/int32 更新后的Y/Cb/Cr直流值
+func encodeUniformColorMCUTokens(p0 uint32, premul bool, bg jpegBgSpec, lumQ, chromQ *jpegQuantTable, sf *jpegStripeFreq, prevY, prevCb, prevCr int32, tokens []uint32) ([]uint32, int32, int32, int32) {
 	dcY, dcCb, dcCr := uniformPixelDCs(p0, premul, bg, lumQ, chromQ)
-	clear(dst)
-	dst[0] = int16(dcY)
-	dst[64] = int16(dcY)
-	dst[128] = int16(dcY)
-	dst[192] = int16(dcY)
-	dst[256] = int16(dcCb)
-	dst[320] = int16(dcCr)
+	var tDCY uint32
 	if diff := dcY - prevY; diff == 0 {
 		sf.dcLum[0]++
 	} else {
 		sign := diff >> 31
-		sf.dcLum[bits.Len32(uint32((diff^sign)-sign))]++
+		cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+		sf.dcLum[cat]++
+		bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+		tDCY = cat | (cat << 10) | (bitsVal << 14)
 	}
 	sf.dcLum[0] += 3
 	sf.acLum[0x00] += 4
+	tDCCb := uint32(512)
 	if diff := dcCb - prevCb; diff == 0 {
 		sf.dcChrom[0]++
 	} else {
 		sign := diff >> 31
-		sf.dcChrom[bits.Len32(uint32((diff^sign)-sign))]++
+		cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+		sf.dcChrom[cat]++
+		bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+		tDCCb = (512 | cat) | (cat << 10) | (bitsVal << 14)
 	}
+	tDCCr := uint32(512)
 	if diff := dcCr - prevCr; diff == 0 {
 		sf.dcChrom[0]++
 	} else {
 		sign := diff >> 31
-		sf.dcChrom[bits.Len32(uint32((diff^sign)-sign))]++
+		cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+		sf.dcChrom[cat]++
+		bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+		tDCCr = (512 | cat) | (cat << 10) | (bitsVal << 14)
 	}
 	sf.acChrom[0x00] += 2
-	return dcY, dcCb, dcCr
+	tokens = append(tokens, tDCY, 256, 0, 256, 0, 256, 0, 256, tDCCb, 768, tDCCr, 768)
+	return tokens, dcY, dcCb, dcCr
 }
 
-// quantizeUniformGrayBlock 跳过FDCT直接填充纯灰8x8块的量化系数并O(1)统计频次
-// 入参: v 灰度字节, lumQ 量化表, dst 64项系数切片, dcFreq/acFreq 频次表, prevY 上一DC值
-// 返回: int32 更新后的DC值
-func quantizeUniformGrayBlock(v byte, lumQ *jpegQuantTable, dst []int16, dcFreq *[16]uint32, acFreq *[256]uint32, prevY int32) int32 {
+// encodeUniformGrayBlockTokens 跳过FDCT直接向紧凑RLE Token流写入纯灰8x8块的DC与EOB并统计频次
+// 入参: v 灰度字节, lumQ 量化表, dcFreq/acFreq 频次表, prevY 上一DC值, tokens 目标Token流
+// 返回: []uint32 更新后的Token流, int32 更新后的DC值
+func encodeUniformGrayBlockTokens(v byte, lumQ *jpegQuantTable, dcFreq *[16]uint32, acFreq *[256]uint32, prevY int32, tokens []uint32) ([]uint32, int32) {
 	dc := quantizeJPEGDC((int32(v)-128)<<6, lumQ)
-	clear(dst)
-	dst[0] = int16(dc)
+	var tDC uint32
 	if diff := dc - prevY; diff == 0 {
 		dcFreq[0]++
 	} else {
 		sign := diff >> 31
-		dcFreq[bits.Len32(uint32((diff^sign)-sign))]++
+		cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+		dcFreq[cat]++
+		bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+		tDC = cat | (cat << 10) | (bitsVal << 14)
 	}
 	acFreq[0x00]++
-	return dc
+	return append(tokens, tDC, 256), dc
 }
 
-// quantizeJPEGBlock 对LLM FDCT输出块执行无除法精确四舍五入量化并按ZigZag顺序输出
-// 入参: raw FDCT输出块, qt 量化表, dst ZigZag量化系数输出切片(长度>=64)
-func quantizeJPEGBlock(raw *[64]int32, qt *jpegQuantTable, dst []int16) {
-	dst[0] = int16(quantizeJPEGDC(raw[0], qt))
-	for k := 1; k < 64; k++ {
-		v := raw[jpegNaturalOrder[k]]
-		s := v >> 31
-		av := (v ^ s) - s
-		half := qt.half[k]
-		if av < half {
-			dst[k] = 0
-			continue
-		}
-		q := int32((uint64(av+half) * qt.recip[k]) >> 32)
-		if q > 1023 {
-			q = 1023
-		}
-		dst[k] = int16((q ^ s) - s)
+// encodeJPEGBlockToTokens 对单个8x8块执行FDCT、AVX2顺序量化与nzMask跳跃，单遍统计Huffman频次并产出紧凑RLE Token流
+// 入参: raw 8x8像素块, qt 量化表, dcFreq/acFreq 频次表, prevDC 上一DC值, dcTabBase/acTabBase 联合LUT表基址(0/256/512/768), tokens 目标Token流
+// 返回: []uint32 更新后的Token流, int32 更新后的DC值
+func encodeJPEGBlockToTokens(raw *[64]int32, qt *jpegQuantTable, dcFreq *[16]uint32, acFreq *[256]uint32, prevDC int32, dcTabBase, acTabBase uint32, tokens []uint32) ([]uint32, int32) {
+	jpegFDCTLLM(raw)
+	var nat [64]int16
+	natMask := simdJPEGQuantizeNatural(raw, &qt.natHalf, &qt.natRecip, &nat)
+	dc := quantizeJPEGDC(raw[0], qt)
+	diff := dc - prevDC
+	if diff == 0 {
+		dcFreq[0]++
+		tokens = append(tokens, dcTabBase)
+	} else {
+		sign := diff >> 31
+		cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+		dcFreq[cat]++
+		bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+		tokens = append(tokens, (dcTabBase|cat)|(cat<<10)|(bitsVal<<14))
 	}
+	acMask := natMask &^ 1
+	if acMask == 0 {
+		acFreq[0x00]++
+		return append(tokens, acTabBase), dc
+	}
+	var zz [64]int16
+	var nzMask uint64
+	for acMask != 0 {
+		idx := bits.TrailingZeros64(acMask)
+		acMask &= acMask - 1
+		k := jpegZigZagPos[idx]
+		zz[k] = nat[idx]
+		nzMask |= uint64(1) << k
+	}
+	prev := 0
+	for nzMask != 0 {
+		k := bits.TrailingZeros64(nzMask)
+		nzMask &= nzMask - 1
+		run := k - prev - 1
+		prev = k
+		for run >= 16 {
+			acFreq[0xF0]++
+			tokens = append(tokens, acTabBase|0xF0)
+			run -= 16
+		}
+		v := int32(zz[k])
+		sign := v >> 31
+		cat := uint32(bits.Len32(uint32((v ^ sign) - sign)))
+		sym := uint32(run<<4) | cat
+		acFreq[sym]++
+		bitsVal := uint32(v+sign) & ((uint32(1) << cat) - 1)
+		tokens = append(tokens, (acTabBase|sym)|(cat<<10)|(bitsVal<<14))
+	}
+	if prev < 63 {
+		acFreq[0x00]++
+		tokens = append(tokens, acTabBase)
+	}
+	return tokens, dc
 }
 
-// writeJPEGBlockDirect 对单个8x8块融合FDCT、无除法量化与Huffman熵编码输出
+// writeJPEGBlockDirect 对单个8x8块融合FDCT、AVX2自然序量化、nzMask位图跳跃与寄存器化64-bit SWAR位流输出
 // 入参: bw 位流写入器, raw 8x8像素块, qt 量化表, dcLUT/acLUT Huffman表, prevDC 上一DC值
 // 返回: int32 更新后的DC值
 func writeJPEGBlockDirect(bw *jpegBitWriter, raw *[64]int32, qt *jpegQuantTable, dcLUT, acLUT *jpegHuffLUT, prevDC int32) int32 {
 	jpegFDCTLLM(raw)
+	var nat [64]int16
+	natMask := simdJPEGQuantizeNatural(raw, &qt.natHalf, &qt.natRecip, &nat)
 	dc := quantizeJPEGDC(raw[0], qt)
+	if bw.n >= 16384 {
+		_ = bw.flushBuf()
+	}
+	acc := bw.acc
+	nb := bw.nbits
+	pos := bw.n
+	buf := bw.buf[:]
+	_ = buf[16384+511]
 	diff := dc - prevDC
+	var dcVal uint64
+	var dcBits uint
 	if diff == 0 {
 		p := dcLUT[0]
-		bw.putBits(uint64(uint16(p)), uint(p>>16))
+		dcVal = uint64(uint16(p))
+		dcBits = uint(p >> 16)
 	} else {
 		sign := diff >> 31
-		ad := uint32((diff ^ sign) - sign)
-		cat := uint(bits.Len32(ad))
+		cat := uint(bits.Len32(uint32((diff ^ sign) - sign)))
 		p := dcLUT[cat]
-		bitsVal := uint64(diff+sign) & ((uint64(1) << cat) - 1)
-		bw.putBits((uint64(uint16(p))<<cat)|bitsVal, uint(p>>16)+cat)
+		dcVal = (uint64(uint16(p)) << cat) | (uint64(diff+sign) & ((uint64(1) << cat) - 1))
+		dcBits = uint(p>>16) + cat
 	}
-	run := 0
-	zrl := acLUT[0xF0]
-	zrlCode, zrlLen := uint64(uint16(zrl)), uint(zrl>>16)
-	for k := 1; k < 64; k++ {
-		v := raw[jpegNaturalOrder[k]]
-		s := v >> 31
-		av := (v ^ s) - s
-		half := qt.half[k]
-		if av < half {
-			run++
-			continue
+	if nb+dcBits < 64 {
+		acc = (acc << dcBits) | dcVal
+		nb += dcBits
+	} else {
+		rem := nb + dcBits - 64
+		w64 := (acc << (64 - nb)) | (dcVal >> rem)
+		acc = dcVal
+		nb = rem
+		if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+			binary.BigEndian.PutUint64(buf[pos:], w64)
+			pos += 8
+		} else {
+			pos = writeJPEGStuffed64(buf, pos, w64)
 		}
-		q := int32((uint64(av+half) * qt.recip[k]) >> 32)
-		if q > 1023 {
-			q = 1023
-		}
-		for run >= 16 {
-			bw.putBits(zrlCode, zrlLen)
-			run -= 16
-		}
-		cat := uint(bits.Len32(uint32(q)))
-		sym := (run << 4) | int(cat)
-		p := acLUT[sym]
-		coeff := (q ^ s) - s
-		bitsVal := uint64(coeff+s) & ((uint64(1) << cat) - 1)
-		bw.putBits((uint64(uint16(p))<<cat)|bitsVal, uint(p>>16)+cat)
-		run = 0
 	}
-	if run > 0 {
+	acMask := natMask &^ 1
+	if acMask == 0 {
 		eob := acLUT[0x00]
-		bw.putBits(uint64(uint16(eob)), uint(eob>>16))
-	}
-	return dc
-}
-
-// countJPEGBlockFreq 统计已量化ZigZag系数块的DC与AC符号出现频次
-// 入参: zz ZigZag系数切片(长度>=64), dcFreq DC频次表, acFreq AC频次表, prevDC 上一DC值
-// 返回: int32 更新后的DC值
-func countJPEGBlockFreq(zz []int16, dcFreq *[16]uint32, acFreq *[256]uint32, prevDC int32) int32 {
-	dc := int32(zz[0])
-	diff := dc - prevDC
-	if diff == 0 {
-		dcFreq[0]++
-	} else {
-		sign := diff >> 31
-		dcFreq[bits.Len32(uint32((diff^sign)-sign))]++
-	}
-	run := 0
-	for k := 1; k < 64; k++ {
-		v := int32(zz[k])
-		if v == 0 {
-			run++
-			continue
+		eVal := uint64(uint16(eob))
+		eBits := uint(eob >> 16)
+		if nb+eBits < 64 {
+			acc = (acc << eBits) | eVal
+			nb += eBits
+		} else {
+			rem := nb + eBits - 64
+			w64 := (acc << (64 - nb)) | (eVal >> rem)
+			acc = eVal
+			nb = rem
+			if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+				binary.BigEndian.PutUint64(buf[pos:], w64)
+				pos += 8
+			} else {
+				pos = writeJPEGStuffed64(buf, pos, w64)
+			}
 		}
-		for run >= 16 {
-			acFreq[0xF0]++
-			run -= 16
+		if nb == 0 {
+			bw.acc = 0
+		} else {
+			bw.acc = acc & ((uint64(1) << nb) - 1)
 		}
-		sign := v >> 31
-		cat := bits.Len32(uint32((v ^ sign) - sign))
-		acFreq[(run<<4)|cat]++
-		run = 0
+		bw.nbits = nb
+		bw.n = pos
+		return dc
 	}
-	if run > 0 {
-		acFreq[0x00]++
+	var zz [64]int16
+	var nzMask uint64
+	for acMask != 0 {
+		idx := bits.TrailingZeros64(acMask)
+		acMask &= acMask - 1
+		k := jpegZigZagPos[idx]
+		zz[k] = nat[idx]
+		nzMask |= uint64(1) << k
 	}
-	return dc
-}
-
-// writeJPEGBlockQuantized 将已量化的ZigZag系数块按指定Huffman表编码写入位流
-// 入参: bw 位流写入器, zz ZigZag系数切片(长度>=64), dcLUT/acLUT Huffman表, prevDC 上一DC值
-// 返回: int32 更新后的DC值
-func writeJPEGBlockQuantized(bw *jpegBitWriter, zz []int16, dcLUT, acLUT *jpegHuffLUT, prevDC int32) int32 {
-	dc := int32(zz[0])
-	diff := dc - prevDC
-	if diff == 0 {
-		p := dcLUT[0]
-		bw.putBits(uint64(uint16(p)), uint(p>>16))
-	} else {
-		sign := diff >> 31
-		ad := uint32((diff ^ sign) - sign)
-		cat := uint(bits.Len32(ad))
-		p := dcLUT[cat]
-		bitsVal := uint64(diff+sign) & ((uint64(1) << cat) - 1)
-		bw.putBits((uint64(uint16(p))<<cat)|bitsVal, uint(p>>16)+cat)
-	}
-	run := 0
 	zrl := acLUT[0xF0]
 	zrlCode, zrlLen := uint64(uint16(zrl)), uint(zrl>>16)
-	for k := 1; k < 64; k++ {
-		v := int32(zz[k])
-		if v == 0 {
-			run++
-			continue
-		}
+	prev := 0
+	for nzMask != 0 {
+		k := bits.TrailingZeros64(nzMask)
+		nzMask &= nzMask - 1
+		run := k - prev - 1
+		prev = k
 		for run >= 16 {
-			bw.putBits(zrlCode, zrlLen)
+			if nb+zrlLen < 64 {
+				acc = (acc << zrlLen) | zrlCode
+				nb += zrlLen
+			} else {
+				rem := nb + zrlLen - 64
+				w64 := (acc << (64 - nb)) | (zrlCode >> rem)
+				acc = zrlCode
+				nb = rem
+				if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+					binary.BigEndian.PutUint64(buf[pos:], w64)
+					pos += 8
+				} else {
+					pos = writeJPEGStuffed64(buf, pos, w64)
+				}
+			}
 			run -= 16
 		}
+		v := int32(zz[k])
 		sign := v >> 31
-		ad := uint32((v ^ sign) - sign)
-		cat := uint(bits.Len32(ad))
+		cat := uint(bits.Len32(uint32((v ^ sign) - sign)))
 		p := acLUT[(run<<4)|int(cat)]
-		bitsVal := uint64(v+sign) & ((uint64(1) << cat) - 1)
-		bw.putBits((uint64(uint16(p))<<cat)|bitsVal, uint(p>>16)+cat)
-		run = 0
+		aVal := (uint64(uint16(p)) << cat) | (uint64(v+sign) & ((uint64(1) << cat) - 1))
+		aBits := uint(p>>16) + cat
+		if nb+aBits < 64 {
+			acc = (acc << aBits) | aVal
+			nb += aBits
+		} else {
+			rem := nb + aBits - 64
+			w64 := (acc << (64 - nb)) | (aVal >> rem)
+			acc = aVal
+			nb = rem
+			if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+				binary.BigEndian.PutUint64(buf[pos:], w64)
+				pos += 8
+			} else {
+				pos = writeJPEGStuffed64(buf, pos, w64)
+			}
+		}
 	}
-	if run > 0 {
+	if prev < 63 {
 		eob := acLUT[0x00]
-		bw.putBits(uint64(uint16(eob)), uint(eob>>16))
+		eVal := uint64(uint16(eob))
+		eBits := uint(eob >> 16)
+		if nb+eBits < 64 {
+			acc = (acc << eBits) | eVal
+			nb += eBits
+		} else {
+			rem := nb + eBits - 64
+			w64 := (acc << (64 - nb)) | (eVal >> rem)
+			acc = eVal
+			nb = rem
+			if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+				binary.BigEndian.PutUint64(buf[pos:], w64)
+				pos += 8
+			} else {
+				pos = writeJPEGStuffed64(buf, pos, w64)
+			}
+		}
 	}
+	if nb == 0 {
+		bw.acc = 0
+	} else {
+		bw.acc = acc & ((uint64(1) << nb) - 1)
+	}
+	bw.nbits = nb
+	bw.n = pos
 	return dc
+}
+
+// emitJPEGTokenStream 纯线性查表发射紧凑RLE Token流并采用局部寄存器64-bit无0xFF SWAR批量写出
+// 入参: bw 位流写入器, tokens 紧凑Token切片, huff4 合并四表1024项Huffman查找表
+func emitJPEGTokenStream(bw *jpegBitWriter, tokens []uint32, huff4 *[1024]uint32) {
+	acc := bw.acc
+	nb := bw.nbits
+	pos := bw.n
+	buf := bw.buf[:]
+	_ = buf[16384+511]
+	nTok := len(tokens)
+	for base := 0; base < nTok; base += 64 {
+		if pos >= 16384 {
+			bw.n = pos
+			if bw.flushBuf() != nil {
+				bw.acc = 0
+				bw.nbits = 0
+				return
+			}
+			pos = 0
+		}
+		end := min(base+64, nTok)
+		chunk := tokens[base:end]
+		for _, tok := range chunk {
+			p := huff4[tok&0x3FF]
+			cat := uint((tok >> 10) & 0xF)
+			bitsN := uint(p>>16) + cat
+			val := (uint64(uint16(p)) << cat) | uint64(tok>>14)
+			if nb+bitsN < 64 {
+				acc = (acc << bitsN) | val
+				nb += bitsN
+				continue
+			}
+			rem := nb + bitsN - 64
+			w64 := (acc << (64 - nb)) | (val >> rem)
+			acc = val
+			nb = rem
+			if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+				binary.BigEndian.PutUint64(buf[pos:], w64)
+				pos += 8
+			} else {
+				pos = writeJPEGStuffed64(buf, pos, w64)
+			}
+		}
+	}
+	if nb == 0 {
+		bw.acc = 0
+	} else {
+		bw.acc = acc & ((uint64(1) << nb) - 1)
+	}
+	bw.nbits = nb
+	bw.n = pos
+	if pos >= 16384 {
+		_ = bw.flushBuf()
+	}
 }
 
 // extractJPEGMCU420 从源图像提取16x16宏块的四个8x8亮度块与2x2下采样色度块（含边界像素复制与背景融合）
@@ -2334,7 +2446,7 @@ func writeJPEGStripesParallel(ctx context.Context, w io.Writer, mcuRows, mcuCols
 	return err
 }
 
-// encodeJPEGOptimized 使用池化系数数组与条带缓冲执行单遍FDCT量化、频次统计、最优Huffman表构建及熵编码输出
+// encodeJPEGOptimized 使用池化紧凑非零RLE Token流执行单遍FDCT量化与频次统计，Pass 2纯线性查表高速发射
 // 入参: ctx 取消Context, w 目标输出流, img 源图像, bounds 矩形, width/height/mcuRows/mcuCols/rowsPerStripe/numStripes/restartInterval/workers 图像与并行网格参数, isGray 灰度标记, bg 背景色参数, extraSegments 附加段, lumQ/chromQ 量化表
 // 返回: error 编码、写入或取消错误
 func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, bounds image.Rectangle,
@@ -2344,9 +2456,16 @@ func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, boun
 	if isGray {
 		blocksPerMCU = 1
 	}
-	totalMCUs := mcuRows * mcuCols
-	coeffBuf, coeffs := acquireJPEGCoeffBuf(totalMCUs * blocksPerMCU * 64)
-	defer releaseJPEGCoeffBuf(coeffBuf)
+	stripeBufs := make([]*jpegCoeffBuf, numStripes)
+	stripeTokens := make([][]uint32, numStripes)
+	defer func() {
+		for i, cb := range stripeBufs {
+			if cb != nil {
+				cb.data = stripeTokens[i]
+				releaseJPEGCoeffBuf(cb)
+			}
+		}
+	}()
 	stripeFreqs := make([]jpegStripeFreq, numStripes)
 	var fastPix []byte
 	var fastStride int
@@ -2366,6 +2485,9 @@ func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, boun
 	quantizeStripe := func(runCtx context.Context, si int) error {
 		r0 := si * rowsPerStripe
 		r1 := min(r0+rowsPerStripe, mcuRows)
+		estToks := (r1 - r0) * mcuCols * blocksPerMCU * 16
+		cb, toks := acquireJPEGCoeffBuf(estToks)
+		stripeBufs[si] = cb
 		sf := &stripeFreqs[si]
 		if isGray {
 			var blk [64]int32
@@ -2376,37 +2498,34 @@ func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, boun
 				for mr := r0; mr < r1; mr++ {
 					if (mr-r0)&15 == 0 {
 						if err := runCtx.Err(); err != nil {
+							stripeTokens[si] = toks
 							return err
 						}
 					}
 					my := mr * 8
-					rowBase := mr * mcuCols * 64
 					for mc := range mcuCols {
 						mx := mc * 8
-						zz := coeffs[rowBase+mc*64 : rowBase+(mc+1)*64]
 						if v, ok := detectUniformGray8x8(pix, stride, width, height, mx, my); ok {
-							prevY = quantizeUniformGrayBlock(v, lumQ, zz, &sf.dcLum, &sf.acLum, prevY)
+							toks, prevY = encodeUniformGrayBlockTokens(v, lumQ, &sf.dcLum, &sf.acLum, prevY, toks)
 							continue
 						}
 						extractGrayBytes8x8(pix, stride, width, height, mx, my, &blk)
-						jpegFDCTLLM(&blk)
-						quantizeJPEGBlock(&blk, lumQ, zz)
-						prevY = countJPEGBlockFreq(zz, &sf.dcLum, &sf.acLum, prevY)
+						toks, prevY = encodeJPEGBlockToTokens(&blk, lumQ, &sf.dcLum, &sf.acLum, prevY, 0, 256, toks)
 					}
 				}
+				stripeTokens[si] = toks
 				return nil
 			}
 			for mr := r0; mr < r1; mr++ {
 				if (mr-r0)&15 == 0 {
 					if err := runCtx.Err(); err != nil {
+						stripeTokens[si] = toks
 						return err
 					}
 				}
 				my := mr * 8
-				rowBase := mr * mcuCols * 64
 				for mc := range mcuCols {
 					mx := mc * 8
-					zz := coeffs[rowBase+mc*64 : rowBase+(mc+1)*64]
 					if p0, ok := detectUniformRGBAGray8x8(fastPix, fastStride, width, height, mx, my); ok {
 						r, a := byte(p0), byte(p0>>24)
 						var v byte
@@ -2415,61 +2534,51 @@ func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, boun
 						} else {
 							v, _, _ = blendNRGBAPixelWithBg(r, r, r, a, bg)
 						}
-						prevY = quantizeUniformGrayBlock(v, lumQ, zz, &sf.dcLum, &sf.acLum, prevY)
+						toks, prevY = encodeUniformGrayBlockTokens(v, lumQ, &sf.dcLum, &sf.acLum, prevY, toks)
 						continue
 					}
 					extractRGBAGrayBlock8x8(fastPix, fastStride, width, height, mx, my, fastPremul, bg, &blk)
-					jpegFDCTLLM(&blk)
-					quantizeJPEGBlock(&blk, lumQ, zz)
-					prevY = countJPEGBlockFreq(zz, &sf.dcLum, &sf.acLum, prevY)
+					toks, prevY = encodeJPEGBlockToTokens(&blk, lumQ, &sf.dcLum, &sf.acLum, prevY, 0, 256, toks)
 				}
 			}
+			stripeTokens[si] = toks
 			return nil
 		}
 		var yBlocks [4][64]int32
-		var cb, cr [64]int32
+		var cbBlk, crBlk [64]int32
 		var prevY, prevCb, prevCr int32
 		for mr := r0; mr < r1; mr++ {
 			if (mr-r0)&7 == 0 {
 				if err := runCtx.Err(); err != nil {
+					stripeTokens[si] = toks
 					return err
 				}
 			}
 			my := mr * 16
-			rowBase := mr * mcuCols * 384
 			for mc := range mcuCols {
 				mx := mc * 16
-				base := rowBase + mc*384
 				if hasFastRGBA {
 					full := mx+16 <= width && my+16 <= height
 					if p0, ok := detectUniformRGBA16x16(fastPix, fastStride, width, height, mx, my, full); ok {
-						prevY, prevCb, prevCr = quantizeUniformColorMCU(p0, fastPremul, bg, lumQ, chromQ, coeffs[base:base+384], sf, prevY, prevCb, prevCr)
+						toks, prevY, prevCb, prevCr = encodeUniformColorMCUTokens(p0, fastPremul, bg, lumQ, chromQ, sf, prevY, prevCb, prevCr, toks)
 						continue
 					}
 					if fastPremul {
-						extractRGBABytesMCU420(fastPix, fastStride, width, height, mx, my, full, bg, &yBlocks, &cb, &cr)
+						extractRGBABytesMCU420(fastPix, fastStride, width, height, mx, my, full, bg, &yBlocks, &cbBlk, &crBlk)
 					} else {
-						extractNRGBABytesMCU420(fastPix, fastStride, width, height, mx, my, full, bg, &yBlocks, &cb, &cr)
+						extractNRGBABytesMCU420(fastPix, fastStride, width, height, mx, my, full, bg, &yBlocks, &cbBlk, &crBlk)
 					}
 				} else {
-					extractJPEGMCU420(img, bounds, mx, my, bg, &yBlocks, &cb, &cr)
+					extractJPEGMCU420(img, bounds, mx, my, bg, &yBlocks, &cbBlk, &crBlk)
 				}
 				for bi := range 4 {
-					jpegFDCTLLM(&yBlocks[bi])
-					zz := coeffs[base+bi*64 : base+(bi+1)*64]
-					quantizeJPEGBlock(&yBlocks[bi], lumQ, zz)
-					prevY = countJPEGBlockFreq(zz, &sf.dcLum, &sf.acLum, prevY)
+					toks, prevY = encodeJPEGBlockToTokens(&yBlocks[bi], lumQ, &sf.dcLum, &sf.acLum, prevY, 0, 256, toks)
 				}
-				jpegFDCTLLM(&cb)
-				zzCb := coeffs[base+256 : base+320]
-				quantizeJPEGBlock(&cb, chromQ, zzCb)
-				prevCb = countJPEGBlockFreq(zzCb, &sf.dcChrom, &sf.acChrom, prevCb)
-				jpegFDCTLLM(&cr)
-				zzCr := coeffs[base+320 : base+384]
-				quantizeJPEGBlock(&cr, chromQ, zzCr)
-				prevCr = countJPEGBlockFreq(zzCr, &sf.dcChrom, &sf.acChrom, prevCr)
+				toks, prevCb = encodeJPEGBlockToTokens(&cbBlk, chromQ, &sf.dcChrom, &sf.acChrom, prevCb, 512, 768, toks)
+				toks, prevCr = encodeJPEGBlockToTokens(&crBlk, chromQ, &sf.dcChrom, &sf.acChrom, prevCr, 512, 768, toks)
 			}
 		}
+		stripeTokens[si] = toks
 		return nil
 	}
 	if numStripes == 1 {
@@ -2538,55 +2647,17 @@ func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, boun
 		dcLumSpec, acLumSpec, dcChromSpec, acChromSpec); err != nil {
 		return err
 	}
-	emitQuantizedStripe := func(runCtx context.Context, bw *jpegBitWriter, si int) error {
-		r0 := si * rowsPerStripe
-		r1 := min(r0+rowsPerStripe, mcuRows)
-		if isGray {
-			var prevY int32
-			for mr := r0; mr < r1; mr++ {
-				if (mr-r0)&31 == 0 {
-					if err := runCtx.Err(); err != nil {
-						return err
-					}
-				}
-				rowBase := mr * mcuCols * 64
-				for mc := range mcuCols {
-					prevY = writeJPEGBlockQuantized(bw, coeffs[rowBase+mc*64:rowBase+(mc+1)*64], &dcLumLUT, &acLumLUT, prevY)
-					if bw.err != nil {
-						return bw.err
-					}
-				}
-			}
-			return bw.err
-		}
-		var prevY, prevCb, prevCr int32
-		for mr := r0; mr < r1; mr++ {
-			if (mr-r0)&15 == 0 {
-				if err := runCtx.Err(); err != nil {
-					return err
-				}
-			}
-			rowBase := mr * mcuCols * 384
-			for mc := range mcuCols {
-				base := rowBase + mc*384
-				prevY = writeJPEGBlockQuantized(bw, coeffs[base:base+64], &dcLumLUT, &acLumLUT, prevY)
-				prevY = writeJPEGBlockQuantized(bw, coeffs[base+64:base+128], &dcLumLUT, &acLumLUT, prevY)
-				prevY = writeJPEGBlockQuantized(bw, coeffs[base+128:base+192], &dcLumLUT, &acLumLUT, prevY)
-				prevY = writeJPEGBlockQuantized(bw, coeffs[base+192:base+256], &dcLumLUT, &acLumLUT, prevY)
-				prevCb = writeJPEGBlockQuantized(bw, coeffs[base+256:base+320], &dcChromLUT, &acChromLUT, prevCb)
-				prevCr = writeJPEGBlockQuantized(bw, coeffs[base+320:base+384], &dcChromLUT, &acChromLUT, prevCr)
-				if bw.err != nil {
-					return bw.err
-				}
-			}
-		}
-		return bw.err
-	}
+	var huff4 [1024]uint32
+	copy(huff4[0:256], dcLumLUT[:])
+	copy(huff4[256:512], acLumLUT[:])
+	copy(huff4[512:768], dcChromLUT[:])
+	copy(huff4[768:1024], acChromLUT[:])
 	if numStripes == 1 {
 		bw := acquireJPEGBitWriter(w)
 		defer releaseJPEGBitWriter(bw)
-		if err := emitQuantizedStripe(ctx, bw, 0); err != nil {
-			return err
+		emitJPEGTokenStream(bw, stripeTokens[0], &huff4)
+		if bw.err != nil {
+			return bw.err
 		}
 		bw.flushPadOnes()
 		if err := bw.flushBuf(); err != nil {
@@ -2597,6 +2668,10 @@ func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, boun
 	}
 	return writeJPEGStripesParallel(ctx, w, mcuRows, mcuCols, rowsPerStripe, numStripes, workers, 40,
 		func(stripeCtx context.Context, bw *jpegBitWriter, si, _, _ int) error {
-			return emitQuantizedStripe(stripeCtx, bw, si)
+			if err := stripeCtx.Err(); err != nil {
+				return err
+			}
+			emitJPEGTokenStream(bw, stripeTokens[si], &huff4)
+			return bw.err
 		})
 }

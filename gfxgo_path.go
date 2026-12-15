@@ -52,6 +52,13 @@ type pathData struct {
 	hasCurves bool
 }
 
+// smallPathData 将6点以内无权重的常见小路径（线段/三角形/矩形等）与pathData合并为单对象堆分配
+type smallPathData struct {
+	data   pathData
+	verbs  [8]Verb
+	points [6]Point
+}
+
 // Path 表示不可变二维矢量路径，支持并发只读共享与后端顶点缓存
 type Path struct {
 	data *pathData
@@ -673,15 +680,28 @@ func (b *PathBuilder) AddPath(p Path, m Matrix) {
 	}
 }
 
-// Build 冻结当前构造结果并返回不可变Path，不修改构造器已有缓冲以便继续复用
+// Build 冻结当前构造结果并返回不可变Path，6点以内无权重小路径合并为单对象堆分配且不修改构造器缓冲
 // 返回: Path 不可变路径
 func (b *PathBuilder) Build() Path {
-	if len(b.verbs) == 0 {
+	nv := len(b.verbs)
+	if nv == 0 {
 		return Path{}
 	}
-	verbs := make([]Verb, len(b.verbs))
+	np := len(b.points)
+	if nv <= 8 && np <= 6 && len(b.weights) == 0 {
+		sp := new(smallPathData)
+		copy(sp.verbs[:], b.verbs)
+		copy(sp.points[:], b.points)
+		d := &sp.data
+		d.id = allocResourceID()
+		d.verbs = sp.verbs[:nv:nv]
+		d.points = sp.points[:np:np]
+		d.bounds = computePathBounds(d)
+		return Path{data: d}
+	}
+	verbs := make([]Verb, nv)
 	copy(verbs, b.verbs)
-	points := make([]Point, len(b.points))
+	points := make([]Point, np)
 	copy(points, b.points)
 	var weights []float64
 	if len(b.weights) > 0 {
@@ -696,6 +716,14 @@ func (b *PathBuilder) Build() Path {
 	}
 	d.bounds = computePathBounds(d)
 	return Path{data: d}
+}
+
+// BuildAndReset 冻结当前构造结果返回不可变Path并重置构造器以零分配复用内部缓冲
+// 返回: Path 不可变路径
+func (b *PathBuilder) BuildAndReset() Path {
+	p := b.Build()
+	b.Reset()
+	return p
 }
 
 // ParseSVGPath 解析标准SVG 1.1/2路径d属性字符串为不可变Path

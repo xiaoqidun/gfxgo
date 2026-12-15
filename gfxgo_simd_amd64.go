@@ -66,20 +66,20 @@ func fillSolid32AVX2(dst *byte, px uint32, count int)
 //go:noescape
 func blendSolidSpanAVX2(dst *byte, srcRGBA uint32, inv uint32, count int)
 
-// blitGlyphSolidAVX2 使用AVX2内核执行不透明纯色字形Alpha8覆盖率行合成
+// blitGlyphRectSolidAVX2 使用AVX2内核整块执行不透明纯色字形2D矩形Alpha8覆盖率合成
 //
 //go:noescape
-func blitGlyphSolidAVX2(dst, alpha *byte, srcRGBA uint32, count int, dstOpaque uint32)
+func blitGlyphRectSolidAVX2(dst *byte, dstStride int, alpha *byte, alphaStride int, srcRGBA uint32, w, h int, dstOpaque uint32)
 
 // blendPremulRowAVX2 使用AVX2内核执行预乘RGBA8源行SrcOver合成
 //
 //go:noescape
 func blendPremulRowAVX2(dst, src *byte, count int, opByte uint32)
 
-// resampleHorizBilinearU16AVX2 使用AVX2内核执行2-tap双线性14位定点水平卷积
+// resampleHorizBilinearU16AVX2 使用AVX2内核执行12B紧凑2-tap双线性14位定点水平卷积
 //
 //go:noescape
-func resampleHorizBilinearU16AVX2(sRow *byte, taps *axisTap, hRow *[4]uint16, outN int)
+func resampleHorizBilinearU16AVX2(sRow *byte, taps *horizBilinearTap, hRow *[4]uint16, outN int)
 
 // writeVertFixedRowAVX2 使用AVX2内核执行14位定点垂直卷积并输出RGBA8行
 //
@@ -91,15 +91,35 @@ func writeVertFixedRowAVX2(dRow *byte, rowPtrs **uint16, tapW *uint32, nTaps, ou
 //go:noescape
 func extractRGBAMCU420OpaqueAVX2(pix *byte, stride int, yBlocks *[4][64]int32, cb, cr *[64]int32)
 
-// jpegFDCTLLMAVX2 使用AVX2内核执行8x8整数LLM正向离散余弦变换
+// jpegFDCTLLMAVX2 使用AVX2 16-bit与VPMADDWD零栈帧内核执行8x8整数LLM正向离散余弦变换
 //
 //go:noescape
 func jpegFDCTLLMAVX2(b *[64]int32)
+
+// jpegQuantizeNaturalAVX2 使用AVX2 VPMULUDQ内核按自然序无除法量化8x8块并同步产出64-bit非零位图
+//
+//go:noescape
+func jpegQuantizeNaturalAVX2(raw, half *int32, recip *uint32, dst *int16) uint64
 
 // rgbaAllOpaqueAVX2 使用AVX2内核检查RGBA像素行Alpha通道是否全为255
 //
 //go:noescape
 func rgbaAllOpaqueAVX2(pix *byte, n int) bool
+
+// ycbcr444RowToRGBAAVX2 使用AVX2内核将4:4:4/4:4:0行精确饱和打包为不透明RGBA8行
+//
+//go:noescape
+func ycbcr444RowToRGBAAVX2(dst, yRow, cbRow, crRow *byte, count int)
+
+// ycbcr42xRowToRGBAAVX2 使用AVX2内核将4:2:0/4:2:2单行色度对精确饱和打包为不透明RGBA8行
+//
+//go:noescape
+func ycbcr42xRowToRGBAAVX2(dst, yRow, cbRow, crRow *byte, pairs int)
+
+// ycbcr420DualRowToRGBAAVX2 使用AVX2内核将4:2:0双行共享色度对精确饱和打包为两行不透明RGBA8
+//
+//go:noescape
+func ycbcr420DualRowToRGBAAVX2(dst0, dst1, yRow0, yRow1, cbRow, crRow *byte, pairs int)
 
 // simdAdler32Update 优先通过AVX2内核增量更新Adler-32校验和并自动处理不足32字节尾段
 // 入参: adler 当前校验和, p 待累加字节切片
@@ -258,28 +278,24 @@ func simdBlendSolidSpan(dst []byte, sr, sg, sb, sa uint8, count int) {
 	}
 }
 
-// simdBlitGlyphSolid 优先通过AVX2 8像素并行精确div255内核执行不透明纯色字形贴图合成
-// 入参: dst 目标RGBA8行, alpha 覆盖率行, r/g/b 源颜色, count 像素数, dstOpaque 目标表面是否全不透明
-func simdBlitGlyphSolid(dst, alpha []byte, r, g, b uint8, count int, dstOpaque bool) {
-	if count <= 0 {
+// simdBlitGlyphRectSolid 优先通过AVX2整块2D内核（含4px与单像素XMM尾段）执行不透明纯色字形矩形合成
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, r/g/b 源颜色, w 宽度, h 高度, dstOpaque 目标表面是否全不透明
+func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride int, r, g, b uint8, w, h int, dstOpaque bool) {
+	if w <= 0 || h <= 0 {
 		return
 	}
-	if !simdHasAVX2 || count < 8 {
-		simdBlitGlyphSolidGeneric(dst, alpha, r, g, b, count, dstOpaque)
+	if !simdHasAVX2 {
+		simdBlitGlyphRectSolidGeneric(dst, dstStride, alpha, alphaStride, r, g, b, w, h, dstOpaque)
 		return
 	}
-	_ = dst[count*4-1]
-	_ = alpha[count-1]
-	vec := count &^ 7
+	_ = dst[(h-1)*dstStride+w*4-1]
+	_ = alpha[(h-1)*alphaStride+w-1]
 	srcRGBA := uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
 	var opFlag uint32
 	if dstOpaque {
 		opFlag = 1
 	}
-	blitGlyphSolidAVX2(&dst[0], &alpha[0], srcRGBA, vec, opFlag)
-	if vec < count {
-		simdBlitGlyphSolidGeneric(dst[vec*4:], alpha[vec:], r, g, b, count-vec, dstOpaque)
-	}
+	blitGlyphRectSolidAVX2(&dst[0], dstStride, &alpha[0], alphaStride, srcRGBA, w, h, opFlag)
 }
 
 // simdBlendPremulRow 优先通过AVX2 8像素并行内核执行预乘RGBA8行SrcOver合成
@@ -301,9 +317,9 @@ func simdBlendPremulRow(dst, src []byte, count int, opByte uint32) {
 	}
 }
 
-// simdResampleHorizBilinearU16 优先通过AVX2内核执行2-tap双线性14位定点水平卷积
-// 入参: sRow 源RGBA8行, taps 采样权重数组, hRow 输出uint16行, outN 输出像素数
-func simdResampleHorizBilinearU16(sRow []byte, taps []axisTap, hRow [][4]uint16, outN int) {
+// simdResampleHorizBilinearU16 优先通过AVX2 12B紧凑tap内核执行2-tap双线性14位定点水平卷积
+// 入参: sRow 源RGBA8行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizBilinearU16(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
 	if outN <= 0 {
 		return
 	}
@@ -311,12 +327,12 @@ func simdResampleHorizBilinearU16(sRow []byte, taps []axisTap, hRow [][4]uint16,
 		simdResampleHorizBilinearU16Generic(sRow, taps, hRow, outN)
 		return
 	}
-	_ = taps[outN*2-1]
+	_ = taps[outN-1]
 	_ = hRow[outN-1]
 	vec := outN &^ 3
 	resampleHorizBilinearU16AVX2(&sRow[0], &taps[0], &hRow[0], vec)
 	if vec < outN {
-		simdResampleHorizBilinearU16Generic(sRow, taps[vec*2:], hRow[vec:], outN-vec)
+		simdResampleHorizBilinearU16Generic(sRow, taps[vec:], hRow[vec:], outN-vec)
 	}
 }
 
@@ -374,6 +390,16 @@ func simdJPEGFDCTLLM(b *[64]int32) {
 	jpegFDCTLLMAVX2(b)
 }
 
+// simdJPEGQuantizeNatural 优先通过AVX2内核按自然序无除法量化8x8块并产出64-bit非零位图
+// 入参: raw 8x8 FDCT系数块, half 自然序半步长表, recip 自然序32位倒数表, dst 自然序int16量化输出
+// 返回: uint64 64-bit自然序非零位图
+func simdJPEGQuantizeNatural(raw *[64]int32, half *[64]int32, recip *[64]uint32, dst *[64]int16) uint64 {
+	if !simdHasAVX2 {
+		return simdJPEGQuantizeNaturalGeneric(raw, half, recip, dst)
+	}
+	return jpegQuantizeNaturalAVX2(&raw[0], &half[0], &recip[0], &dst[0])
+}
+
 // simdRGBAAllOpaque 优先通过AVX2 128B/拍内核检查RGBA行像素是否全不透明
 // 入参: row 4字节对齐的RGBA像素行字节切片
 // 返回: bool 是否全不透明
@@ -390,4 +416,69 @@ func simdRGBAAllOpaque(row []byte) bool {
 		return simdRGBAAllOpaqueGeneric(row[vecN:n])
 	}
 	return true
+}
+
+// simdYCbCr444RowToRGBA 优先通过AVX2精确饱和打包内核转换4:4:4/4:4:0行至不透明RGBA8行
+// 入参: dst 目标RGBA8行, yRow 亮度行, cbRow Cb行, crRow Cr行, count 像素数
+func simdYCbCr444RowToRGBA(dst, yRow, cbRow, crRow []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdYCbCr444RowToRGBAGeneric(dst, yRow, cbRow, crRow, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = yRow[count-1]
+	_ = cbRow[count-1]
+	_ = crRow[count-1]
+	vec := count &^ 7
+	ycbcr444RowToRGBAAVX2(&dst[0], &yRow[0], &cbRow[0], &crRow[0], vec)
+	if vec < count {
+		simdYCbCr444RowToRGBAGeneric(dst[vec*4:], yRow[vec:], cbRow[vec:], crRow[vec:], count-vec)
+	}
+}
+
+// simdYCbCr42xRowToRGBA 优先通过AVX2精确饱和打包内核转换4:2:0/4:2:2单行色度对至不透明RGBA8行
+// 入参: dst 目标RGBA8行, yRow 亮度行, cbRow Cb行, crRow Cr行, pairs 色度对数
+func simdYCbCr42xRowToRGBA(dst, yRow, cbRow, crRow []byte, pairs int) {
+	if pairs <= 0 {
+		return
+	}
+	if !simdHasAVX2 || pairs < 8 {
+		simdYCbCr42xRowToRGBAGeneric(dst, yRow, cbRow, crRow, pairs)
+		return
+	}
+	_ = dst[pairs*8-1]
+	_ = yRow[pairs*2-1]
+	_ = cbRow[pairs-1]
+	_ = crRow[pairs-1]
+	vec := pairs &^ 7
+	ycbcr42xRowToRGBAAVX2(&dst[0], &yRow[0], &cbRow[0], &crRow[0], vec)
+	if vec < pairs {
+		simdYCbCr42xRowToRGBAGeneric(dst[vec*8:], yRow[vec*2:], cbRow[vec:], crRow[vec:], pairs-vec)
+	}
+}
+
+// simdYCbCr420DualRowToRGBA 优先通过AVX2双行共享色度精确饱和打包内核转换4:2:0两行至不透明RGBA8
+// 入参: dst0 偶行RGBA8, dst1 奇行RGBA8, yRow0 偶行亮度, yRow1 奇行亮度, cbRow 共享Cb行, crRow 共享Cr行, pairs 色度对数
+func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pairs int) {
+	if pairs <= 0 {
+		return
+	}
+	if !simdHasAVX2 || pairs < 8 {
+		simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow, pairs)
+		return
+	}
+	_ = dst0[pairs*8-1]
+	_ = dst1[pairs*8-1]
+	_ = yRow0[pairs*2-1]
+	_ = yRow1[pairs*2-1]
+	_ = cbRow[pairs-1]
+	_ = crRow[pairs-1]
+	vec := pairs &^ 7
+	ycbcr420DualRowToRGBAAVX2(&dst0[0], &dst1[0], &yRow0[0], &yRow1[0], &cbRow[0], &crRow[0], vec)
+	if vec < pairs {
+		simdYCbCr420DualRowToRGBAGeneric(dst0[vec*8:], dst1[vec*8:], yRow0[vec*2:], yRow1[vec*2:], cbRow[vec:], crRow[vec:], pairs-vec)
+	}
 }

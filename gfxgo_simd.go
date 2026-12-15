@@ -311,6 +311,17 @@ func simdBlitGlyphSolidGeneric(dst, alpha []byte, r, g, b uint8, count int, dstO
 	}
 }
 
+// simdBlitGlyphRectSolidGeneric 以纯Go逐行将不透明纯色字形2D矩形Alpha8覆盖率合成到RGBA8目标表面
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, r/g/b 源不透明RGB, w 宽度, h 高度, dstOpaque 目标表面是否已知全不透明
+func simdBlitGlyphRectSolidGeneric(dst []byte, dstStride int, alpha []byte, alphaStride int, r, g, b uint8, w, h int, dstOpaque bool) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	for y := range h {
+		simdBlitGlyphSolidGeneric(dst[y*dstStride:], alpha[y*alphaStride:], r, g, b, w, dstOpaque)
+	}
+}
+
 // simdBlendPremulRowGeneric 以纯Go将预乘RGBA8源行按不透明度opByte以SrcOver合成至目标行
 // 入参: dst 目标行切片, src 源行切片, count 像素数, opByte 缩放透明度[1..255]
 func simdBlendPremulRowGeneric(dst, src []byte, count int, opByte uint32) {
@@ -361,19 +372,19 @@ func simdBlendPremulRowGeneric(dst, src []byte, count int, opByte uint32) {
 	}
 }
 
-// simdResampleHorizBilinearU16Generic 以纯Go执行14位定点2-tap双线性水平卷积输出uint16行
-// 入参: sRow 源RGBA8行, taps 长度为outN*2的采样权重数组, hRow 输出uint16行, outN 输出像素数
-func simdResampleHorizBilinearU16Generic(sRow []byte, taps []axisTap, hRow [][4]uint16, outN int) {
+// simdResampleHorizBilinearU16Generic 以纯Go执行14位定点2-tap紧凑双线性水平卷积输出uint16行
+// 入参: sRow 源RGBA8行, taps 长度为outN的12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizBilinearU16Generic(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
 	if outN <= 0 {
 		return
 	}
-	_ = taps[outN*2-1]
+	_ = taps[outN-1]
 	_ = hRow[outN-1]
 	for xi := range outN {
-		t0, t1 := taps[xi*2], taps[xi*2+1]
-		p0 := uint64(binary.LittleEndian.Uint32(sRow[t0.idx*4:]))
-		p1 := uint64(binary.LittleEndian.Uint32(sRow[t1.idx*4:]))
-		w0, w1 := uint64(t0.wi), uint64(t1.wi)
+		t := taps[xi]
+		p0 := uint64(binary.LittleEndian.Uint32(sRow[int(t.i0)*4:]))
+		p1 := uint64(binary.LittleEndian.Uint32(sRow[int(t.i1)*4:]))
+		w0, w1 := uint64(t.w0), uint64(t.w1)
 		rb := (((p0&0x00FF)|((p0&0x00FF0000)<<16))*w0 + ((p1&0x00FF)|((p1&0x00FF0000)<<16))*w1 + fixedHorizHalf64) >> fixedHorizShift
 		ga := ((((p0>>8)&0x00FF)|((p0&0xFF000000)<<8))*w0 + (((p1>>8)&0x00FF)|((p1&0xFF000000)<<8))*w1 + fixedHorizHalf64) >> fixedHorizShift
 		hRow[xi] = [4]uint16{uint16(rb), uint16(ga), uint16(rb >> 32), uint16(ga >> 32)}
@@ -568,4 +579,122 @@ func simdRGBAAllOpaqueGeneric(row []byte) bool {
 		}
 	}
 	return true
+}
+
+// simdJPEGQuantizeNaturalGeneric 以纯Go按自然序无除法量化8x8块并同步产出64-bit非零位图
+// 入参: raw 8x8 FDCT系数块, half 自然序半步长表, recip 自然序32位倒数表, dst 自然序int16量化输出
+// 返回: uint64 64-bit自然序非零位图
+func simdJPEGQuantizeNaturalGeneric(raw *[64]int32, half *[64]int32, recip *[64]uint32, dst *[64]int16) uint64 {
+	var mask uint64
+	for i := range 64 {
+		v := raw[i]
+		s := v >> 31
+		av := (v ^ s) - s
+		h := half[i]
+		if av < h {
+			dst[i] = 0
+			continue
+		}
+		q := int32((uint64(av+h) * uint64(recip[i])) >> 32)
+		if q > 1023 {
+			q = 1023
+		}
+		dst[i] = int16((q ^ s) - s)
+		if q != 0 {
+			mask |= uint64(1) << uint(i)
+		}
+	}
+	return mask
+}
+
+// simdYCbCr444RowToRGBAGeneric 以纯Go精确查表将4:4:4/4:4:0行转换为不透明RGBA8行
+// 入参: dst 目标RGBA8行, yRow 亮度行, cbRow Cb行, crRow Cr行, count 像素数
+func simdYCbCr444RowToRGBAGeneric(dst, yRow, cbRow, crRow []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	_ = yRow[count-1]
+	_ = cbRow[count-1]
+	_ = crRow[count-1]
+	_ = dst[count*4-1]
+	x, do := 0, 0
+	for ; x+4 <= count; x += 4 {
+		cb0, cr0 := cbRow[x], crRow[x]
+		cb1, cr1 := cbRow[x+1], crRow[x+1]
+		cb2, cr2 := cbRow[x+2], crRow[x+2]
+		cb3, cr3 := cbRow[x+3], crRow[x+3]
+		p0 := ycbcrPixelPack(yRow[x], crRTab[cr0], cbGTab[cb0]+crGTab[cr0], cbBTab[cb0])
+		p1 := ycbcrPixelPack(yRow[x+1], crRTab[cr1], cbGTab[cb1]+crGTab[cr1], cbBTab[cb1])
+		p2 := ycbcrPixelPack(yRow[x+2], crRTab[cr2], cbGTab[cb2]+crGTab[cr2], cbBTab[cb2])
+		p3 := ycbcrPixelPack(yRow[x+3], crRTab[cr3], cbGTab[cb3]+crGTab[cr3], cbBTab[cb3])
+		binary.LittleEndian.PutUint64(dst[do:], uint64(p0)|uint64(p1)<<32)
+		binary.LittleEndian.PutUint64(dst[do+8:], uint64(p2)|uint64(p3)<<32)
+		do += 16
+	}
+	for ; x < count; x++ {
+		cb, cr := cbRow[x], crRow[x]
+		binary.LittleEndian.PutUint32(dst[do:], ycbcrPixelPack(yRow[x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
+		do += 4
+	}
+}
+
+// simdYCbCr42xRowToRGBAGeneric 以纯Go精确查表将4:2:0/4:2:2单行色度对转换为不透明RGBA8行
+// 入参: dst 目标RGBA8行(pairs*8字节), yRow 亮度行(pairs*2字节), cbRow Cb行(pairs字节), crRow Cr行(pairs字节), pairs 色度对数
+func simdYCbCr42xRowToRGBAGeneric(dst, yRow, cbRow, crRow []byte, pairs int) {
+	if pairs <= 0 {
+		return
+	}
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	_ = yRow[pairs*2-1]
+	_ = cbRow[pairs-1]
+	_ = crRow[pairs-1]
+	_ = dst[pairs*8-1]
+	x, do := 0, 0
+	for pi := range pairs {
+		cb, cr := cbRow[pi], crRow[pi]
+		crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+		p0 := ycbcrPixelPack(yRow[x], crR, cbcrG, cbB)
+		p1 := ycbcrPixelPack(yRow[x+1], crR, cbcrG, cbB)
+		binary.LittleEndian.PutUint64(dst[do:], uint64(p0)|uint64(p1)<<32)
+		x += 2
+		do += 8
+	}
+}
+
+// simdYCbCr420DualRowToRGBAGeneric 以纯Go精确查表将4:2:0双行共享色度对转换为两行不透明RGBA8
+// 入参: dst0 偶行RGBA8, dst1 奇行RGBA8, yRow0 偶行亮度, yRow1 奇行亮度, cbRow 共享Cb行, crRow 共享Cr行, pairs 色度对数
+func simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pairs int) {
+	if pairs <= 0 {
+		return
+	}
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	_ = yRow0[pairs*2-1]
+	_ = yRow1[pairs*2-1]
+	_ = cbRow[pairs-1]
+	_ = crRow[pairs-1]
+	_ = dst0[pairs*8-1]
+	_ = dst1[pairs*8-1]
+	x, do := 0, 0
+	for pi := range pairs {
+		cb, cr := cbRow[pi], crRow[pi]
+		crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+		p00 := ycbcrPixelPack(yRow0[x], crR, cbcrG, cbB)
+		p01 := ycbcrPixelPack(yRow0[x+1], crR, cbcrG, cbB)
+		p10 := ycbcrPixelPack(yRow1[x], crR, cbcrG, cbB)
+		p11 := ycbcrPixelPack(yRow1[x+1], crR, cbcrG, cbB)
+		binary.LittleEndian.PutUint64(dst0[do:], uint64(p00)|uint64(p01)<<32)
+		binary.LittleEndian.PutUint64(dst1[do:], uint64(p10)|uint64(p11)<<32)
+		x += 2
+		do += 8
+	}
 }
