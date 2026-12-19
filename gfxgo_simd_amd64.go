@@ -146,6 +146,26 @@ func resampleHorizMultiU16AVX2(sRow *byte, taps *axisTap, tapOff *int, tapLen *i
 //go:noescape
 func jpegIDCTLLMAVX2(src *int32, dst *uint8) bool
 
+// blendPremulBg16x16AVX2 使用AVX2内核将16x16预乘RGBA8宏块与背景色单遍融合写入紧凑1024字节缓冲
+//
+//go:noescape
+func blendPremulBg16x16AVX2(dst, src *byte, stride int, bgRGB uint32, white uint32)
+
+// blendNRGBABg16x16AVX2 使用AVX2内核将16x16非预乘NRGBA8宏块与背景色融合或执行无溢出精确预乘
+//
+//go:noescape
+func blendNRGBABg16x16AVX2(dst, src *byte, stride int, bgRGB uint32, hasBg uint32)
+
+// blendRowModeAVX2 使用AVX2内核对合法预乘RGBA8像素行执行Multiply/Screen/Darken/Lighten合成，遇超亮像素提前返回已处理像素数
+//
+//go:noescape
+func blendRowModeAVX2(dst, src *byte, count int, mode uint32) int
+
+// fillLinearGradSpanOpaqueAVX2 使用AVX2 VPGATHERDD按8像素步进填充不透明线性渐变Span
+//
+//go:noescape
+func fillLinearGradSpanOpaqueAVX2(dst *byte, lut *uint32, tf, dtf int32, count int)
+
 // simdAdler32Update 优先通过AVX2内核增量更新Adler-32校验和并自动处理不足32字节尾段
 // 入参: adler 当前校验和, p 待累加字节切片
 // 返回: uint32 更新后校验和
@@ -591,4 +611,94 @@ func simdJPEGIDCTLLM(src *[64]int32, dst *[64]uint8) bool {
 		return false
 	}
 	return jpegIDCTLLMAVX2(&src[0], &dst[0])
+}
+
+// simdBlendPremulBg16x16 优先通过AVX2内核将16x16预乘RGBA8宏块与背景色单遍融合写入紧凑1024字节缓冲
+// 入参: dst 目标1024字节缓冲, src 宏块左上角起点切片, stride 源行跨度, bgRGB 打包背景色, white 是否纯白背景
+func simdBlendPremulBg16x16(dst, src []byte, stride int, bgRGB uint32, white bool) {
+	if !simdHasAVX2 {
+		simdBlendPremulBg16x16Generic(dst, src, stride, bgRGB, white)
+		return
+	}
+	_ = dst[1023]
+	_ = src[15*stride+63]
+	var wFlag uint32
+	if white {
+		wFlag = 1
+	}
+	blendPremulBg16x16AVX2(&dst[0], &src[0], stride, bgRGB, wFlag)
+}
+
+// simdBlendNRGBABg16x16 优先通过AVX2内核将16x16非预乘NRGBA8宏块与背景色融合或执行精确预乘
+// 入参: dst 目标1024字节缓冲, src 宏块左上角起点切片, stride 源行跨度, bgRGB 打包背景色, hasBg 是否启用背景色
+func simdBlendNRGBABg16x16(dst, src []byte, stride int, bgRGB uint32, hasBg bool) {
+	if !simdHasAVX2 {
+		simdBlendNRGBABg16x16Generic(dst, src, stride, bgRGB, hasBg)
+		return
+	}
+	_ = dst[1023]
+	_ = src[15*stride+63]
+	var bgFlag uint32
+	if hasBg {
+		bgFlag = 1
+	}
+	blendNRGBABg16x16AVX2(&dst[0], &src[0], stride, bgRGB, bgFlag)
+}
+
+// simdBlendRowMode 优先通过AVX2内核对RGBA8预乘行执行Multiply/Screen/Darken/Lighten合成，遇超亮像素自动分段回退精确标量
+// 入参: dst 目标行, src 源行, count 像素数, mode 混合模式
+func simdBlendRowMode(dst, src []byte, count int, mode BlendMode) {
+	if count <= 0 {
+		return
+	}
+	var m uint32
+	switch mode {
+	case BlendMultiply:
+		m = 0
+	case BlendScreen:
+		m = 1
+	case BlendDarken:
+		m = 2
+	case BlendLighten:
+		m = 3
+	default:
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdBlendRowModeGeneric(dst, src, count, mode)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	i := 0
+	for i+8 <= count {
+		remVec := (count - i) &^ 7
+		done := blendRowModeAVX2(&dst[i*4], &src[i*4], remVec, m)
+		i += done
+		if done < remVec {
+			simdBlendRowModeGeneric(dst[i*4:], src[i*4:], 8, mode)
+			i += 8
+		}
+	}
+	if i < count {
+		simdBlendRowModeGeneric(dst[i*4:], src[i*4:], count-i, mode)
+	}
+}
+
+// simdFillLinearGradSpanOpaque 优先通过AVX2内核按8像素步进填充不透明线性渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, tf 初始定点位置, dtf 步进增量, count 像素数
+func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdFillLinearGradSpanOpaqueGeneric(dst, lut, tf, dtf, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 7
+	fillLinearGradSpanOpaqueAVX2(&dst[0], &lut[0], tf, dtf, vec)
+	if vec < count {
+		simdFillLinearGradSpanOpaqueGeneric(dst[vec*4:], lut, tf+int32(vec)*dtf, dtf, count-vec)
+	}
 }

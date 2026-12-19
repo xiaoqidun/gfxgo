@@ -326,20 +326,10 @@ func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY u
 	return c.lookupOrRasterizeWithBuf(key, linMat, subXY, rule, tol, outline, nil)
 }
 
-// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
-// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
-// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
-func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
-	if bm, ok := c.get(key); ok {
-		return bm, true
-	}
-	if outline == nil {
-		return &glyphBitmap{}, true
-	}
-	p, ok := outline(key.gid)
-	if !ok || p.Empty() {
-		return c.put(key, &glyphBitmap{}), true
-	}
+// prepareGlyphRasterSpec 计算字形子像素仿射矩阵与扩展后光栅包围盒，并判定是否为空或超大字号
+// 入参: p 字形轮廓路径, linMat 线性2x2矩阵, subXY 打包1/4子像素相位
+// 返回: Matrix 子像素矩阵, image.Rectangle 光栅包围盒, bool 是否有非空像素包围盒, bool 是否满足缓存尺寸上限
+func prepareGlyphRasterSpec(p Path, linMat Matrix, subXY uint8) (Matrix, image.Rectangle, bool, bool) {
 	subX := float64(subXY&3) * 0.25
 	subY := float64((subXY>>2)&3) * 0.25
 	subMat := Matrix{
@@ -349,12 +339,20 @@ func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, 
 	}
 	pb := rectToPixelBounds(p.Bounds().Transform(subMat).Expand(1, 1))
 	if pb.Empty() {
-		return c.put(key, &glyphBitmap{}), true
+		return subMat, pb, false, true
 	}
 	w, h := pb.Dx(), pb.Dy()
 	if w > glyphCacheMaxDim || h > glyphCacheMaxDim || w*h > glyphCacheMaxPixels {
-		return nil, false
+		return subMat, pb, false, false
 	}
+	return subMat, pb, true, true
+}
+
+// rasterizeGlyphBitmap 将已校验包围盒的字形轮廓解析光栅化并紧致裁剪为只读Alpha8位图
+// 入参: p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差, rawBuf 可选复用临时缓冲指针
+// 返回: *glyphBitmap 紧致裁剪后的只读字形位图
+func rasterizeGlyphBitmap(p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64, rawBuf *[]byte) *glyphBitmap {
+	w, h := pb.Dx(), pb.Dy()
 	ras := acquireRasterizer(pb)
 	ras.addPath(p, subMat, tol)
 	need := w * h
@@ -371,7 +369,7 @@ func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, 
 	minX, minY, maxX, maxY := ras.sweepToAlphaMask(rule, raw, w, pb.Min, nil)
 	releaseRasterizer(ras)
 	if minX > maxX || minY > maxY {
-		return c.put(key, &glyphBitmap{}), true
+		return &glyphBitmap{}
 	}
 	tw := maxX - minX + 1
 	th := maxY - minY + 1
@@ -385,14 +383,37 @@ func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, 
 			copy(alpha[y*tw:(y+1)*tw], raw[srcOff:srcOff+tw])
 		}
 	}
-	bm := &glyphBitmap{
+	return &glyphBitmap{
 		offsetX: pb.Min.X + minX,
 		offsetY: pb.Min.Y + minY,
 		width:   tw,
 		height:  th,
 		alpha:   alpha,
 	}
-	return c.put(key, bm), true
+}
+
+// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
+// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
+// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
+func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
+	if bm, ok := c.get(key); ok {
+		return bm, true
+	}
+	if outline == nil {
+		return &glyphBitmap{}, true
+	}
+	p, ok := outline(key.gid)
+	if !ok || p.Empty() {
+		return c.put(key, &glyphBitmap{}), true
+	}
+	subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, subXY)
+	if !cacheable {
+		return nil, false
+	}
+	if !nonEmpty {
+		return c.put(key, &glyphBitmap{}), true
+	}
+	return c.put(key, rasterizeGlyphBitmap(p, subMat, pb, rule, tol, rawBuf)), true
 }
 
 // blitGlyphAlpha8RGBA8 将缓存的字形Alpha8位图单遍高效合成至RGBA8 sRGB目标表面

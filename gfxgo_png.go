@@ -54,7 +54,7 @@ const (
 	PNGColorRGBA
 )
 
-// pngStripePool、pngIDATPool、pngScanSubsPool与unpremulRecip分别池化条带状态、流式IDAT缓冲、并行子扫描器并预建精确反预乘倒数表
+// pngStripePool、pngIDATPool、pngScanSubsPool、pngTailWinPool与unpremulRecip分别池化条带状态、流式IDAT缓冲、并行子扫描器、32KB预设窗口并预建精确反预乘倒数表
 var (
 	pngStripePool sync.Pool
 	pngIDATPool   = sync.Pool{
@@ -67,8 +67,31 @@ var (
 			return new([8]pngStreamScanner)
 		},
 	}
-	unpremulRecip [256]uint32
+	pngTailWinPool = sync.Pool{
+		New: func() any {
+			return new([pngFlateWindowSize]byte)
+		},
+	}
+	pngSameSlabPool sync.Pool
+	pngPrevRowPool  sync.Pool
+	unpremulRecip   [256]uint32
 )
+
+// pngTailWindow 封装池化32KB前带滤波窗口缓冲及其有效长度
+type pngTailWindow struct {
+	buf *[pngFlateWindowSize]byte
+	n   int
+}
+
+// pngSameSlabBuf 封装池化相邻行相等标记切片，供sync.Pool按结构体指针零逃逸复用
+type pngSameSlabBuf struct {
+	data []bool
+}
+
+// pngPrevRowBuf 封装池化前一行像素暂存切片，供sync.Pool按结构体指针零逃逸复用
+type pngPrevRowBuf struct {
+	data []byte
+}
 
 // PNGColorType 定义流式PNG编码器的目标RFC 2083色彩类型，零值按Opaque与Gray自动推导
 type PNGColorType uint8
@@ -577,7 +600,11 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		pix = src.Pix[off:]
 		stride = src.Stride
 		premul = true
-		scan = scanPNGImageInfo(pix, width, height, stride, true, opts.KnownOpaque, scanWorkers)
+		if opts.MaxProbeBytes < 0 {
+			scan = scanPNGOpaqueOnly(pix, width, height, stride, opts.KnownOpaque)
+		} else {
+			scan = scanPNGImageInfo(pix, width, height, stride, true, opts.KnownOpaque, scanWorkers)
+		}
 	case *image.NRGBA:
 		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
 		if !validImagePixBuffer(src.Pix, off, src.Stride, width*4, height) {
@@ -586,7 +613,11 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		pix = src.Pix[off:]
 		stride = src.Stride
 		premul = false
-		scan = scanPNGImageInfo(pix, width, height, stride, false, opts.KnownOpaque, scanWorkers)
+		if opts.MaxProbeBytes < 0 {
+			scan = scanPNGOpaqueOnly(pix, width, height, stride, opts.KnownOpaque)
+		} else {
+			scan = scanPNGImageInfo(pix, width, height, stride, false, opts.KnownOpaque, scanWorkers)
+		}
 	case *image.Gray:
 		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
 		if !validImagePixBuffer(src.Pix, off, src.Stride, width, height) {
@@ -1404,6 +1435,78 @@ func releasePNGIDATWriter(iw *pngIDATWriter) {
 	pngIDATPool.Put(iw)
 }
 
+// acquirePNGTailWindow 从对象池复制当前压缩器末尾最多32KB历史窗口
+// 入参: fw 压缩器实例
+// 返回: pngTailWindow 池化窗口句柄
+func acquirePNGTailWindow(fw *FlateWriter) pngTailWindow {
+	n := min(fw.filled, pngFlateWindowSize)
+	if n == 0 {
+		return pngTailWindow{}
+	}
+	b := pngTailWinPool.Get().(*[pngFlateWindowSize]byte)
+	copy(b[:n], fw.win[fw.filled-n:fw.filled])
+	return pngTailWindow{buf: b, n: n}
+}
+
+// release 将池化32KB窗口归还对象池
+func (tw pngTailWindow) release() {
+	if tw.buf != nil {
+		pngTailWinPool.Put(tw.buf)
+	}
+}
+
+// acquirePNGSameSlab 从对象池借用长度为n的相邻行相等标记切片缓冲
+// 入参: n 所需行数
+// 返回: *pngSameSlabBuf 池化切片缓冲指针
+func acquirePNGSameSlab(n int) *pngSameSlabBuf {
+	if v := pngSameSlabPool.Get(); v != nil {
+		sb := v.(*pngSameSlabBuf)
+		if cap(sb.data) >= n {
+			sb.data = sb.data[:n]
+			return sb
+		}
+		sb.data = make([]bool, n)
+		return sb
+	}
+	return &pngSameSlabBuf{data: make([]bool, n)}
+}
+
+// releasePNGSameSlab 将常规容量行相等标记切片缓冲归还对象池
+// 入参: sb 待归还切片缓冲指针
+func releasePNGSameSlab(sb *pngSameSlabBuf) {
+	if sb == nil || cap(sb.data) == 0 || cap(sb.data) > 32768 {
+		return
+	}
+	sb.data = sb.data[:0]
+	pngSameSlabPool.Put(sb)
+}
+
+// acquirePNGPrevRow 从对象池借用长度为n的前一行像素暂存切片缓冲
+// 入参: n 所需字节数
+// 返回: *pngPrevRowBuf 池化切片缓冲指针
+func acquirePNGPrevRow(n int) *pngPrevRowBuf {
+	if v := pngPrevRowPool.Get(); v != nil {
+		rb := v.(*pngPrevRowBuf)
+		if cap(rb.data) >= n {
+			rb.data = rb.data[:n]
+			return rb
+		}
+		rb.data = make([]byte, n)
+		return rb
+	}
+	return &pngPrevRowBuf{data: make([]byte, n)}
+}
+
+// releasePNGPrevRow 将常规容量前一行像素切片缓冲归还对象池
+// 入参: rb 待归还切片缓冲指针
+func releasePNGPrevRow(rb *pngPrevRowBuf) {
+	if rb == nil || cap(rb.data) == 0 || cap(rb.data) > pngEncoderMaxBufCap {
+		return
+	}
+	rb.data = rb.data[:0]
+	pngPrevRowPool.Put(rb)
+}
+
 // Write 将zlib字节追加到256KB流式缓冲，满块时立即写出标准IDAT数据块
 // 入参: p 待写入字节切片
 // 返回: int 写入字节数, error 写入错误
@@ -1724,6 +1827,7 @@ func (sc *pngStreamScanner) scanRowsRange(pix []byte, width, stride, y0, y1 int,
 	hasLast := sc.hasLast
 	premul := sc.premul
 	knownOpaque := sc.knownOpaque
+	directKey := !premul || knownOpaque
 	prevRow := initPrevRow
 	hasPrevRow := len(prevRow) == rowBytes
 	for y := y0; y < y1; y++ {
@@ -1769,23 +1873,26 @@ func (sc *pngStreamScanner) scanRowsRange(pix []byte, width, stride, y0, y1 int,
 			lastRaw = raw
 			lastPair = uint64(raw) | uint64(raw)<<32
 			hasLast = true
-			a := byte(raw >> 24)
-			if !knownOpaque && a != 255 {
-				opaque = false
-			}
 			var key uint32
-			if !premul || a == 255 {
+			if directKey {
+				if !knownOpaque && raw>>24 != 255 {
+					opaque = false
+				}
 				key = raw
 			} else {
-				key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), a, true)
+				a := byte(raw >> 24)
+				if a == 255 {
+					key = raw
+				} else {
+					opaque = false
+					key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), a, true)
+				}
 			}
 			if gray {
-				r := byte(key)
-				g := byte(key >> 8)
-				b := byte(key >> 16)
-				if r != g || g != b {
+				if (key^(key>>8))&0xFFFF != 0 {
 					gray = false
 				} else {
+					r := byte(key)
 					if gray1 && r != 0 && r != 255 {
 						gray1 = false
 					}
@@ -1986,6 +2093,16 @@ func (sc *pngStreamScanner) finish(totalPixels int64) pngScanResult {
 	return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
 }
 
+// scanPNGOpaqueOnly 跳过调色板扫描仅通过SIMD高速判定RGB24或RGBA32无损色彩类型
+// 入参: pix 像素切片, width 宽度, height 高度, stride 行跨度, knownOpaque 是否已知全不透明
+// 返回: pngScanResult RGB24或RGBA32编码格式
+func scanPNGOpaqueOnly(pix []byte, width, height, stride int, knownOpaque bool) pngScanResult {
+	if knownOpaque || pngImageOpaqueFrom(pix, width, height, stride, 0) {
+		return pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}
+	}
+	return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
+}
+
 // scanPNGImageInfo 按并发度融合扫描RGBA或NRGBA源图同时判定不透明、Gray1/2/4/8与256色无损调色板(含可选tRNS)
 // 入参: pix 像素切片, width 宽度, height 高度, stride 行字节跨度, premul 是否预乘, knownOpaque 调用方是否确认全不透明, workers 并发扫描度
 // 返回: pngScanResult 无损颜色类型与可选调色板查找表
@@ -2131,7 +2248,15 @@ func packPNGRow(dst, src []byte, colorType, bitDepth byte, premul bool, scan *pn
 			}
 		default:
 			di := 0
-			for si := 0; si < n; si += 4 {
+			si := 0
+			for ; si+16 <= n; si += 16 {
+				dst[di] = src[si]
+				dst[di+1] = src[si+4]
+				dst[di+2] = src[si+8]
+				dst[di+3] = src[si+12]
+				di += 4
+			}
+			for ; si < n; si += 4 {
 				dst[di] = src[si]
 				di++
 			}
@@ -2365,9 +2490,9 @@ func filterPNGRowFast(cur, prev, out []byte, bpp int, colorType, bitDepth byte, 
 }
 
 // encodePNGRGBABand 将单个RGBA水平条带按指定颜色类型、位深、调色板、预设窗口与预扫描行相等标记编码为标准同步DEFLATE条带状态
-// 入参: ctx 取消Context, enc 可选复用编码器, pix 条带像素切片, prevSrc 上一条带末行像素, prevTailCh 可选前带末尾已滤波窗口Channel, outTailCh 可选本带末尾已滤波窗口输出Channel, warmPix 预热回退原始像素行, warmPrev 预热首行前一行, warmRows 预热行数, sameRows 预扫描相邻行相等切片(可nil), width 宽度, rows 条带行数, stride 行字节跨度, scan 目标格式与调色板, level 压缩级别, premul 是否预乘, isLast 是否末条带
+// 入参: ctx 取消Context, enc 可选复用编码器, pix 条带像素切片, prevSrc 上一条带末行像素, prevTailCh 可选前带末尾池化窗口Channel, outTailCh 可选本带末尾池化窗口输出Channel, warmPix 预热回退原始像素行, warmPrev 预热首行前一行, warmRows 预热行数, sameRows 预扫描相邻行相等切片(可nil), width 宽度, rows 条带行数, stride 行字节跨度, scan 目标格式与调色板, level 压缩级别, premul 是否预乘, isLast 是否末条带
 // 返回: *pngStripeState 条带压缩结果状态, uint32 条带Adler-32, int64 滤波后原始字节数, error 错误信息
-func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte, prevTailCh <-chan []byte, outTailCh chan<- []byte, warmPix, warmPrev []byte, warmRows int, sameRows []bool, width, rows, stride int, scan *pngScanResult, level int, premul, isLast bool) (*pngStripeState, uint32, int64, error) {
+func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte, prevTailCh <-chan pngTailWindow, outTailCh chan<- pngTailWindow, warmPix, warmPrev []byte, warmRows int, sameRows []bool, width, rows, stride int, scan *pngScanResult, level int, premul, isLast bool) (*pngStripeState, uint32, int64, error) {
 	colorType := scan.colorType
 	bitDepth := scan.bitDepth
 	if bitDepth == 0 {
@@ -2398,9 +2523,12 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 	if level != 0 && prevTailCh != nil {
 		select {
 		case tail := <-prevTailCh:
-			if len(tail) > 0 {
-				st.fw.presetWindow(tail)
-				usedPrevTail = true
+			if tail.buf != nil {
+				if tail.n > 0 {
+					st.fw.presetWindow(tail.buf[:tail.n])
+					usedPrevTail = true
+				}
+				tail.release()
 			}
 		default:
 		}
@@ -2524,7 +2652,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 	}
 	if outTailCh != nil {
 		if level != 0 {
-			outTailCh <- st.fw.copyTailWindow(nil)
+			outTailCh <- acquirePNGTailWindow(st.fw)
 		}
 		close(outTailCh)
 	}
@@ -2673,9 +2801,9 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 	}
 	nBands := len(bands)
 	results := make([]bandOut, nBands)
-	tailChs := make([]chan []byte, nBands)
+	tailChs := make([]chan pngTailWindow, nBands)
 	for i := range nBands - 1 {
-		tailChs[i] = make(chan []byte, 1)
+		tailChs[i] = make(chan pngTailWindow, 1)
 	}
 	srcRowBytes := width * 4
 	warmTargetRows := min(max(1, (pngFlateWindowSize+rowLen)/(rowLen+1)), 256)
@@ -2698,11 +2826,11 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 				}
 			}
 		}
-		var prevTail <-chan []byte
+		var prevTail <-chan pngTailWindow
 		if i > 0 {
 			prevTail = tailChs[i-1]
 		}
-		var outTail chan<- []byte
+		var outTail chan<- pngTailWindow
 		if i < nBands-1 {
 			outTail = tailChs[i]
 		}
@@ -2712,7 +2840,7 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, b *Surface, pSrc, wPix, wPrev []byte, wRows int, sRows []bool, pt <-chan []byte, ot chan<- []byte, last bool) {
+		go func(idx int, b *Surface, pSrc, wPix, wPrev []byte, wRows int, sRows []bool, pt <-chan pngTailWindow, ot chan<- pngTailWindow, last bool) {
 			defer func() {
 				<-sem
 				wg.Done()
@@ -2722,6 +2850,11 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 		}(i, band, prevSrc, warmPix, warmPrev, warmRows, sameRows, prevTail, outTail, i == nBands-1)
 	}
 	wg.Wait()
+	for i := range nBands - 1 {
+		for tw := range tailChs[i] {
+			tw.release()
+		}
+	}
 	var combinedAdler uint32
 	var writeErr error
 	for i := range results {

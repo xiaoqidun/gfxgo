@@ -783,3 +783,198 @@ func simdResampleHorizMultiU16Generic(sRow []byte, taps []axisTap, tapOff, tapLe
 		hRow[xi] = [4]uint16{uint16(rb), uint16(ga), uint16(rb >> 32), uint16(ga >> 32)}
 	}
 }
+
+// simdBlendPremulBg16x16Generic 以纯Go将16x16预乘RGBA8宏块与背景色单遍融合写入紧凑1024字节缓冲
+// 入参: dst 目标1024字节缓冲, src 宏块左上角起点切片, stride 源行跨度, bgRGB 打包背景色, white 是否纯白背景
+func simdBlendPremulBg16x16Generic(dst, src []byte, stride int, bgRGB uint32, white bool) {
+	_ = dst[1023]
+	_ = src[15*stride+63]
+	bgR, bgG, bgB := bgRGB&0xFF, (bgRGB>>8)&0xFF, (bgRGB>>16)&0xFF
+	for row := range 16 {
+		sRow := src[row*stride : row*stride+64]
+		dRow := dst[row*64 : row*64+64]
+		if white {
+			for o := 0; o < 64; o += 4 {
+				inv := uint32(255 - sRow[o+3])
+				dRow[o] = byte(min(255, uint32(sRow[o])+inv))
+				dRow[o+1] = byte(min(255, uint32(sRow[o+1])+inv))
+				dRow[o+2] = byte(min(255, uint32(sRow[o+2])+inv))
+				dRow[o+3] = 255
+			}
+			continue
+		}
+		for o := 0; o < 64; o += 4 {
+			inv := uint32(255 - sRow[o+3])
+			dRow[o] = byte(min(255, uint32(sRow[o])+div255(bgR*inv)))
+			dRow[o+1] = byte(min(255, uint32(sRow[o+1])+div255(bgG*inv)))
+			dRow[o+2] = byte(min(255, uint32(sRow[o+2])+div255(bgB*inv)))
+			dRow[o+3] = 255
+		}
+	}
+}
+
+// simdBlendNRGBABg16x16Generic 以纯Go将16x16非预乘NRGBA8宏块按背景色融合或标准预乘写入紧凑1024字节缓冲
+// 入参: dst 目标1024字节缓冲, src 宏块左上角起点切片, stride 源行跨度, bgRGB 打包背景色, hasBg 是否启用背景色
+func simdBlendNRGBABg16x16Generic(dst, src []byte, stride int, bgRGB uint32, hasBg bool) {
+	_ = dst[1023]
+	_ = src[15*stride+63]
+	bg := jpegBgSpec{
+		enabled: hasBg,
+		white:   hasBg && (bgRGB&0xFFFFFF) == 0xFFFFFF,
+		r:       bgRGB & 0xFF,
+		g:       (bgRGB >> 8) & 0xFF,
+		b:       (bgRGB >> 16) & 0xFF,
+	}
+	for row := range 16 {
+		sRow := src[row*stride : row*stride+64]
+		dRow := dst[row*64 : row*64+64]
+		for o := 0; o < 64; o += 4 {
+			r, g, b := blendNRGBAPixelWithBg(sRow[o], sRow[o+1], sRow[o+2], sRow[o+3], bg)
+			dRow[o], dRow[o+1], dRow[o+2], dRow[o+3] = r, g, b, 255
+		}
+	}
+}
+
+// simdBlendRowModeGeneric 以纯Go对RGBA8预乘行执行Multiply/Screen/Darken/Lighten合成
+// 入参: dst 目标行, src 源行, count 像素数, mode 混合模式
+func simdBlendRowModeGeneric(dst, src []byte, count int, mode BlendMode) {
+	if count <= 0 {
+		return
+	}
+	n := count * 4
+	_ = dst[n-1]
+	_ = src[n-1]
+	switch mode {
+	case BlendMultiply:
+		for i := 0; i < n; i += 4 {
+			sa := uint32(src[i+3])
+			if sa == 0 {
+				continue
+			}
+			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+			da := uint32(dst[i+3])
+			if da == 0 {
+				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if sa == 255 && da == 255 {
+				dst[i] = uint8(div255(sr * dr))
+				dst[i+1] = uint8(div255(sg * dg))
+				dst[i+2] = uint8(div255(sb * db))
+				dst[i+3] = 255
+				continue
+			}
+			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+				invS, invD := 255-sa, 255-da
+				dst[i] = uint8(div255(sr*invD + dr*invS + sr*dr))
+				dst[i+1] = uint8(div255(sg*invD + dg*invS + sg*dg))
+				dst[i+2] = uint8(div255(sb*invD + db*invS + sb*db))
+				dst[i+3] = uint8(sa + da - div255(sa*da))
+				continue
+			}
+			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+		}
+	case BlendScreen:
+		for i := 0; i < n; i += 4 {
+			sa := uint32(src[i+3])
+			if sa == 0 {
+				continue
+			}
+			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+			da := uint32(dst[i+3])
+			if da == 0 {
+				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+				dst[i] = uint8(sr + dr - div255(sr*dr))
+				dst[i+1] = uint8(sg + dg - div255(sg*dg))
+				dst[i+2] = uint8(sb + db - div255(sb*db))
+				dst[i+3] = uint8(sa + da - div255(sa*da))
+				continue
+			}
+			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+		}
+	case BlendDarken:
+		for i := 0; i < n; i += 4 {
+			sa := uint32(src[i+3])
+			if sa == 0 {
+				continue
+			}
+			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+			da := uint32(dst[i+3])
+			if da == 0 {
+				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if sa == 255 && da == 255 {
+				dst[i] = uint8(min(sr, dr))
+				dst[i+1] = uint8(min(sg, dg))
+				dst[i+2] = uint8(min(sb, db))
+				dst[i+3] = 255
+				continue
+			}
+			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+				dst[i] = uint8(sr + dr - div255(max(sr*da, dr*sa)))
+				dst[i+1] = uint8(sg + dg - div255(max(sg*da, dg*sa)))
+				dst[i+2] = uint8(sb + db - div255(max(sb*da, db*sa)))
+				dst[i+3] = uint8(sa + da - div255(sa*da))
+				continue
+			}
+			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+		}
+	case BlendLighten:
+		for i := 0; i < n; i += 4 {
+			sa := uint32(src[i+3])
+			if sa == 0 {
+				continue
+			}
+			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
+			da := uint32(dst[i+3])
+			if da == 0 {
+				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if sa == 255 && da == 255 {
+				dst[i] = uint8(max(sr, dr))
+				dst[i+1] = uint8(max(sg, dg))
+				dst[i+2] = uint8(max(sb, db))
+				dst[i+3] = 255
+				continue
+			}
+			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
+				dst[i] = uint8(sr + dr - div255(min(sr*da, dr*sa)))
+				dst[i+1] = uint8(sg + dg - div255(min(sg*da, dg*sa)))
+				dst[i+2] = uint8(sb + db - div255(min(sb*da, db*sa)))
+				dst[i+3] = uint8(sa + da - div255(sa*da))
+				continue
+			}
+			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+		}
+	}
+}
+
+// simdFillLinearGradSpanOpaqueGeneric 以纯Go按16.16定点步进查表填充不透明线性渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, tf 初始定点位置, dtf 步进增量, count 像素数
+func simdFillLinearGradSpanOpaqueGeneric(dst []byte, lut *[1024]uint32, tf, dtf int32, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	off := 0
+	for range count {
+		idx := tf >> 16
+		tf += dtf
+		if idx < 0 {
+			idx = 0
+		} else if idx > 1023 {
+			idx = 1023
+		}
+		binary.LittleEndian.PutUint32(dst[off:], lut[idx])
+		off += 4
+	}
+}

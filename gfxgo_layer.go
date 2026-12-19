@@ -181,7 +181,7 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 					clearSurfaceRegion(surf, localClip, mask.Backdrop)
 				}
 				if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, Region: &localClip, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
-					releaseTileRGBA(ws, ownBuf)
+					releaseTileOffscreen(ws, surf, ownBuf)
 					b.releaseMemory(memBytes)
 					return nil, nil, 0, err
 				}
@@ -195,7 +195,7 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 			rec.DrawScene(mask.Scene, Identity(), 1)
 			rec.PopClip()
 			if err := Render(b.ctx, rec.Finish(), surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
-				releaseTileRGBA(ws, ownBuf)
+				releaseTileOffscreen(ws, surf, ownBuf)
 				b.releaseMemory(memBytes)
 				return nil, nil, 0, err
 			}
@@ -205,7 +205,7 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 			surf.Clear(mask.Backdrop)
 		}
 		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
-			releaseTileRGBA(ws, ownBuf)
+			releaseTileOffscreen(ws, surf, ownBuf)
 			b.releaseMemory(memBytes)
 			return nil, nil, 0, err
 		}
@@ -403,10 +403,11 @@ func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image
 		return err
 	}
 	defer b.releaseMemory(memBytes)
-	backdrop, err := NewSurface(w, h, dst.Format, dst.Space)
+	backdrop, err := AcquireSurface(w, h, dst.Format, dst.Space)
 	if err != nil {
 		return err
 	}
+	defer backdrop.Release()
 	copySurfaceRegion(backdrop, dst, offRect, dstOrigin)
 	filtered, err := filter.Apply(b.ctx, backdrop)
 	if err != nil || filtered == nil {

@@ -36,7 +36,7 @@ const (
 	PixelGray16
 	PixelGray1
 	surfacePoolMaxItemBytes = 36 << 20
-	surfacePoolSmallTiers   = 11
+	surfacePoolSmallTiers   = 14
 )
 
 // surfacePoolMaxTotalBytes、surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存按核自适应热池上限、分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
@@ -63,10 +63,10 @@ var (
 		64 << 20,
 	}
 	surfacePoolTierCaps = [18]int{
-		8, 8, 8, 8,
-		6, 6, 6, 6,
-		6, 6, 6, 2,
-		2, 2, 1, 1,
+		24, 24, 24, 24,
+		16, 16, 16, 16,
+		16, 16, 16, 8,
+		6, 6, 2, 2,
 		0, 0,
 	}
 	ycbcrCrToR        [256]int32
@@ -114,7 +114,7 @@ type surfacePoolBucket struct {
 	entries []*pooledBuf
 }
 
-// surfaceBufPool 对6MiB及以下常规条带与小缓冲维持按核自适应强引用热池（满载溢流sync.Pool），大于6MiB的大画布交由sync.Pool供GC自动回收
+// surfaceBufPool 对16MiB及以下条带与常规画布维持按核自适应强引用热池（满载溢流sync.Pool），24MiB..36MiB交由sync.Pool供GC自动回收
 type surfaceBufPool struct {
 	buckets    [surfacePoolSmallTiers]surfacePoolBucket
 	overflow   [surfacePoolSmallTiers]sync.Pool
@@ -122,10 +122,10 @@ type surfaceBufPool struct {
 	totalBytes atomic.Int64
 }
 
-// surfacePoolDefaultMaxBytes 按CPU核心数计算强引用热池字节上限(16MiB..64MiB)
+// surfacePoolDefaultMaxBytes 按CPU核心数计算强引用热池字节上限(32MiB..192MiB)
 // 返回: int64 强热池总字节上限
 func surfacePoolDefaultMaxBytes() int64 {
-	return min(max(int64(runtime.GOMAXPROCS(0))*(4<<20), 16<<20), 64<<20)
+	return min(max(int64(runtime.GOMAXPROCS(0))*(8<<20), 32<<20), 192<<20)
 }
 
 // init 预计算YCbCr到RGB精确整数查找表与1-bit位展开RGBA8查找表
@@ -691,7 +691,7 @@ func surfacePoolTier(size int) (int, int) {
 	return -1, size
 }
 
-// get 从强热池或可GC大块sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
+// get 从强热池、向上相近档或可GC大块sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
 // 入参: size 所需字节数
 // 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
 func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
@@ -710,22 +710,32 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 		}
 		b.mu.Unlock()
 		if pb != nil {
-			p.totalBytes.Add(-int64(allocCap))
+			p.totalBytes.Add(-int64(cap(pb.buf)))
 		} else if v := p.overflow[tier].Get(); v != nil {
 			pb = v.(*pooledBuf)
+		} else if next := tier + 1; next < surfacePoolSmallTiers && surfacePoolSizes[next] <= allocCap*2 {
+			nb := &p.buckets[next]
+			nb.mu.Lock()
+			if n := len(nb.entries); n > 0 {
+				pb = nb.entries[n-1]
+				nb.entries[n-1] = nil
+				nb.entries = nb.entries[:n-1]
+			}
+			nb.mu.Unlock()
+			if pb != nil {
+				p.totalBytes.Add(-int64(cap(pb.buf)))
+			}
 		}
 	} else if v := p.large[tier-surfacePoolSmallTiers].Get(); v != nil {
 		pb = v.(*pooledBuf)
 	}
 	if pb == nil {
 		pb = &pooledBuf{buf: make([]byte, allocCap), tier: int8(tier)}
-	} else {
-		pb.tier = int8(tier)
 	}
 	return pb.buf[:size], pb, pb.gen.Add(1)
 }
 
-// put 凭借出代际CAS原子幂等归还分档缓冲切片，6MiB及以下受按核自适应强热池与sync.Pool溢流管理，大于6MiB交由sync.Pool供GC回收
+// put 凭借出代际CAS原子幂等归还分档缓冲切片，16MiB及以下受按核自适应强热池与sync.Pool溢流管理，大于16MiB交由sync.Pool供GC回收
 // 入参: pb 池归还句柄, expected 借出时的奇数代际
 func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
 	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {

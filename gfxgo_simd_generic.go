@@ -167,3 +167,27 @@ func simdResampleHorizMultiU16(sRow []byte, taps []axisTap, tapOff, tapLen []int
 func simdJPEGIDCTLLM(_ *[64]int32, _ *[64]uint8) bool {
 	return false
 }
+
+// simdBlendPremulBg16x16 调度纯Go回退16x16预乘RGBA8宏块背景融合
+// 入参: dst 目标1024字节缓冲, src 宏块左上角起点切片, stride 源行跨度, bgRGB 打包背景色, white 是否纯白背景
+func simdBlendPremulBg16x16(dst, src []byte, stride int, bgRGB uint32, white bool) {
+	simdBlendPremulBg16x16Generic(dst, src, stride, bgRGB, white)
+}
+
+// simdBlendNRGBABg16x16 调度纯Go回退16x16非预乘NRGBA8宏块背景融合或标准预乘
+// 入参: dst 目标1024字节缓冲, src 宏块左上角起点切片, stride 源行跨度, bgRGB 打包背景色, hasBg 是否启用背景色
+func simdBlendNRGBABg16x16(dst, src []byte, stride int, bgRGB uint32, hasBg bool) {
+	simdBlendNRGBABg16x16Generic(dst, src, stride, bgRGB, hasBg)
+}
+
+// simdBlendRowMode 调度纯Go回退高频混合模式行合成
+// 入参: dst 目标行, src 源行, count 像素数, mode 混合模式
+func simdBlendRowMode(dst, src []byte, count int, mode BlendMode) {
+	simdBlendRowModeGeneric(dst, src, count, mode)
+}
+
+// simdFillLinearGradSpanOpaque 调度纯Go回退不透明线性渐变Span填充
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, tf 初始定点位置, dtf 步进增量, count 像素数
+func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, count int) {
+	simdFillLinearGradSpanOpaqueGeneric(dst, lut, tf, dtf, count)
+}

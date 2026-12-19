@@ -19,7 +19,6 @@ import (
 	"errors"
 	"io"
 	"math/bits"
-	"runtime"
 	"sync"
 )
 
@@ -67,17 +66,9 @@ var (
 	flateDecCodeOrder    = [19]uint8{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
 	flateFixedLitTab     [flateDecLitTabSize]uint32
 	flateFixedDistTab    [flateDecDistTabSz]uint32
-	flateGlobalDecPool   flateReaderPool
+	flateGlobalDecPool   sync.Pool
 	zlibReaderGlobalPool sync.Pool
 )
-
-// flateReaderPool 维护按核自适应强引用热池与sync.Pool溢流层以零分配复用FlateReader
-type flateReaderPool struct {
-	mu       sync.Mutex
-	hot      []*FlateReader
-	maxHot   int
-	overflow sync.Pool
-}
 
 // FlateReader 实现严格遵循RFC 1951的零依赖高速DEFLATE流式解压器，采用64-bit位缓冲、两级查表与8字节宽字LZ77/RLE拷贝
 type FlateReader struct {
@@ -114,7 +105,7 @@ type ZlibReader struct {
 	ownsFlate bool
 }
 
-// init 预构建RFC 1951固定Huffman解码查找表与全局解压器热池上限
+// init 预构建RFC 1951固定Huffman解码查找表
 func init() {
 	var litLens [288]uint8
 	for i := 0; i < 144; i++ {
@@ -135,7 +126,6 @@ func init() {
 		distLens[i] = 5
 	}
 	_ = buildFlateDistTable(distLens[:], &flateFixedDistTab)
-	flateGlobalDecPool.maxHot = min(max(runtime.GOMAXPROCS(0)*2, 8), 32)
 }
 
 // NewFlateReader 创建严格遵循RFC 1951的高速DEFLATE流式解压器
@@ -147,31 +137,21 @@ func NewFlateReader(r io.Reader) *FlateReader {
 	return fr
 }
 
-// AcquireFlateReader 从全局强热池借出并初始化高速DEFLATE流式解压器
+// AcquireFlateReader 从无锁复用池借出并初始化高速DEFLATE流式解压器
 // 入参: r 压缩数据输入流
 // 返回: *FlateReader 解压器实例
 func AcquireFlateReader(r io.Reader) *FlateReader {
 	var fr *FlateReader
-	flateGlobalDecPool.mu.Lock()
-	if n := len(flateGlobalDecPool.hot); n > 0 {
-		fr = flateGlobalDecPool.hot[n-1]
-		flateGlobalDecPool.hot[n-1] = nil
-		flateGlobalDecPool.hot = flateGlobalDecPool.hot[:n-1]
-	}
-	flateGlobalDecPool.mu.Unlock()
-	if fr == nil {
-		if v := flateGlobalDecPool.overflow.Get(); v != nil {
-			fr = v.(*FlateReader)
-		}
-	}
-	if fr == nil {
+	if v := flateGlobalDecPool.Get(); v != nil {
+		fr = v.(*FlateReader)
+	} else {
 		fr = &FlateReader{}
 	}
 	_ = fr.Reset(r, nil)
 	return fr
 }
 
-// ReleaseFlateReader 解绑输入流并归还FlateReader至全局强热池或sync.Pool溢流层
+// ReleaseFlateReader 解绑输入流并归还FlateReader至无锁复用池
 // 入参: fr 解压器实例
 func ReleaseFlateReader(fr *FlateReader) {
 	if fr == nil {
@@ -179,14 +159,115 @@ func ReleaseFlateReader(fr *FlateReader) {
 	}
 	fr.src = nil
 	fr.err = nil
-	flateGlobalDecPool.mu.Lock()
-	if len(flateGlobalDecPool.hot) < flateGlobalDecPool.maxHot {
-		flateGlobalDecPool.hot = append(flateGlobalDecPool.hot, fr)
-		flateGlobalDecPool.mu.Unlock()
-		return
+	flateGlobalDecPool.Put(fr)
+}
+
+// Reset 重置FlateReader至新输入流与可选32KB预设历史字典，兼容compress/flate.Resetter
+// 入参: r 压缩输入流, dict 可选预设字典字节
+// 返回: error 恒为nil
+func (f *FlateReader) Reset(r io.Reader, dict []byte) error {
+	f.src = r
+	f.inPos = 0
+	f.inEnd = 0
+	f.srcEOF = r == nil
+	f.bits = 0
+	f.nbits = 0
+	f.outRead = 0
+	f.outWrite = 0
+	f.histTotal = 0
+	f.step = flateDecStepBlock
+	f.finalBlk = false
+	f.storedRem = 0
+	f.useFixed = false
+	f.err = nil
+	if len(dict) > 0 {
+		if len(dict) > flateDecWindowSize {
+			dict = dict[len(dict)-flateDecWindowSize:]
+		}
+		copy(f.out[:len(dict)], dict)
+		f.outRead = len(dict)
+		f.outWrite = len(dict)
+		f.histTotal = len(dict)
 	}
-	flateGlobalDecPool.mu.Unlock()
-	flateGlobalDecPool.overflow.Put(fr)
+	return nil
+}
+
+// Read 从DEFLATE流解压读取最多len(p)字节
+// 入参: p 目标输出缓冲
+// 返回: int 实际读取字节数, error io.EOF或解压错误
+func (f *FlateReader) Read(p []byte) (int, error) {
+	if f == nil {
+		return 0, ErrInvalid
+	}
+	for {
+		if f.outRead < f.outWrite {
+			n := copy(p, f.out[f.outRead:f.outWrite])
+			f.outRead += n
+			if f.outRead == f.outWrite && f.err != nil {
+				return n, f.err
+			}
+			return n, nil
+		}
+		if f.err != nil {
+			return 0, f.err
+		}
+		f.slideOutWindow()
+		f.decodeStep()
+	}
+}
+
+// WriteTo 将DEFLATE流零中间缓冲直接写入w，加速io.Copy路径
+// 入参: w 目标写入流
+// 返回: int64 写入总字节数, error 写入或解压错误
+func (f *FlateReader) WriteTo(w io.Writer) (int64, error) {
+	if f == nil || w == nil {
+		return 0, ErrInvalid
+	}
+	var total int64
+	for {
+		if f.outRead < f.outWrite {
+			n, err := w.Write(f.out[f.outRead:f.outWrite])
+			f.outRead += n
+			total += int64(n)
+			if err != nil {
+				return total, err
+			}
+			if f.outRead < f.outWrite {
+				return total, io.ErrShortWrite
+			}
+		}
+		if f.err != nil {
+			if f.err == io.EOF {
+				return total, nil
+			}
+			return total, f.err
+		}
+		f.slideOutWindow()
+		f.decodeStep()
+	}
+}
+
+// Close 关闭FlateReader并清理底层状态
+// 返回: error 历史非EOF错误
+func (f *FlateReader) Close() error {
+	if f == nil {
+		return nil
+	}
+	if f.err == io.EOF {
+		return nil
+	}
+	return f.err
+}
+
+// DecompressAppend 使用当前独占FlateReader将RFC 1951 DEFLATE字节切片高速解压并追加至dst返回
+// 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节
+// 返回: []byte 追加解压结果后的切片, error 解压或格式错误
+func (f *FlateReader) DecompressAppend(dst, src []byte) ([]byte, error) {
+	if f == nil {
+		return dst, ErrInvalid
+	}
+	out, _, err := f.decompressSlice(dst, src)
+	return out, err
 }
 
 // NewZlibReader 创建严格遵循RFC 1950的高速zlib流式解压器并校验头部
@@ -237,6 +318,188 @@ func ReleaseZlibReader(zr *ZlibReader) {
 	zr.src = nil
 	zr.err = nil
 	zlibReaderGlobalPool.Put(zr)
+}
+
+// Reset 重置ZlibReader至新zlib输入流并验证2字节RFC 1950头部
+// 入参: r zlib压缩输入流
+// 返回: error 头部或读取错误
+func (z *ZlibReader) Reset(r io.Reader) error {
+	if z == nil || r == nil {
+		return ErrInvalid
+	}
+	z.src = r
+	z.adler = 1
+	z.eof = false
+	z.checked = false
+	z.err = nil
+	if z.fr == nil {
+		z.fr = AcquireFlateReader(nil)
+		z.ownsFlate = true
+	}
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		z.err = err
+		return err
+	}
+	cmf, flg := hdr[0], hdr[1]
+	if cmf&0x0F != 8 || cmf>>4 > 7 || (uint16(cmf)<<8|uint16(flg))%31 != 0 {
+		z.err = errZlibHeader
+		return errZlibHeader
+	}
+	if flg&0x20 != 0 {
+		z.err = errZlibDictionary
+		return errZlibDictionary
+	}
+	_ = z.fr.Reset(r, nil)
+	return nil
+}
+
+// Read 从zlib流解压读取数据并在流尾校验Adler-32校验和
+// 入参: p 目标输出缓冲
+// 返回: int 实际读取字节数, error io.EOF、校验和或解压错误
+func (z *ZlibReader) Read(p []byte) (int, error) {
+	if z == nil {
+		return 0, ErrInvalid
+	}
+	if z.err != nil {
+		return 0, z.err
+	}
+	if z.eof {
+		return 0, io.EOF
+	}
+	n, err := z.fr.Read(p)
+	if n > 0 {
+		z.adler = simdAdler32Update(z.adler, p[:n])
+	}
+	if err == io.EOF {
+		z.eof = true
+		if !z.checked {
+			z.checked = true
+			z.fr.alignToByte()
+			var tail [4]byte
+			if !z.fr.readAlignedBytes(tail[:]) {
+				z.err = io.ErrUnexpectedEOF
+				return n, z.err
+			}
+			want := binary.BigEndian.Uint32(tail[:])
+			if z.adler != want {
+				z.err = errZlibChecksum
+				return n, z.err
+			}
+		}
+		return n, io.EOF
+	}
+	if err != nil {
+		z.err = err
+		return n, err
+	}
+	return n, nil
+}
+
+// WriteTo 将zlib流零中间缓冲直接写入w并执行SIMD Adler-32校验
+// 入参: w 目标写入流
+// 返回: int64 写入总字节数, error 写入、校验和或解压错误
+func (z *ZlibReader) WriteTo(w io.Writer) (int64, error) {
+	if z == nil || w == nil {
+		return 0, ErrInvalid
+	}
+	if z.err != nil {
+		return 0, z.err
+	}
+	if z.eof {
+		return 0, nil
+	}
+	var total int64
+	f := z.fr
+	for {
+		if f.outRead < f.outWrite {
+			chunk := f.out[f.outRead:f.outWrite]
+			n, err := w.Write(chunk)
+			f.outRead += n
+			total += int64(n)
+			if n > 0 {
+				z.adler = simdAdler32Update(z.adler, chunk[:n])
+			}
+			if err != nil {
+				return total, err
+			}
+			if f.outRead < f.outWrite {
+				return total, io.ErrShortWrite
+			}
+		}
+		if f.err != nil {
+			if f.err == io.EOF {
+				z.eof = true
+				if !z.checked {
+					z.checked = true
+					f.alignToByte()
+					var tail [4]byte
+					if !f.readAlignedBytes(tail[:]) {
+						z.err = io.ErrUnexpectedEOF
+						return total, z.err
+					}
+					want := binary.BigEndian.Uint32(tail[:])
+					if z.adler != want {
+						z.err = errZlibChecksum
+						return total, z.err
+					}
+				}
+				return total, nil
+			}
+			z.err = f.err
+			return total, f.err
+		}
+		f.slideOutWindow()
+		f.decodeStep()
+	}
+}
+
+// Close 关闭ZlibReader
+// 返回: error 历史非EOF错误
+func (z *ZlibReader) Close() error {
+	if z == nil {
+		return nil
+	}
+	if z.err == io.EOF {
+		return nil
+	}
+	return z.err
+}
+
+// DecompressAppend 使用当前独占ZlibReader将RFC 1950 zlib字节切片高速解压、执行SIMD Adler-32校验并追加至dst返回
+// 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节
+// 返回: []byte 追加解压结果后的切片, error 头部、校验和或格式错误
+func (z *ZlibReader) DecompressAppend(dst, src []byte) ([]byte, error) {
+	if z == nil {
+		return dst, ErrInvalid
+	}
+	if len(src) < 6 {
+		return dst, io.ErrUnexpectedEOF
+	}
+	cmf, flg := src[0], src[1]
+	if cmf&0x0F != 8 || cmf>>4 > 7 || (uint16(cmf)<<8|uint16(flg))%31 != 0 {
+		return dst, errZlibHeader
+	}
+	if flg&0x20 != 0 {
+		return dst, errZlibDictionary
+	}
+	if z.fr == nil {
+		z.fr = NewFlateReader(nil)
+	}
+	start := len(dst)
+	out, consumed, err := z.fr.decompressSlice(dst, src[2:])
+	if err != nil {
+		return out, err
+	}
+	tail := src[2+consumed:]
+	if len(tail) < 4 {
+		return out, io.ErrUnexpectedEOF
+	}
+	want := binary.BigEndian.Uint32(tail[:4])
+	if simdAdler32Update(1, out[start:]) != want {
+		return out, errZlibChecksum
+	}
+	return out, nil
 }
 
 // DecompressFlateAppend 将RFC 1951 DEFLATE压缩字节切片src高速解压并追加至dst返回
@@ -638,103 +901,6 @@ func copyFlateMatchSafe(buf []byte, w, dist, matchLen int) {
 	src := w - dist
 	for i := range matchLen {
 		buf[w+i] = buf[src+i]
-	}
-}
-
-// Reset 重置FlateReader至新输入流与可选32KB预设历史字典，兼容compress/flate.Resetter
-// 入参: r 压缩输入流, dict 可选预设字典字节
-// 返回: error 恒为nil
-func (f *FlateReader) Reset(r io.Reader, dict []byte) error {
-	f.src = r
-	f.inPos = 0
-	f.inEnd = 0
-	f.srcEOF = r == nil
-	f.bits = 0
-	f.nbits = 0
-	f.outRead = 0
-	f.outWrite = 0
-	f.histTotal = 0
-	f.step = flateDecStepBlock
-	f.finalBlk = false
-	f.storedRem = 0
-	f.useFixed = false
-	f.err = nil
-	if len(dict) > 0 {
-		if len(dict) > flateDecWindowSize {
-			dict = dict[len(dict)-flateDecWindowSize:]
-		}
-		copy(f.out[:len(dict)], dict)
-		f.outRead = len(dict)
-		f.outWrite = len(dict)
-		f.histTotal = len(dict)
-	}
-	return nil
-}
-
-// Close 关闭FlateReader并清理底层状态
-// 返回: error 历史非EOF错误
-func (f *FlateReader) Close() error {
-	if f == nil {
-		return nil
-	}
-	if f.err == io.EOF {
-		return nil
-	}
-	return f.err
-}
-
-// Read 从DEFLATE流解压读取最多len(p)字节
-// 入参: p 目标输出缓冲
-// 返回: int 实际读取字节数, error io.EOF或解压错误
-func (f *FlateReader) Read(p []byte) (int, error) {
-	if f == nil {
-		return 0, ErrInvalid
-	}
-	for {
-		if f.outRead < f.outWrite {
-			n := copy(p, f.out[f.outRead:f.outWrite])
-			f.outRead += n
-			if f.outRead == f.outWrite && f.err != nil {
-				return n, f.err
-			}
-			return n, nil
-		}
-		if f.err != nil {
-			return 0, f.err
-		}
-		f.slideOutWindow()
-		f.decodeStep()
-	}
-}
-
-// WriteTo 将DEFLATE流零中间缓冲直接写入w，加速io.Copy路径
-// 入参: w 目标写入流
-// 返回: int64 写入总字节数, error 写入或解压错误
-func (f *FlateReader) WriteTo(w io.Writer) (int64, error) {
-	if f == nil || w == nil {
-		return 0, ErrInvalid
-	}
-	var total int64
-	for {
-		if f.outRead < f.outWrite {
-			n, err := w.Write(f.out[f.outRead:f.outWrite])
-			f.outRead += n
-			total += int64(n)
-			if err != nil {
-				return total, err
-			}
-			if f.outRead < f.outWrite {
-				return total, io.ErrShortWrite
-			}
-		}
-		if f.err != nil {
-			if f.err == io.EOF {
-				return total, nil
-			}
-			return total, f.err
-		}
-		f.slideOutWindow()
-		f.decodeStep()
 	}
 }
 
@@ -1735,150 +1901,4 @@ func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
 			return dst, consumed, nil
 		}
 	}
-}
-
-// Reset 重置ZlibReader至新zlib输入流并验证2字节RFC 1950头部
-// 入参: r zlib压缩输入流
-// 返回: error 头部或读取错误
-func (z *ZlibReader) Reset(r io.Reader) error {
-	if z == nil || r == nil {
-		return ErrInvalid
-	}
-	z.src = r
-	z.adler = 1
-	z.eof = false
-	z.checked = false
-	z.err = nil
-	if z.fr == nil {
-		z.fr = AcquireFlateReader(nil)
-		z.ownsFlate = true
-	}
-	var hdr [2]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		z.err = err
-		return err
-	}
-	cmf, flg := hdr[0], hdr[1]
-	if cmf&0x0F != 8 || cmf>>4 > 7 || (uint16(cmf)<<8|uint16(flg))%31 != 0 {
-		z.err = errZlibHeader
-		return errZlibHeader
-	}
-	if flg&0x20 != 0 {
-		z.err = errZlibDictionary
-		return errZlibDictionary
-	}
-	_ = z.fr.Reset(r, nil)
-	return nil
-}
-
-// Read 从zlib流解压读取数据并在流尾校验Adler-32校验和
-// 入参: p 目标输出缓冲
-// 返回: int 实际读取字节数, error io.EOF、校验和或解压错误
-func (z *ZlibReader) Read(p []byte) (int, error) {
-	if z == nil {
-		return 0, ErrInvalid
-	}
-	if z.err != nil {
-		return 0, z.err
-	}
-	if z.eof {
-		return 0, io.EOF
-	}
-	n, err := z.fr.Read(p)
-	if n > 0 {
-		z.adler = simdAdler32Update(z.adler, p[:n])
-	}
-	if err == io.EOF {
-		z.eof = true
-		if !z.checked {
-			z.checked = true
-			z.fr.alignToByte()
-			var tail [4]byte
-			if !z.fr.readAlignedBytes(tail[:]) {
-				z.err = io.ErrUnexpectedEOF
-				return n, z.err
-			}
-			want := binary.BigEndian.Uint32(tail[:])
-			if z.adler != want {
-				z.err = errZlibChecksum
-				return n, z.err
-			}
-		}
-		return n, io.EOF
-	}
-	if err != nil {
-		z.err = err
-		return n, err
-	}
-	return n, nil
-}
-
-// WriteTo 将zlib流零中间缓冲直接写入w并执行SIMD Adler-32校验
-// 入参: w 目标写入流
-// 返回: int64 写入总字节数, error 写入、校验和或解压错误
-func (z *ZlibReader) WriteTo(w io.Writer) (int64, error) {
-	if z == nil || w == nil {
-		return 0, ErrInvalid
-	}
-	if z.err != nil {
-		return 0, z.err
-	}
-	if z.eof {
-		return 0, nil
-	}
-	var total int64
-	f := z.fr
-	for {
-		if f.outRead < f.outWrite {
-			chunk := f.out[f.outRead:f.outWrite]
-			n, err := w.Write(chunk)
-			f.outRead += n
-			total += int64(n)
-			if n > 0 {
-				z.adler = simdAdler32Update(z.adler, chunk[:n])
-			}
-			if err != nil {
-				return total, err
-			}
-			if f.outRead < f.outWrite {
-				return total, io.ErrShortWrite
-			}
-		}
-		if f.err != nil {
-			if f.err == io.EOF {
-				z.eof = true
-				if !z.checked {
-					z.checked = true
-					f.alignToByte()
-					var tail [4]byte
-					if !f.readAlignedBytes(tail[:]) {
-						z.err = io.ErrUnexpectedEOF
-						return total, z.err
-					}
-					want := binary.BigEndian.Uint32(tail[:])
-					if z.adler != want {
-						z.err = errZlibChecksum
-						return total, z.err
-					}
-				}
-				return total, nil
-			}
-			z.err = f.err
-			return total, f.err
-		}
-		f.slideOutWindow()
-		f.decodeStep()
-	}
-}
-
-// Close 关闭ZlibReader
-// 返回: error 历史非EOF错误
-func (z *ZlibReader) Close() error {
-	if z == nil {
-		return nil
-	}
-	if z.err == io.EOF {
-		return nil
-	}
-	return z.err
 }
