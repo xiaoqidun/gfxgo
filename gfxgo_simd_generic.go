@@ -136,3 +136,34 @@ func simdYCbCr42xRowToRGBA(dst, yRow, cbRow, crRow []byte, pairs int) {
 func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pairs int) {
 	simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow, pairs)
 }
+
+// simdMipmap2x2RGBA8 调度纯Go回退2x2像素平均降采样
+// 入参: dst 输出行, r0 偶行, r1 奇行, count 输出像素数
+func simdMipmap2x2RGBA8(dst, r0, r1 []byte, count int) {
+	simdMipmap2x2RGBA8Generic(dst, r0, r1, count)
+}
+
+// simdMipmap2x1RGBA8 调度纯Go回退水平2x1像素平均降采样
+// 入参: dst 输出行, src 源行, count 输出像素数
+func simdMipmap2x1RGBA8(dst, src []byte, count int) {
+	simdMipmap2x1RGBA8Generic(dst, src, count)
+}
+
+// simdMipmap1x2RGBA8 调度纯Go回退垂直1x2像素平均降采样
+// 入参: dst 输出行, r0 偶行, r1 奇行, count 输出像素数
+func simdMipmap1x2RGBA8(dst, r0, r1 []byte, count int) {
+	simdMipmap1x2RGBA8Generic(dst, r0, r1, count)
+}
+
+// simdResampleHorizMultiU16 调度纯Go回退多tap非负14位定点水平卷积
+// 入参: sRow 源RGBA8行, taps 权重数组, tapOff 偏移数组, tapLen 长度数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizMultiU16(sRow []byte, taps []axisTap, tapOff, tapLen []int, hRow [][4]uint16, outN int) {
+	simdResampleHorizMultiU16Generic(sRow, taps, tapOff, tapLen, hRow, outN)
+}
+
+// simdJPEGIDCTLLM 非amd64/arm64平台直接返回false回退纯Go无截断int64 2D IDCT
+// 入参: src 自然序反量化8x8系数, dst 输出8x8字节块
+// 返回: bool 恒为false
+func simdJPEGIDCTLLM(_ *[64]int32, _ *[64]uint8) bool {
+	return false
+}

@@ -1532,27 +1532,28 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 	niceLen := 48
 	insertLimit := 32
 	skipThresh := uint32(32)
+	highEntropyThresh := uint32(96)
 	skipChain := 2
 	skipLazy := 4
-	skipShift := uint(5)
-	maxSkipStep := 4
+	skipShift := uint(4)
+	maxSkipStep := 8
 	shortMissInc := uint32(2)
 	switch w.level {
 	case 4:
 		maxChain, lazyChain, goodLen, maxLazy, niceLen, insertLimit = 4, 2, 6, 6, 24, 12
-		skipThresh, skipChain, skipLazy, skipShift, maxSkipStep, shortMissInc = 24, 2, 0, 4, 4, 2
+		skipThresh, highEntropyThresh, skipChain, skipLazy, skipShift, maxSkipStep, shortMissInc = 24, 64, 2, 0, 4, 12, 2
 	case 6:
 		maxChain, lazyChain, goodLen, maxLazy, niceLen, insertLimit = 16, 8, 8, 14, 96, 112
-		skipThresh, skipChain, skipLazy, skipShift, maxSkipStep, shortMissInc = 48, 2, 4, 5, 3, 2
+		skipThresh, highEntropyThresh, skipChain, skipLazy, skipShift, maxSkipStep, shortMissInc = 48, 160, 2, 4, 5, 6, 2
 	case 7:
 		maxChain, lazyChain, goodLen, maxLazy, niceLen, insertLimit = 96, 48, 16, 32, 160, 160
-		skipThresh = ^uint32(0)
+		skipThresh, highEntropyThresh = ^uint32(0), ^uint32(0)
 	case 8:
 		maxChain, lazyChain, goodLen, maxLazy, niceLen, insertLimit = 160, 80, 32, 64, 224, 258
-		skipThresh = ^uint32(0)
+		skipThresh, highEntropyThresh = ^uint32(0), ^uint32(0)
 	case 9:
 		maxChain, lazyChain, goodLen, maxLazy, niceLen, insertLimit = 256, 128, 32, 258, 258, 258
-		skipThresh = ^uint32(0)
+		skipThresh, highEntropyThresh = ^uint32(0), ^uint32(0)
 	}
 	head := &w.head
 	prev := &w.prev
@@ -1614,16 +1615,11 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 		bestLen := 2
 		bestDist := 0
 		if delta != 0 {
-			cl := maxChain
-			if miss >= skipThresh {
-				cl = skipChain
-			}
-			endPair := binary.LittleEndian.Uint16(win[pos+1:])
-			for chain := 0; chain < cl && candAbs >= minCandAbs; chain++ {
-				d := int(curAbs - candAbs)
-				cand := pos - d
-				if binary.LittleEndian.Uint16(win[cand+bestLen-1:]) == endPair {
-					if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); diff&0xFFFFFF == 0 {
+			if miss >= highEntropyThresh {
+				if candAbs >= minCandAbs {
+					d := int(curAbs - candAbs)
+					cand := pos - d
+					if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 && (d <= 1024 || uint8(diff>>32) == 0) {
 						var ml int
 						if diff != 0 {
 							ml = bits.TrailingZeros64(diff) >> 3
@@ -1633,31 +1629,60 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 						if ml > maxRem {
 							ml = maxRem
 						}
-						if (ml > 3 || d <= 4096) && ml > bestLen {
+						if ml >= 4 {
 							bestLen = ml
 							bestDist = d
-							if bestLen >= niceLen || bestLen >= maxRem {
-								break
-							}
-							if bestLen >= goodLen && cl > 4 {
-								cl = max(cl>>1, chain+4)
-							}
-							endPair = binary.LittleEndian.Uint16(win[pos+bestLen-1:])
 						}
 					}
 				}
-				step := uint32(prev[candAbs&pngFlateWindowMask])
-				if step == 0 {
-					break
+			} else {
+				cl := maxChain
+				if miss >= skipThresh {
+					cl = skipChain
 				}
-				candAbs -= step
+				endPair := binary.LittleEndian.Uint16(win[pos+1:])
+				for chain := 0; chain < cl && candAbs >= minCandAbs; chain++ {
+					d := int(curAbs - candAbs)
+					cand := pos - d
+					if binary.LittleEndian.Uint16(win[cand+bestLen-1:]) == endPair {
+						if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); diff&0xFFFFFF == 0 {
+							var ml int
+							if diff != 0 {
+								ml = bits.TrailingZeros64(diff) >> 3
+							} else {
+								ml = 8 + pngFlateExtendMatch(win, cand+8, pos+8, maxRem-8)
+							}
+							if ml > maxRem {
+								ml = maxRem
+							}
+							if (ml > 3 || d <= 4096) && ml > bestLen {
+								bestLen = ml
+								bestDist = d
+								if bestLen >= niceLen || bestLen >= maxRem {
+									break
+								}
+								if bestLen >= goodLen && cl > 4 {
+									cl = max(cl>>1, chain+4)
+								}
+								endPair = binary.LittleEndian.Uint16(win[pos+bestLen-1:])
+							}
+						}
+					}
+					step := uint32(prev[candAbs&pngFlateWindowMask])
+					if step == 0 {
+						break
+					}
+					candAbs -= step
+				}
 			}
 		}
 		if bestDist > 0 {
 			ml, dist := bestLen, bestDist
 			curMaxLazy := maxLazy
 			curLazyChain := lazyChain
-			if miss >= skipThresh {
+			if miss >= highEntropyThresh {
+				curMaxLazy = 0
+			} else if miss >= skipThresh {
 				if ml <= 4 {
 					curMaxLazy = 0
 				} else {

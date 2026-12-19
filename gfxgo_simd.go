@@ -698,3 +698,88 @@ func simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow []b
 		do += 8
 	}
 }
+
+// simdMipmap2x2RGBA8Generic 以纯Go精确计算2x2像素盒式平均降采样((a+b+c+d+2)>>2)
+// 入参: dst 输出RGBA8行, r0 偶数源行, r1 奇数源行, count 输出像素数
+func simdMipmap2x2RGBA8Generic(dst, r0, r1 []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	_ = r0[count*8-1]
+	_ = r1[count*8-1]
+	for x := range count {
+		so := x * 8
+		do := x * 4
+		dst[do] = uint8((uint32(r0[so]) + uint32(r0[so+4]) + uint32(r1[so]) + uint32(r1[so+4]) + 2) >> 2)
+		dst[do+1] = uint8((uint32(r0[so+1]) + uint32(r0[so+5]) + uint32(r1[so+1]) + uint32(r1[so+5]) + 2) >> 2)
+		dst[do+2] = uint8((uint32(r0[so+2]) + uint32(r0[so+6]) + uint32(r1[so+2]) + uint32(r1[so+6]) + 2) >> 2)
+		dst[do+3] = uint8((uint32(r0[so+3]) + uint32(r0[so+7]) + uint32(r1[so+3]) + uint32(r1[so+7]) + 2) >> 2)
+	}
+}
+
+// simdMipmap2x1RGBA8Generic 以纯Go精确计算水平2x1像素平均降采样((a+b+1)>>1)
+// 入参: dst 输出RGBA8行, src 源行, count 输出像素数
+func simdMipmap2x1RGBA8Generic(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*8-1]
+	for x := range count {
+		so := x * 8
+		do := x * 4
+		dst[do] = uint8((uint32(src[so]) + uint32(src[so+4]) + 1) >> 1)
+		dst[do+1] = uint8((uint32(src[so+1]) + uint32(src[so+5]) + 1) >> 1)
+		dst[do+2] = uint8((uint32(src[so+2]) + uint32(src[so+6]) + 1) >> 1)
+		dst[do+3] = uint8((uint32(src[so+3]) + uint32(src[so+7]) + 1) >> 1)
+	}
+}
+
+// simdMipmap1x2RGBA8Generic 以纯Go精确计算垂直1x2像素平均降采样((a+b+1)>>1)
+// 入参: dst 输出RGBA8行, r0 偶数源行, r1 奇数源行, count 输出像素数
+func simdMipmap1x2RGBA8Generic(dst, r0, r1 []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	n := count * 4
+	_ = dst[n-1]
+	_ = r0[n-1]
+	_ = r1[n-1]
+	for i := range n {
+		dst[i] = uint8((uint32(r0[i]) + uint32(r1[i]) + 1) >> 1)
+	}
+}
+
+// simdResampleHorizMultiU16Generic 以纯Go SWAR执行任意多tap非负14位定点水平卷积并输出16位定点RGBA行
+// 入参: sRow 源RGBA8行, taps 采样权重数组, tapOff 偏移数组, tapLen 长度数组, hRow 输出16位定点RGBA行, outN 输出像素数
+func simdResampleHorizMultiU16Generic(sRow []byte, taps []axisTap, tapOff, tapLen []int, hRow [][4]uint16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	_ = hRow[outN-1]
+	for xi := range outN {
+		off := tapOff[xi]
+		n := tapLen[xi]
+		if n == 2 {
+			t0, t1 := taps[off], taps[off+1]
+			p0 := uint64(binary.LittleEndian.Uint32(sRow[t0.idx*4:]))
+			p1 := uint64(binary.LittleEndian.Uint32(sRow[t1.idx*4:]))
+			w0, w1 := uint64(t0.wi), uint64(t1.wi)
+			rb := (((p0&0x00FF)|((p0&0x00FF0000)<<16))*w0 + ((p1&0x00FF)|((p1&0x00FF0000)<<16))*w1 + fixedHorizHalf64) >> fixedHorizShift
+			ga := ((((p0>>8)&0x00FF)|((p0&0xFF000000)<<8))*w0 + (((p1>>8)&0x00FF)|((p1&0xFF000000)<<8))*w1 + fixedHorizHalf64) >> fixedHorizShift
+			hRow[xi] = [4]uint16{uint16(rb), uint16(ga), uint16(rb >> 32), uint16(ga >> 32)}
+			continue
+		}
+		var rb, ga uint64
+		for _, tap := range taps[off : off+n] {
+			p := uint64(binary.LittleEndian.Uint32(sRow[tap.idx*4:]))
+			w := uint64(tap.wi)
+			rb += ((p & 0x00FF) | ((p & 0x00FF0000) << 16)) * w
+			ga += (((p >> 8) & 0x00FF) | ((p & 0xFF000000) << 8)) * w
+		}
+		rb = (rb + fixedHorizHalf64) >> fixedHorizShift
+		ga = (ga + fixedHorizHalf64) >> fixedHorizShift
+		hRow[xi] = [4]uint16{uint16(rb), uint16(ga), uint16(rb >> 32), uint16(ga >> 32)}
+	}
+}

@@ -472,3 +472,161 @@ func blitGlyphAlpha8RGBA8(dst *Surface, origin image.Point, tileRect, clipRect i
 		}
 	}
 }
+
+// blitGlyphAlpha8FloatClipRGBA8 在轴对齐浮点矩形裁剪下解析调制字形边缘覆盖率，保持内部满覆盖区间零掩码直通SIMD且逐bit等价于掩码光栅化
+// 入参: dst 目标RGBA8表面, origin 目标原点, clipRect 整数裁剪矩形, floatClip 轴对齐浮点裁剪矩形, gx 字形设备整像素X, gy 字形设备整像素Y, bm 只读字形位图, px 预乘纯色, blend 混合模式
+func blitGlyphAlpha8FloatClipRGBA8(dst *Surface, origin image.Point, clipRect image.Rectangle, floatClip Rect, gx, gy int, bm *glyphBitmap, px color.RGBA, blend BlendMode) {
+	if bm == nil || bm.width <= 0 || bm.height <= 0 {
+		return
+	}
+	if px.A == 0 && blend == BlendNormal {
+		return
+	}
+	x0 := gx + bm.offsetX
+	y0 := gy + bm.offsetY
+	draw := image.Rect(x0, y0, x0+bm.width, y0+bm.height).Intersect(clipRect)
+	if draw.Empty() {
+		return
+	}
+	minXf, maxXf := float64(draw.Min.X), float64(draw.Max.X)
+	minYf, maxYf := float64(draw.Min.Y), float64(draw.Max.Y)
+	cy0 := max(floatClip.Min.Y, minYf)
+	cy1 := min(floatClip.Max.Y, maxYf)
+	if cy1 <= cy0 {
+		return
+	}
+	fy0 := fastRoundInt64((cy0 - minYf) * aaScale)
+	fy1 := fastRoundInt64((cy1 - minYf) * aaScale)
+	if fy0 >= fy1 {
+		return
+	}
+	ey0 := max(int(fy0>>aaShift), 0)
+	ey1 := min(int((fy1-1)>>aaShift), draw.Dy()-1)
+	if ey0 > ey1 {
+		return
+	}
+	w := draw.Dx()
+	maxFX := int64(w) << aaShift
+	var fx0, fx1 int64
+	if floatClip.Min.X <= minXf {
+		fx0 = 0
+	} else if floatClip.Min.X >= maxXf {
+		return
+	} else {
+		fx0 = fastRoundInt64((floatClip.Min.X - minXf) * aaScale)
+	}
+	if floatClip.Max.X >= maxXf {
+		fx1 = maxFX
+	} else if floatClip.Max.X <= minXf {
+		return
+	} else {
+		fx1 = fastRoundInt64((floatClip.Max.X - minXf) * aaScale)
+	}
+	if fx0 < 0 {
+		fx0 = 0
+	}
+	if fx1 > maxFX {
+		fx1 = maxFX
+	}
+	if fx0 >= fx1 {
+		return
+	}
+	ex0 := int(fx0 >> aaShift)
+	rx0 := int32(fx0 & aaMask)
+	ex1 := int((fx1 - 1) >> aaShift)
+	rx1 := int32(fx1 - (int64(ex1) << aaShift))
+	bmW := bm.width
+	alpha := bm.alpha
+	if ex0 == ex1 {
+		wCov := rx1 - rx0
+		pxX := draw.Min.X + ex0
+		dstX := (pxX - origin.X) * 4
+		srcX := pxX - x0
+		for row := ey0; row <= ey1; row++ {
+			yStart := max(fy0, int64(row)<<aaShift)
+			yEnd := min(fy1, int64(row+1)<<aaShift)
+			mc := rectCoverage256(int32(yEnd-yStart), wCov)
+			if mc == 0 {
+				continue
+			}
+			y := draw.Min.Y + row
+			a := alpha[(y-y0)*bmW+srcX]
+			if a == 0 {
+				continue
+			}
+			if mc < 255 {
+				a = uint8(div255(uint32(a) * uint32(mc)))
+				if a == 0 {
+					continue
+				}
+			}
+			blendPixelRGBA8(dst.Data[(y-origin.Y)*dst.Stride+dstX:], px.R, px.G, px.B, px.A, a, blend)
+		}
+		return
+	}
+	midStart := ex0
+	if rx0 > 0 {
+		midStart = ex0 + 1
+	}
+	midEnd := ex1 + 1
+	if rx1 < aaScale {
+		midEnd = ex1
+	}
+	leftX := draw.Min.X + ex0
+	rightX := draw.Min.X + ex1
+	midX0 := draw.Min.X + midStart
+	midX1 := draw.Min.X + midEnd
+	fastMid := blend == BlendNormal && px.A == 255
+	for row := ey0; row <= ey1; row++ {
+		yStart := max(fy0, int64(row)<<aaShift)
+		yEnd := min(fy1, int64(row+1)<<aaShift)
+		hCov := int32(yEnd - yStart)
+		y := draw.Min.Y + row
+		dRow := dst.Data[(y-origin.Y)*dst.Stride:]
+		aRow := alpha[(y-y0)*bmW:]
+		if rx0 > 0 {
+			if mc := rectCoverage256(hCov, aaScale-rx0); mc > 0 {
+				if a := aRow[leftX-x0]; a > 0 {
+					if mc < 255 {
+						a = uint8(div255(uint32(a) * uint32(mc)))
+					}
+					if a > 0 {
+						blendPixelRGBA8(dRow[(leftX-origin.X)*4:], px.R, px.G, px.B, px.A, a, blend)
+					}
+				}
+			}
+		}
+		if midStart < midEnd {
+			mc := rectCoverage256(hCov, aaScale)
+			if mc == 255 && fastMid {
+				simdBlitGlyphRectSolid(dRow[(midX0-origin.X)*4:], dst.Stride, aRow[midX0-x0:], bmW, px.R, px.G, px.B, midX1-midX0, 1, dst.Opaque)
+			} else if mc > 0 {
+				for x := midX0; x < midX1; x++ {
+					a := aRow[x-x0]
+					if a == 0 {
+						continue
+					}
+					if mc < 255 {
+						a = uint8(div255(uint32(a) * uint32(mc)))
+						if a == 0 {
+							continue
+						}
+					}
+					blendPixelRGBA8(dRow[(x-origin.X)*4:], px.R, px.G, px.B, px.A, a, blend)
+				}
+			}
+		}
+		if rx1 < aaScale {
+			if mc := rectCoverage256(hCov, rx1); mc > 0 {
+				if a := aRow[rightX-x0]; a > 0 {
+					if mc < 255 {
+						a = uint8(div255(uint32(a) * uint32(mc)))
+					}
+					if a > 0 {
+						blendPixelRGBA8(dRow[(rightX-origin.X)*4:], px.R, px.G, px.B, px.A, a, blend)
+					}
+				}
+			}
+		}
+	}
+}

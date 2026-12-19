@@ -34,6 +34,7 @@ const (
 	PixelAlpha8
 	PixelGray8
 	PixelGray16
+	PixelGray1
 	surfacePoolMaxItemBytes = 36 << 20
 	surfacePoolSmallTiers   = 11
 )
@@ -81,17 +82,18 @@ type PixelFormat uint8
 
 // Surface 表示跨2D/3D与CPU/GPU共享的像素表面，支持多色深、不透明元数据及image.Image零拷贝互操作
 type Surface struct {
-	ID       uint64
-	Width    int
-	Height   int
-	Stride   int
-	Channels int
-	Format   PixelFormat
-	Space    ColorSpace
-	Opaque   bool
-	Data     []byte
-	pooled   *pooledBuf
-	poolGen  uint64
+	ID         uint64
+	Width      int
+	Height     int
+	Stride     int
+	Channels   int
+	Format     PixelFormat
+	Space      ColorSpace
+	Opaque     bool
+	invert1Bit bool
+	Data       []byte
+	pooled     *pooledBuf
+	poolGen    uint64
 }
 
 // packed1BitImage 为支持1-bit打包位图零装箱直读的隐式Interface
@@ -150,14 +152,14 @@ func init() {
 // 返回: int 通道数
 func (f PixelFormat) Channels() int {
 	switch f {
-	case PixelAlpha8, PixelGray8, PixelGray16:
+	case PixelAlpha8, PixelGray8, PixelGray16, PixelGray1:
 		return 1
 	default:
 		return 4
 	}
 }
 
-// BytesPerPixel 返回像素格式对应的单像素字节数
+// BytesPerPixel 返回像素格式对应的单像素字节数（PixelGray1按位打包，行字节数由surfaceRowBytes计算）
 // 返回: int 单像素字节数
 func (f PixelFormat) BytesPerPixel() int {
 	switch f {
@@ -167,7 +169,7 @@ func (f PixelFormat) BytesPerPixel() int {
 		return 8
 	case PixelRGBA32FPremul:
 		return 16
-	case PixelAlpha8, PixelGray8:
+	case PixelAlpha8, PixelGray8, PixelGray1:
 		return 1
 	case PixelGray16:
 		return 2
@@ -192,7 +194,7 @@ func NewSurface(w, h int, format PixelFormat, space ColorSpace) (*Surface, error
 		Channels: format.Channels(),
 		Format:   format,
 		Space:    space,
-		Opaque:   format == PixelGray8 || format == PixelGray16,
+		Opaque:   format == PixelGray1 || format == PixelGray8 || format == PixelGray16,
 		Data:     make([]byte, total),
 	}, nil
 }
@@ -239,6 +241,35 @@ func SurfaceFromRGBA(img *image.RGBA, space ColorSpace) (*Surface, error) {
 		Space:    space,
 		Opaque:   false,
 		Data:     img.Pix[offset:],
+	}, nil
+}
+
+// SurfaceFromGray1 零拷贝包装MSB优先1-bit打包灰度位图为PixelGray1表面，避免32倍RGBA8展开分配
+// 入参: w 宽度, h 高度, stride 行字节跨度, pix 原始1-bit位图字节切片, inverted true表示位1为黑位0为白，false表示位1为白位0为黑, space 色彩空间
+// 返回: *Surface 1-bit灰度像素表面, error 参数错误
+func SurfaceFromGray1(w, h, stride int, pix []byte, inverted bool, space ColorSpace) (*Surface, error) {
+	if w <= 0 || h <= 0 || pix == nil {
+		return nil, ErrInvalid
+	}
+	rowBytes := (w-1)/8 + 1
+	if stride < rowBytes {
+		return nil, ErrInvalid
+	}
+	need := int64(h-1)*int64(stride) + int64(rowBytes)
+	if int64(len(pix)) < need {
+		return nil, ErrInvalid
+	}
+	return &Surface{
+		ID:         allocResourceID(),
+		Width:      w,
+		Height:     h,
+		Stride:     stride,
+		Channels:   1,
+		Format:     PixelGray1,
+		Space:      space,
+		Opaque:     true,
+		invert1Bit: inverted,
+		Data:       pix,
 	}, nil
 }
 
@@ -405,6 +436,32 @@ func (s *Surface) Clear(c Color) {
 	if !s.valid() {
 		return
 	}
+	if s.Format == PixelGray1 {
+		s.Opaque = true
+		rowBytes := (s.Width-1)/8 + 1
+		pm := c.Premul()
+		white := (0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) >= 0.5
+		if s.invert1Bit {
+			white = !white
+		}
+		var fill byte
+		if white {
+			fill = 0xFF
+		}
+		if fill == 0 {
+			if s.Stride == rowBytes {
+				clear(s.Data[:rowBytes*s.Height])
+				return
+			}
+			for y := range s.Height {
+				clear(s.Data[y*s.Stride : y*s.Stride+rowBytes])
+			}
+			return
+		}
+		s.Data[0] = fill
+		fillRepeatedBytes(s.Data, s.Stride, rowBytes, s.Height, 1)
+		return
+	}
 	bpp := s.Format.BytesPerPixel()
 	rowBytes := s.Width * bpp
 	if c.A <= 0 {
@@ -459,6 +516,15 @@ func (s *Surface) Clear(c Color) {
 		return
 	}
 	fillRepeatedBytes(s.Data, s.Stride, rowBytes, s.Height, bpp)
+}
+
+// Packed1Bit 返回PixelGray1表面的底层1-bit位图切片、行跨度与反相标记（非1-bit表面返回nil）
+// 返回: []byte 1-bit位图数据, int 行跨度, bool 是否位1为黑
+func (s *Surface) Packed1Bit() ([]byte, int, bool) {
+	if !s.valid() || s.Format != PixelGray1 {
+		return nil, 0, false
+	}
+	return s.Data, s.Stride, s.invert1Bit
 }
 
 // AsRGBA 在格式为PixelRGBA8Premul时零拷贝返回*image.RGBA视图，否则返回nil
@@ -565,6 +631,15 @@ func (s *Surface) PixelPremulAt(x, y int) Color {
 		o := y*s.Stride + x*2
 		g := float32(binary.LittleEndian.Uint16(s.Data[o:])) / 65535.0
 		return Color{R: g, G: g, B: g, A: 1}
+	case PixelGray1:
+		bit := (s.Data[y*s.Stride+(x>>3)] >> uint(7-(x&7))) & 1
+		if s.invert1Bit {
+			bit ^= 1
+		}
+		if bit != 0 {
+			return Color{R: 1, G: 1, B: 1, A: 1}
+		}
+		return Color{A: 1}
 	default:
 		return Transparent
 	}
@@ -715,6 +790,23 @@ func validYCbCrImage(src *image.YCbCr, b image.Rectangle) bool {
 	return c0 >= 0 && cLast >= c0 && cLast < len(src.Cb) && cLast < len(src.Cr)
 }
 
+// surfaceRowBytes 计算给定宽度与像素格式的单行有效字节数并检测整数溢出
+// 入参: w 宽度, format 像素格式
+// 返回: int 单行字节数, bool 是否合法
+func surfaceRowBytes(w int, format PixelFormat) (int, bool) {
+	if w <= 0 {
+		return 0, false
+	}
+	if format == PixelGray1 {
+		return (w-1)/8 + 1, true
+	}
+	bpp := format.BytesPerPixel()
+	if int64(w) > int64(math.MaxInt)/int64(bpp) {
+		return 0, false
+	}
+	return w * bpp, true
+}
+
 // surfaceByteLayout 校验表面尺寸并计算行步幅与总字节数
 // 入参: w 宽度, h 高度, format 像素格式
 // 返回: int 行步幅, int 总字节数, error 参数错误
@@ -722,11 +814,10 @@ func surfaceByteLayout(w, h int, format PixelFormat) (int, int, error) {
 	if w <= 0 || h <= 0 {
 		return 0, 0, ErrInvalid
 	}
-	bpp := format.BytesPerPixel()
-	if int64(w) > int64(math.MaxInt)/int64(bpp) {
+	stride, ok := surfaceRowBytes(w, format)
+	if !ok {
 		return 0, 0, ErrInvalid
 	}
-	stride := w * bpp
 	if int64(h) > int64(math.MaxInt)/int64(stride) {
 		return 0, 0, ErrInvalid
 	}
@@ -750,7 +841,7 @@ func acquireSurfaceRaw(w, h int, format PixelFormat, space ColorSpace) (*Surface
 		Channels: format.Channels(),
 		Format:   format,
 		Space:    space,
-		Opaque:   format == PixelGray8 || format == PixelGray16,
+		Opaque:   format == PixelGray1 || format == PixelGray8 || format == PixelGray16,
 		Data:     data,
 		pooled:   handle,
 		poolGen:  gen,
@@ -1107,38 +1198,7 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 		rowBytes := (w-1)/8 + 1
 		pix, stride, inverted := src.Packed1Bit()
 		if pix != nil && stride >= rowBytes && h <= len(pix)/stride {
-			s, err := alloc(PixelRGBA8Premul)
-			if err != nil {
-				return nil, err
-			}
-			var xorMask byte
-			if inverted {
-				xorMask = 0xFF
-			}
-			fullBytes := w >> 3
-			remBytes := (w & 7) * 4
-			for y := range h {
-				if y&31 == 0 {
-					if err := ctx.Err(); err != nil {
-						s.Release()
-						return nil, err
-					}
-				}
-				sRow := pix[y*stride : y*stride+rowBytes]
-				dRow := s.Data[y*s.Stride : y*s.Stride+w*4]
-				if fullBytes > 0 {
-					_ = sRow[fullBytes-1]
-					_ = dRow[fullBytes*32-1]
-					for bx := range fullBytes {
-						copy(dRow[bx*32:bx*32+32], packed1BitLUT[sRow[bx]^xorMask][:])
-					}
-				}
-				if remBytes > 0 {
-					copy(dRow[fullBytes*32:fullBytes*32+remBytes], packed1BitLUT[sRow[fullBytes]^xorMask][:remBytes])
-				}
-			}
-			s.Opaque = true
-			return s, nil
+			return SurfaceFromGray1(w, h, stride, pix, inverted, space)
 		}
 	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
 		s, err := alloc(PixelRGBA8Premul)
@@ -1516,6 +1576,19 @@ func (s *Surface) setPixelPremulRaw(x, y int, c Color) bool {
 		o := y*s.Stride + x*2
 		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16((0.2126*float64(c.R)+0.7152*float64(c.G)+0.0722*float64(c.B))*65535.0))
 		return true
+	case PixelGray1:
+		white := (0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)) >= 0.5
+		if s.invert1Bit {
+			white = !white
+		}
+		o := y*s.Stride + (x >> 3)
+		mask := byte(1 << uint(7-(x&7)))
+		if white {
+			s.Data[o] |= mask
+		} else {
+			s.Data[o] &^= mask
+		}
+		return true
 	}
 	return true
 }
@@ -1526,8 +1599,11 @@ func (s *Surface) valid() bool {
 	if s == nil || s.Width <= 0 || s.Height <= 0 {
 		return false
 	}
-	bpp := s.Format.BytesPerPixel()
-	rowBytes := int64(s.Width) * int64(bpp)
+	rowBytesInt, ok := surfaceRowBytes(s.Width, s.Format)
+	if !ok {
+		return false
+	}
+	rowBytes := int64(rowBytesInt)
 	if int64(s.Stride) < rowBytes {
 		return false
 	}

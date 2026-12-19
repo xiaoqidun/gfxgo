@@ -41,6 +41,7 @@ const (
 	pngEncoderMaxSlots  = 16
 	pngPalHashSize      = 512
 	pngPalHashMask      = pngPalHashSize - 1
+	PNGNoCompression    = -2
 )
 
 // 标准RFC 2083 PNG色彩类型枚举
@@ -109,14 +110,15 @@ type pngIDATWriter struct {
 	buf [pngIDATBufSize]byte
 }
 
-// PNGEncodeOptions 定义无损并行PNG编码参数，CompressionLevel为零时默认采用级别5，Workers非正时按核数自动切分条带
-// KnownOpaque为true时提示源图全不透明以加速扫描判定，仅在调用方确认图像全不透明时启用
+// PNGEncodeOptions 定义无损并行PNG编码参数，CompressionLevel为零时默认采用级别5，PNGNoCompression表示无压缩Stored块极速无损，Workers非正时按核数自动切分条带
+// KnownOpaque为true时提示源图全不透明以加速扫描判定，MaxProbeBytes为负时直接跳过全页调色板探测进入流式低内存编码
 type PNGEncodeOptions struct {
 	CompressionLevel int
 	Workers          int
 	TextChunks       []PNGTextChunk
 	Encoder          *PNGEncoder
 	KnownOpaque      bool
+	MaxProbeBytes    int64
 }
 
 // PNGStreamOptions 配置流式无损PNG编码器的图像尺寸、色彩布局、位深、调色板、ICC/pHYs/DPI辅助块、压缩级别与元数据块
@@ -723,7 +725,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		}
 		st.ensureWorkBuffers(rowLen, bufLevel, needPack)
 		prevPacked := false
-		if startY > 0 {
+		if startY > 0 && level != 0 {
 			warmRows := min(startY, (pngFlateWindowSize+rowLen)/(rowLen+1)+1)
 			warmStart := startY - warmRows
 			needPreset := warmRows * (rowLen + 1)
@@ -1442,10 +1444,13 @@ func (iw *pngIDATWriter) flush() error {
 	return err
 }
 
-// normalizePNGLevel 将用户压缩级别规范至[1..9]，非正值默认取级别5
+// normalizePNGLevel 将用户压缩级别规范至[0..9]，PNGNoCompression映射为0，其余非正值默认取级别5
 // 入参: level 原始压缩级别
 // 返回: int 规范压缩级别
 func normalizePNGLevel(level int) int {
+	if level == PNGNoCompression {
+		return FlateNoCompression
+	}
 	if level <= 0 {
 		return 5
 	}
@@ -2390,7 +2395,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 	}
 	prevPacked := false
 	usedPrevTail := false
-	if prevTailCh != nil {
+	if level != 0 && prevTailCh != nil {
 		select {
 		case tail := <-prevTailCh:
 			if len(tail) > 0 {
@@ -2400,7 +2405,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 		default:
 		}
 	}
-	if !usedPrevTail && warmRows > 0 && len(warmPix) >= warmRows*srcRowBytes {
+	if level != 0 && !usedPrevTail && warmRows > 0 && len(warmPix) >= warmRows*srcRowBytes {
 		needPreset := warmRows * (rowLen + 1)
 		if cap(st.preset) < needPreset {
 			st.preset = make([]byte, 0, needPreset)
@@ -2471,7 +2476,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 		} else if hasPrev {
 			isSame = bytes.Equal(curSrc, prevRow)
 		}
-		if isSame {
+		if isSame && level != 0 {
 			if err := flushBatch(); err != nil {
 				if outTailCh != nil {
 					close(outTailCh)
@@ -2518,7 +2523,9 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 		return st, 0, 0, err
 	}
 	if outTailCh != nil {
-		outTailCh <- st.fw.copyTailWindow(nil)
+		if level != 0 {
+			outTailCh <- st.fw.copyTailWindow(nil)
+		}
 		close(outTailCh)
 	}
 	if isLast {

@@ -884,9 +884,18 @@ func jpegClampU8(v int32) uint8 {
 	return 255
 }
 
-// jpegIDCTLLM 执行严格符合ITU-T T.81 IEEE 1180精度的行优先15位无截断定点Loeffler 8x8二维IDCT，按非零行位图跳过空行并复用工作区
+// jpegIDCTLLM 执行严格符合ITU-T T.81 IEEE 1180精度的8x8二维IDCT，优先调度AVX2/NEON 32-bit定点内核并在单行或超幅值时回退无截断int64实现
 // 入参: src 自然序反量化8x8系数, ws 复用64项int64工作区, rowNZ 非零行位图, dst 输出8x8字节块
 func jpegIDCTLLM(src *[64]int32, ws *[64]int64, rowNZ uint8, dst *[64]uint8) {
+	if rowNZ > 1 && simdJPEGIDCTLLM(src, dst) {
+		return
+	}
+	jpegIDCTLLMScalar(src, ws, rowNZ, dst)
+}
+
+// jpegIDCTLLMScalar 执行无截断15位定点int64标量8x8二维IDCT，按非零行位图跳过空行并复用工作区
+// 入参: src 自然序反量化8x8系数, ws 复用64项int64工作区, rowNZ 非零行位图, dst 输出8x8字节块
+func jpegIDCTLLMScalar(src *[64]int32, ws *[64]int64, rowNZ uint8, dst *[64]uint8) {
 	for y := range 8 {
 		w := ws[y*8 : y*8+8]
 		if (rowNZ & (1 << y)) == 0 {

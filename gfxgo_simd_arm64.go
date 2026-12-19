@@ -111,6 +111,31 @@ func ycbcr42xRowToRGBANEON(dst, yRow, cbRow, crRow *byte, pairs int)
 //go:noescape
 func ycbcr420DualRowToRGBANEON(dst0, dst1, yRow0, yRow1, cbRow, crRow *byte, pairs int)
 
+// mipmap2x2RGBA8NEON 使用NEON内核按4输出像素步进精确计算2x2盒式平均降采样
+//
+//go:noescape
+func mipmap2x2RGBA8NEON(dst, r0, r1 *byte, count int)
+
+// mipmap2x1RGBA8NEON 使用NEON内核按4输出像素步进精确计算水平2x1平均降采样
+//
+//go:noescape
+func mipmap2x1RGBA8NEON(dst, src *byte, count int)
+
+// mipmap1x2RGBA8NEON 使用NEON内核按4输出像素步进精确计算垂直1x2平均降采样
+//
+//go:noescape
+func mipmap1x2RGBA8NEON(dst, r0, r1 *byte, count int)
+
+// resampleHorizMultiU16NEON 使用NEON内核执行任意多tap非负14位定点水平卷积
+//
+//go:noescape
+func resampleHorizMultiU16NEON(sRow *byte, taps *axisTap, tapOff *int, tapLen *int, hRow *[4]uint16, outN int)
+
+// jpegIDCTLLMNEON 使用NEON 4路32-bit定点Loeffler内核执行符合IEEE 1180精度的8x8二维IDCT，超安全幅值阈值时返回false回退int64实现
+//
+//go:noescape
+func jpegIDCTLLMNEON(src *int32, dst *uint8) bool
+
 // simdAdler32Update 通过NEON内核增量更新Adler-32校验和并处理尾段
 // 入参: adler 当前校验和, p 待累加字节切片
 // 返回: uint32 更新后校验和
@@ -468,4 +493,82 @@ func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pa
 	if vec < pairs {
 		simdYCbCr420DualRowToRGBAGeneric(dst0[vec*8:], dst1[vec*8:], yRow0[vec*2:], yRow1[vec*2:], cbRow[vec:], crRow[vec:], pairs-vec)
 	}
+}
+
+// simdMipmap2x2RGBA8 通过NEON内核精确计算2x2盒式平均降采样
+// 入参: dst 输出RGBA8行, r0 偶数源行, r1 奇数源行, count 输出像素数
+func simdMipmap2x2RGBA8(dst, r0, r1 []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdMipmap2x2RGBA8Generic(dst, r0, r1, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = r0[count*8-1]
+	_ = r1[count*8-1]
+	vec := count &^ 3
+	mipmap2x2RGBA8NEON(&dst[0], &r0[0], &r1[0], vec)
+	if vec < count {
+		simdMipmap2x2RGBA8Generic(dst[vec*4:], r0[vec*8:], r1[vec*8:], count-vec)
+	}
+}
+
+// simdMipmap2x1RGBA8 通过NEON内核精确计算水平2x1平均降采样
+// 入参: dst 输出RGBA8行, src 源行, count 输出像素数
+func simdMipmap2x1RGBA8(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdMipmap2x1RGBA8Generic(dst, src, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*8-1]
+	vec := count &^ 3
+	mipmap2x1RGBA8NEON(&dst[0], &src[0], vec)
+	if vec < count {
+		simdMipmap2x1RGBA8Generic(dst[vec*4:], src[vec*8:], count-vec)
+	}
+}
+
+// simdMipmap1x2RGBA8 通过NEON内核精确计算垂直1x2平均降采样
+// 入参: dst 输出RGBA8行, r0 偶数源行, r1 奇数源行, count 输出像素数
+func simdMipmap1x2RGBA8(dst, r0, r1 []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdMipmap1x2RGBA8Generic(dst, r0, r1, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = r0[count*4-1]
+	_ = r1[count*4-1]
+	vec := count &^ 3
+	mipmap1x2RGBA8NEON(&dst[0], &r0[0], &r1[0], vec)
+	if vec < count {
+		simdMipmap1x2RGBA8Generic(dst[vec*4:], r0[vec*4:], r1[vec*4:], count-vec)
+	}
+}
+
+// simdResampleHorizMultiU16 通过NEON内核执行多tap非负14位定点水平卷积
+// 入参: sRow 源RGBA8行, taps 权重数组, tapOff 偏移数组, tapLen 长度数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizMultiU16(sRow []byte, taps []axisTap, tapOff, tapLen []int, hRow [][4]uint16, outN int) {
+	if outN <= 0 || len(taps) == 0 {
+		return
+	}
+	_ = hRow[outN-1]
+	_ = tapOff[outN-1]
+	_ = tapLen[outN-1]
+	resampleHorizMultiU16NEON(&sRow[0], &taps[0], &tapOff[0], &tapLen[0], &hRow[0], outN)
+}
+
+// simdJPEGIDCTLLM 通过NEON 4路Loeffler内核执行符合IEEE 1180精度的8x8二维IDCT
+// 入参: src 自然序反量化8x8系数, dst 输出8x8字节块
+// 返回: bool 是否由SIMD内核完成
+func simdJPEGIDCTLLM(src *[64]int32, dst *[64]uint8) bool {
+	return jpegIDCTLLMNEON(&src[0], &dst[0])
 }
