@@ -188,13 +188,16 @@ type jpegHuffSpec struct {
 // jpegHuffLUT 将每个8位Huffman符号打包为码字与码长以支持单次查表输出
 type jpegHuffLUT [256]uint32
 
-// jpegQuantTable 预存ZigZag与自然序量化值、半步长及无除法倒数以消除硬件除法并支持AVX2顺序量化
+// jpegQuantTable 预存ZigZag与自然序量化值、半步长、无除法倒数及16-bit AVX2量化表
 type jpegQuantTable struct {
-	zz       [64]uint8
-	half     [64]int32
-	recip    [64]uint64
-	natHalf  [64]int32
-	natRecip [64]uint32
+	zz         [64]uint8
+	half       [64]int32
+	recip      [64]uint64
+	natHalf    [64]int32
+	natRecip   [64]uint32
+	natHalf16  [64]uint16
+	natRecip16 [64]uint16
+	natShift16 [64]uint16
 }
 
 // jpegBitWriter 实现MSB-first 64位累加器与64-bit SWAR 0xFF字节填充的JPEG熵流写入器
@@ -1051,22 +1054,12 @@ func (e *JPEGStreamEncoder) ensureParBufs(n int) []jpegStreamWorkerState {
 // 入参: raw 8x8像素块, qt 量化表, acTabBase AC表偏移(256或768), acFreq 可选AC频次表, tokens 目标Token切片
 // 返回: int16 量化DC系数, uint8 新增AC Token数(0表示无非零AC), []uint32 更新后的Token切片
 func encodeJPEGBlockACTokens(raw *[64]int32, qt *jpegQuantTable, acTabBase uint32, acFreq *[256]uint32, tokens []uint32) (int16, uint8, []uint32) {
-	jpegFDCTLLM(raw)
-	var nat [64]int16
-	natMask := simdJPEGQuantizeNatural(raw, &qt.natHalf, &qt.natRecip, &nat)
-	dc := int16(quantizeJPEGDC(raw[0], qt))
-	acMask := natMask &^ 1
-	if acMask == 0 {
-		return dc, 0, tokens
-	}
 	var zz [64]int16
-	var nzMask uint64
-	for acMask != 0 {
-		idx := bits.TrailingZeros64(acMask)
-		acMask &= acMask - 1
-		k := jpegZigZagPos[idx]
-		zz[k] = nat[idx]
-		nzMask |= uint64(1) << k
+	nzMask := simdJPEGFDCTQuantZigZag(raw, qt, &zz)
+	dc := zz[0]
+	nzMask &^= 1
+	if nzMask == 0 {
+		return dc, 0, tokens
 	}
 	start := len(tokens)
 	prev := 0
@@ -2059,6 +2052,10 @@ func buildJPEGQuantTable(base *[64]uint8, quality int) jpegQuantTable {
 		natIdx := jpegNaturalOrder[k]
 		qt.natHalf[natIdx] = half
 		qt.natRecip[natIdx] = uint32(rec)
+		sh := uint(bits.Len64(q8-1) - 1)
+		qt.natHalf16[natIdx] = uint16(half)
+		qt.natRecip16[natIdx] = uint16(((uint64(1) << (16 + sh)) + q8 - 1) / q8)
+		qt.natShift16[natIdx] = uint16(1 << (16 - sh))
 	}
 	return qt
 }
@@ -2297,20 +2294,39 @@ func (bw *jpegBitWriter) flushBuf() error {
 	return bw.err
 }
 
-// writeJPEGStuffed64 将含0xFF字节的64位大端比特字逐字节执行ITU-T T.81 0xFF00字节填充写出
+// writeJPEGStuffed64 使用精确无借位SWAR掩码与零循环单0xFF快路执行ITU-T T.81 0xFF00字节填充写出
 // 入参: buf 目标字节切片, pos 当前写偏移, w 待写出64位大端字
 // 返回: int 更新后的写偏移
 func writeJPEGStuffed64(buf []byte, pos int, w uint64) int {
-	for shift := 56; shift >= 0; shift -= 8 {
-		b := byte(w >> uint(shift))
-		buf[pos] = b
+	t := w & (w >> 4)
+	t &= t >> 2
+	t &= t >> 1
+	m := t & 0x0101010101010101
+	binary.BigEndian.PutUint64(buf[pos:], w)
+	if m == 0 {
+		return pos + 8
+	}
+	if m&(m-1) == 0 {
+		idx := bits.LeadingZeros64(m) >> 3
+		buf[pos+idx+1] = 0
+		if idx < 7 {
+			binary.BigEndian.PutUint64(buf[pos+idx+2:], w<<uint((idx+1)*8))
+		}
+		return pos + 9
+	}
+	done := 0
+	for m != 0 {
+		idx := bits.LeadingZeros64(m) >> 3
+		m &^= uint64(1) << uint((7-idx)*8)
+		pos += idx - done + 1
+		buf[pos] = 0
 		pos++
-		if b == 0xFF {
-			buf[pos] = 0
-			pos++
+		done = idx + 1
+		if done < 8 {
+			binary.BigEndian.PutUint64(buf[pos:], w<<uint(done*8))
 		}
 	}
-	return pos
+	return pos + (8 - done)
 }
 
 // putBits 以MSB-first顺序写入低n位比特并使用64-bit无0xFF SWAR批量写出8字节
@@ -2367,12 +2383,6 @@ func (bw *jpegBitWriter) flushPadOnes() {
 		bw.nbits = 0
 		bw.acc = 0
 	}
-}
-
-// jpegFDCTLLM 调度AVX2/NEON或纯Go执行13位定点Loeffler-Ligtenberg-Moschytz快速8x8整数FDCT，输出精确放大8倍
-// 入参: b 8x8电平平移像素块指针（就地变换）
-func jpegFDCTLLM(b *[64]int32) {
-	simdJPEGFDCTLLM(b)
 }
 
 // quantizeJPEGDC 对放大8倍的FDCT直流分量执行无除法精确四舍五入量化并夹紧至[-1024,1023]
@@ -2611,14 +2621,13 @@ func encodeUniformGrayBlockTokens(v byte, lumQ *jpegQuantTable, dcFreq *[16]uint
 	return append(tokens, tDC, 256), dc
 }
 
-// encodeJPEGBlockToTokens 对单个8x8块执行FDCT、AVX2顺序量化与nzMask跳跃，单遍统计Huffman频次并产出紧凑RLE Token流
+// encodeJPEGBlockToTokens 对单个8x8块执行融合FDCT量化ZigZag与nzMask跳跃，单遍统计Huffman频次并产出紧凑RLE Token流
 // 入参: raw 8x8像素块, qt 量化表, dcFreq/acFreq 频次表, prevDC 上一DC值, dcTabBase/acTabBase 联合LUT表基址(0/256/512/768), tokens 目标Token流
 // 返回: []uint32 更新后的Token流, int32 更新后的DC值
 func encodeJPEGBlockToTokens(raw *[64]int32, qt *jpegQuantTable, dcFreq *[16]uint32, acFreq *[256]uint32, prevDC int32, dcTabBase, acTabBase uint32, tokens []uint32) ([]uint32, int32) {
-	jpegFDCTLLM(raw)
-	var nat [64]int16
-	natMask := simdJPEGQuantizeNatural(raw, &qt.natHalf, &qt.natRecip, &nat)
-	dc := quantizeJPEGDC(raw[0], qt)
+	var zz [64]int16
+	nzMask := simdJPEGFDCTQuantZigZag(raw, qt, &zz)
+	dc := int32(zz[0])
 	diff := dc - prevDC
 	if diff == 0 {
 		dcFreq[0]++
@@ -2630,19 +2639,10 @@ func encodeJPEGBlockToTokens(raw *[64]int32, qt *jpegQuantTable, dcFreq *[16]uin
 		bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
 		tokens = append(tokens, (dcTabBase|cat)|(cat<<10)|(bitsVal<<14))
 	}
-	acMask := natMask &^ 1
-	if acMask == 0 {
+	nzMask &^= 1
+	if nzMask == 0 {
 		acFreq[0x00]++
 		return append(tokens, acTabBase), dc
-	}
-	var zz [64]int16
-	var nzMask uint64
-	for acMask != 0 {
-		idx := bits.TrailingZeros64(acMask)
-		acMask &= acMask - 1
-		k := jpegZigZagPos[idx]
-		zz[k] = nat[idx]
-		nzMask |= uint64(1) << k
 	}
 	prev := 0
 	for nzMask != 0 {
@@ -2670,14 +2670,13 @@ func encodeJPEGBlockToTokens(raw *[64]int32, qt *jpegQuantTable, dcFreq *[16]uin
 	return tokens, dc
 }
 
-// writeJPEGBlockDirect 对单个8x8块融合FDCT、AVX2自然序量化、nzMask位图跳跃与寄存器化64-bit SWAR位流输出
+// writeJPEGBlockDirect 对单个8x8块融合单核FDCT量化ZigZag、nzMask位图跳跃与寄存器化64-bit SWAR位流输出
 // 入参: bw 位流写入器, raw 8x8像素块, qt 量化表, dcLUT/acLUT Huffman表, prevDC 上一DC值
 // 返回: int32 更新后的DC值
 func writeJPEGBlockDirect(bw *jpegBitWriter, raw *[64]int32, qt *jpegQuantTable, dcLUT, acLUT *jpegHuffLUT, prevDC int32) int32 {
-	jpegFDCTLLM(raw)
-	var nat [64]int16
-	natMask := simdJPEGQuantizeNatural(raw, &qt.natHalf, &qt.natRecip, &nat)
-	dc := quantizeJPEGDC(raw[0], qt)
+	var zz [64]int16
+	nzMask := simdJPEGFDCTQuantZigZag(raw, qt, &zz)
+	dc := int32(zz[0])
 	if bw.n >= 16384 {
 		_ = bw.flushBuf()
 	}
@@ -2715,8 +2714,8 @@ func writeJPEGBlockDirect(bw *jpegBitWriter, raw *[64]int32, qt *jpegQuantTable,
 			pos = writeJPEGStuffed64(buf, pos, w64)
 		}
 	}
-	acMask := natMask &^ 1
-	if acMask == 0 {
+	nzMask &^= 1
+	if nzMask == 0 {
 		eob := acLUT[0x00]
 		eVal := uint64(uint16(eob))
 		eBits := uint(eob >> 16)
@@ -2743,15 +2742,6 @@ func writeJPEGBlockDirect(bw *jpegBitWriter, raw *[64]int32, qt *jpegQuantTable,
 		bw.nbits = nb
 		bw.n = pos
 		return dc
-	}
-	var zz [64]int16
-	var nzMask uint64
-	for acMask != 0 {
-		idx := bits.TrailingZeros64(acMask)
-		acMask &= acMask - 1
-		k := jpegZigZagPos[idx]
-		zz[k] = nat[idx]
-		nzMask |= uint64(1) << k
 	}
 	zrl := acLUT[0xF0]
 	zrlCode, zrlLen := uint64(uint16(zrl)), uint(zrl>>16)

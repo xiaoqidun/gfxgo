@@ -120,6 +120,20 @@ type imageTileScratch struct {
 // 入参: ctx 取消Context, src 源像素表面, dstW 目标宽度, dstH 目标高度, filter 重采样模式
 // 返回: *Surface 缩放后像素表面, error 参数或取消错误
 func ScaleSurfaceContext(ctx context.Context, src *Surface, dstW, dstH int, filter FilterMode) (*Surface, error) {
+	return scaleSurfaceInternal(ctx, src, dstW, dstH, filter, false)
+}
+
+// ScaleSurfacePooledContext 对任意像素表面执行高精度可分离重采样缩放并输出可归还池化Surface，使用完毕可调用Release归还
+// 入参: ctx 取消Context, src 源像素表面, dstW 目标宽度, dstH 目标高度, filter 重采样模式
+// 返回: *Surface 池化缩放像素表面, error 参数或取消错误
+func ScaleSurfacePooledContext(ctx context.Context, src *Surface, dstW, dstH int, filter FilterMode) (*Surface, error) {
+	return scaleSurfaceInternal(ctx, src, dstW, dstH, filter, true)
+}
+
+// scaleSurfaceInternal 执行普通或池化表面缩放的公共实现，中途取消或出错时自动归还池化缓冲
+// 入参: ctx 取消Context, src 源像素表面, dstW 目标宽度, dstH 目标高度, filter 重采样模式, pooled 是否从分档池分配输出表面
+// 返回: *Surface 缩放后像素表面, error 参数或取消错误
+func scaleSurfaceInternal(ctx context.Context, src *Surface, dstW, dstH int, filter FilterMode, pooled bool) (*Surface, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -129,7 +143,13 @@ func ScaleSurfaceContext(ctx context.Context, src *Surface, dstW, dstH int, filt
 	if src == nil || !src.valid() || dstW <= 0 || dstH <= 0 {
 		return nil, ErrInvalid
 	}
-	dst, err := NewSurface(dstW, dstH, src.Format, src.Space)
+	var dst *Surface
+	var err error
+	if pooled {
+		dst, err = acquireSurfaceRaw(dstW, dstH, src.Format, src.Space)
+	} else {
+		dst, err = NewSurface(dstW, dstH, src.Format, src.Space)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -234,6 +254,7 @@ func ScaleSurfaceContext(ctx context.Context, src *Surface, dstW, dstH int, filt
 		}
 		if workers <= 1 {
 			if err := runStripe(0, dstH); err != nil {
+				dst.Release()
 				return nil, err
 			}
 			return dst, nil
@@ -258,9 +279,13 @@ func ScaleSurfaceContext(ctx context.Context, src *Surface, dstW, dstH int, filt
 		}
 		wg.Wait()
 		if firstErr != nil {
+			dst.Release()
 			return nil, firstErr
 		}
 		return dst, nil
+	}
+	if pooled && dst.Format == PixelGray1 {
+		clear(dst.Data)
 	}
 	clampCubic := !boxU && !boxV && baseFilter == FilterBicubic
 	sc := imageTileScratchPool.Get().(*imageTileScratch)
@@ -277,6 +302,7 @@ func ScaleSurfaceContext(ctx context.Context, src *Surface, dstW, dstH int, filt
 	for yi, y := range yPlan.dst {
 		if yi&31 == 0 {
 			if err := ctx.Err(); err != nil {
+				dst.Release()
 				return nil, err
 			}
 		}

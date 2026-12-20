@@ -14,13 +14,35 @@
 
 package gfxgo
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 // simdHasAVX2与simdHasNEON标识当前CPU与操作系统是否启用AVX2或NEON纯Go汇编内核
 var (
 	simdHasAVX2 bool
 	simdHasNEON bool
 )
+
+// flateWriteSeqsState 封装DEFLATE序列汇编热循环的输入查表指针与可恢复位流游标状态
+type flateWriteSeqsState struct {
+	buf           *byte
+	bufPos        int
+	bufLim        int
+	acc           uint64
+	nb            uint64
+	seqs          *pngFlateLZSeq
+	nSeq          int
+	seqIdx        int
+	lits          *byte
+	litPos        int
+	litRem        int
+	litPack       *[256]uint32
+	lenPack       *[256]uint64
+	shortDistPack *[256]uint64
+	distPack      *[30]uint64
+}
 
 // simdAdler32UpdateGeneric 以纯Go 8字节展开延迟取模增量更新Adler-32校验和
 // 入参: adler 当前校验和, p 待累加字节切片
@@ -581,6 +603,30 @@ func simdRGBAAllOpaqueGeneric(row []byte) bool {
 	return true
 }
 
+// simdJPEGFDCTQuantZigZagGeneric 以纯Go融合FDCT、无除法量化与ZigZag重排并产出64-bit ZigZag非零位图
+// 入参: raw 8x8电平平移像素块, qt 量化表, zz ZigZag序量化输出块
+// 返回: uint64 64-bit ZigZag序非零位图
+func simdJPEGFDCTQuantZigZagGeneric(raw *[64]int32, qt *jpegQuantTable, zz *[64]int16) uint64 {
+	simdJPEGFDCTLLM(raw)
+	var nat [64]int16
+	natMask := simdJPEGQuantizeNatural(raw, &qt.natHalf, &qt.natRecip, &nat)
+	dc := int16(quantizeJPEGDC(raw[0], qt))
+	zz[0] = dc
+	var nzMask uint64
+	if dc != 0 {
+		nzMask = 1
+	}
+	acMask := natMask &^ 1
+	for acMask != 0 {
+		idx := bits.TrailingZeros64(acMask)
+		acMask &= acMask - 1
+		k := jpegZigZagPos[idx]
+		zz[k] = nat[idx]
+		nzMask |= uint64(1) << k
+	}
+	return nzMask
+}
+
 // simdJPEGQuantizeNaturalGeneric 以纯Go按自然序无除法量化8x8块并同步产出64-bit非零位图
 // 入参: raw 8x8 FDCT系数块, half 自然序半步长表, recip 自然序32位倒数表, dst 自然序int16量化输出
 // 返回: uint64 64-bit自然序非零位图
@@ -696,6 +742,24 @@ func simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow []b
 		binary.LittleEndian.PutUint64(dst1[do:], uint64(p10)|uint64(p11)<<32)
 		x += 2
 		do += 8
+	}
+}
+
+// simdJPEGMCU420ToRGBAGeneric 以纯Go转换16x16的4:2:0 MCU至不透明RGBA8像素块
+// 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块
+func simdJPEGMCU420ToRGBAGeneric(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
+	_ = dst[15*stride+63]
+	var y0, y1 [16]byte
+	for cy := range 8 {
+		ySub := (cy >> 2) * 2
+		yRowInBlk := (cy & 3) * 16
+		copy(y0[:8], yBlk[ySub][yRowInBlk:yRowInBlk+8])
+		copy(y0[8:], yBlk[ySub+1][yRowInBlk:yRowInBlk+8])
+		copy(y1[:8], yBlk[ySub][yRowInBlk+8:yRowInBlk+16])
+		copy(y1[8:], yBlk[ySub+1][yRowInBlk+8:yRowInBlk+16])
+		d0 := dst[(cy*2)*stride : (cy*2)*stride+64]
+		d1 := dst[(cy*2+1)*stride : (cy*2+1)*stride+64]
+		simdYCbCr420DualRowToRGBAGeneric(d0, d1, y0[:], y1[:], cbBlk[cy*8:cy*8+8], crBlk[cy*8:cy*8+8], 8)
 	}
 }
 
@@ -955,6 +1019,171 @@ func simdBlendRowModeGeneric(dst, src []byte, count int, mode BlendMode) {
 			}
 			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
 		}
+	}
+}
+
+// simdFlateMatchLenGeneric 以纯Go 8字节XOR与TrailingZeros64计算两段切片最长公共前缀长度
+// 入参: a 历史起始切片, b 当前起始切片, maxLen 最大比较长度
+// 返回: int 公共前缀长度
+func simdFlateMatchLenGeneric(a, b []byte, maxLen int) int {
+	n := 0
+	for n+8 <= maxLen {
+		diff := binary.LittleEndian.Uint64(a[n:]) ^ binary.LittleEndian.Uint64(b[n:])
+		if diff != 0 {
+			return n + bits.TrailingZeros64(diff)>>3
+		}
+		n += 8
+	}
+	for n < maxLen && a[n] == b[n] {
+		n++
+	}
+	return n
+}
+
+// paethPredictorBranchless 以纯位运算无分支实现RFC 2083 6.6 Paeth预测器
+// 入参: a 左像素通道, b 上像素通道, c 左上像素通道
+// 返回: byte 预测字节
+func paethPredictorBranchless(a, b, c byte) byte {
+	ia, ib, ic := int32(a), int32(b), int32(c)
+	pa := ib - ic
+	ma := pa >> 31
+	pa = (pa ^ ma) - ma
+	pb := ia - ic
+	mb := pb >> 31
+	pb = (pb ^ mb) - mb
+	pc := ia + ib - ic - ic
+	mc := pc >> 31
+	pc = (pc ^ mc) - mc
+	m1 := (pc - pb) >> 31
+	bc := ib ^ ((ib ^ ic) & m1)
+	minBC := pb ^ ((pb ^ pc) & m1)
+	m2 := (minBC - pa) >> 31
+	return byte(ia ^ ((ia ^ bc) & m2))
+}
+
+// simdPNGUnfilterUpGeneric 以纯Go执行PNG Up行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片
+func simdPNGUnfilterUpGeneric(cur, prev []byte) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	_ = prev[n-1]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		cur[i] += prev[i]
+		cur[i+1] += prev[i+1]
+		cur[i+2] += prev[i+2]
+		cur[i+3] += prev[i+3]
+	}
+	for ; i < n; i++ {
+		cur[i] += prev[i]
+	}
+}
+
+// simdPNGUnfilterSubGeneric 以纯Go执行PNG Sub行原地逆滤波
+// 入参: cur 当前行切片, bpp 每像素字节数
+func simdPNGUnfilterSubGeneric(cur []byte, bpp int) {
+	n := len(cur)
+	if n <= bpp {
+		return
+	}
+	_ = cur[n-1]
+	switch bpp {
+	case 4:
+		a0, a1, a2, a3 := cur[0], cur[1], cur[2], cur[3]
+		i := 4
+		for ; i+4 <= n; i += 4 {
+			a0 += cur[i]
+			a1 += cur[i+1]
+			a2 += cur[i+2]
+			a3 += cur[i+3]
+			cur[i], cur[i+1], cur[i+2], cur[i+3] = a0, a1, a2, a3
+		}
+		for ; i < n; i++ {
+			cur[i] += cur[i-4]
+		}
+	case 3:
+		a0, a1, a2 := cur[0], cur[1], cur[2]
+		i := 3
+		for ; i+3 <= n; i += 3 {
+			a0 += cur[i]
+			a1 += cur[i+1]
+			a2 += cur[i+2]
+			cur[i], cur[i+1], cur[i+2] = a0, a1, a2
+		}
+		for ; i < n; i++ {
+			cur[i] += cur[i-3]
+		}
+	default:
+		for i := bpp; i < n; i++ {
+			cur[i] += cur[i-bpp]
+		}
+	}
+}
+
+// simdPNGUnfilterAvgGeneric 以纯Go执行PNG Average行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片(与cur等长), bpp 每像素字节数
+func simdPNGUnfilterAvgGeneric(cur, prev []byte, bpp int) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	_ = prev[n-1]
+	head := min(bpp, n)
+	for i := range head {
+		cur[i] += prev[i] >> 1
+	}
+	if n <= bpp {
+		return
+	}
+	switch bpp {
+	case 4:
+		a0, a1, a2, a3 := cur[0], cur[1], cur[2], cur[3]
+		i := 4
+		for ; i+4 <= n; i += 4 {
+			a0 = cur[i] + byte((uint16(a0)+uint16(prev[i]))>>1)
+			a1 = cur[i+1] + byte((uint16(a1)+uint16(prev[i+1]))>>1)
+			a2 = cur[i+2] + byte((uint16(a2)+uint16(prev[i+2]))>>1)
+			a3 = cur[i+3] + byte((uint16(a3)+uint16(prev[i+3]))>>1)
+			cur[i], cur[i+1], cur[i+2], cur[i+3] = a0, a1, a2, a3
+		}
+		for ; i < n; i++ {
+			cur[i] += byte((uint16(cur[i-4]) + uint16(prev[i])) >> 1)
+		}
+	case 3:
+		a0, a1, a2 := cur[0], cur[1], cur[2]
+		i := 3
+		for ; i+3 <= n; i += 3 {
+			a0 = cur[i] + byte((uint16(a0)+uint16(prev[i]))>>1)
+			a1 = cur[i+1] + byte((uint16(a1)+uint16(prev[i+1]))>>1)
+			a2 = cur[i+2] + byte((uint16(a2)+uint16(prev[i+2]))>>1)
+			cur[i], cur[i+1], cur[i+2] = a0, a1, a2
+		}
+		for ; i < n; i++ {
+			cur[i] += byte((uint16(cur[i-3]) + uint16(prev[i])) >> 1)
+		}
+	default:
+		for i := bpp; i < n; i++ {
+			cur[i] += byte((uint16(cur[i-bpp]) + uint16(prev[i])) >> 1)
+		}
+	}
+}
+
+// simdPNGUnfilterPaethGeneric 以纯Go无分支算术版Paeth执行PNG Paeth行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片(与cur等长), bpp 每像素字节数
+func simdPNGUnfilterPaethGeneric(cur, prev []byte, bpp int) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	_ = prev[n-1]
+	head := min(bpp, n)
+	for i := range head {
+		cur[i] += prev[i]
+	}
+	for i := bpp; i < n; i++ {
+		cur[i] += paethPredictorBranchless(cur[i-bpp], prev[i], prev[i-bpp])
 	}
 }
 

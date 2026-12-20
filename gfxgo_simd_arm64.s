@@ -34,6 +34,26 @@ DATA simdAlphaBcastByte<>+0(SB)/8, $0x0707070703030303
 DATA simdAlphaBcastByte<>+8(SB)/8, $0x0f0f0f0f0b0b0b0b
 GLOBL simdAlphaBcastByte<>(SB), RODATA|NOPTR, $16
 
+DATA simdSub4Shl4<>+0(SB)/8, $0x03020100ffffffff
+DATA simdSub4Shl4<>+8(SB)/8, $0x0b0a090807060504
+GLOBL simdSub4Shl4<>(SB), RODATA|NOPTR, $16
+
+DATA simdSub4Shl8<>+0(SB)/8, $0xffffffffffffffff
+DATA simdSub4Shl8<>+8(SB)/8, $0x0706050403020100
+GLOBL simdSub4Shl8<>(SB), RODATA|NOPTR, $16
+
+DATA simdSub3Shl3<>+0(SB)/8, $0x0403020100ffffff
+DATA simdSub3Shl3<>+8(SB)/8, $0xff0b0a0908070605
+GLOBL simdSub3Shl3<>(SB), RODATA|NOPTR, $16
+
+DATA simdSub3Shl6<>+0(SB)/8, $0x0100ffffffffffff
+DATA simdSub3Shl6<>+8(SB)/8, $0xff08070605040302
+GLOBL simdSub3Shl6<>(SB), RODATA|NOPTR, $16
+
+DATA simdSub3BcastN<>+0(SB)/8, $0x0a090b0a090b0a09
+DATA simdSub3BcastN<>+8(SB)/8, $0xffffffff0b0a090b
+GLOBL simdSub3BcastN<>(SB), RODATA|NOPTR, $16
+
 TEXT ·adler32NEON(SB), NOSPLIT, $0-28
 	MOVWU s1+0(FP), R0
 	MOVWU s2+4(FP), R1
@@ -2227,4 +2247,317 @@ lgrad_neon_loop4:
 	SUB $4, R4
 	CBNZ R4, lgrad_neon_loop4
 lgrad_neon_done:
+	RET
+
+TEXT ·pngUnfilterUpNEON(SB), NOSPLIT, $0-24
+	MOVD cur+0(FP), R0
+	MOVD prev+8(FP), R1
+	MOVD n+16(FP), R2
+uup_neon_loop:
+	CMP $16, R2
+	BLT uup_neon_done
+	VLD1 (R0), [V0.B16]
+	VLD1.P 16(R1), [V1.B16]
+	VADD V1.B16, V0.B16, V0.B16
+	VST1.P [V0.B16], 16(R0)
+	SUB $16, R2
+	CBNZ R2, uup_neon_loop
+uup_neon_done:
+	RET
+
+TEXT ·pngUnfilterSub4NEON(SB), NOSPLIT, $0-16
+	MOVD cur+0(FP), R0
+	MOVD n+8(FP), R1
+	MOVD $simdSub4Shl4<>(SB), R2
+	VLD1 (R2), [V10.B16]
+	MOVD $simdSub4Shl8<>(SB), R2
+	VLD1 (R2), [V11.B16]
+	VEOR V2.B16, V2.B16, V2.B16
+usub4_neon_loop:
+	CMP $16, R1
+	BLT usub4_neon_done
+	VLD1 (R0), [V0.B16]
+	VTBL V10.B16, [V0.B16], V1.B16
+	VADD V1.B16, V0.B16, V0.B16
+	VTBL V11.B16, [V0.B16], V1.B16
+	VADD V1.B16, V0.B16, V0.B16
+	VADD V2.B16, V0.B16, V0.B16
+	VST1.P [V0.B16], 16(R0)
+	VDUP V0.S[3], V2.S4
+	SUB $16, R1
+	CBNZ R1, usub4_neon_loop
+usub4_neon_done:
+	RET
+
+TEXT ·pngUnfilterSub3NEON(SB), NOSPLIT, $0-24
+	MOVD cur+0(FP), R0
+	MOVD n+8(FP), R1
+	MOVD $0, R3
+	MOVD $simdSub3Shl3<>(SB), R2
+	VLD1 (R2), [V10.B16]
+	MOVD $simdSub3Shl6<>(SB), R2
+	VLD1 (R2), [V11.B16]
+	MOVD $simdSub3BcastN<>(SB), R2
+	VLD1 (R2), [V12.B16]
+	VEOR V2.B16, V2.B16, V2.B16
+usub3_neon_loop:
+	CMP $16, R1
+	BLT usub3_neon_done
+	VLD1 (R0), [V0.B16]
+	VTBL V10.B16, [V0.B16], V1.B16
+	VADD V1.B16, V0.B16, V0.B16
+	VTBL V11.B16, [V0.B16], V1.B16
+	VADD V1.B16, V0.B16, V0.B16
+	VADD V2.B16, V0.B16, V0.B16
+	VMOV V0.D[0], R4
+	MOVD R4, 0(R0)
+	VMOV V0.S[2], R5
+	MOVW R5, 8(R0)
+	VTBL V12.B16, [V0.B16], V2.B16
+	ADD $12, R0
+	ADD $12, R3
+	SUB $12, R1
+	B usub3_neon_loop
+usub3_neon_done:
+	MOVD R3, ret+16(FP)
+	RET
+
+TEXT ·pngUnfilterAvg4NEON(SB), NOSPLIT, $0-24
+	MOVD cur+0(FP), R0
+	MOVD prev+8(FP), R1
+	MOVD n+16(FP), R2
+	MOVD $255, R3
+	VDUP R3, V15.H8
+	VEOR V0.B16, V0.B16, V0.B16
+uavg4_neon_loop:
+	CMP $4, R2
+	BLT uavg4_neon_done
+	MOVWU (R1), R4
+	MOVWU (R0), R5
+	VMOV R4, V1.S[0]
+	VMOV R5, V2.S[0]
+	VUSHLL $0, V1.B8, V1.H8
+	VUSHLL $0, V2.B8, V2.H8
+	VADD V1.H8, V0.H8, V3.H8
+	VUSHR $1, V3.H8, V3.H8
+	VADD V2.H8, V3.H8, V0.H8
+	VAND V15.B16, V0.B16, V0.B16
+	VXTN V0.H8, V4.B8
+	VMOV V4.S[0], R6
+	MOVW R6, 0(R0)
+	ADD $4, R0
+	ADD $4, R1
+	SUB $4, R2
+	CBNZ R2, uavg4_neon_loop
+uavg4_neon_done:
+	RET
+
+TEXT ·pngUnfilterAvg3NEON(SB), NOSPLIT, $0-32
+	MOVD cur+0(FP), R0
+	MOVD prev+8(FP), R1
+	MOVD n+16(FP), R2
+	MOVD $0, R7
+	MOVD $255, R3
+	VDUP R3, V15.H8
+	VEOR V0.B16, V0.B16, V0.B16
+uavg3_neon_loop:
+	CMP $4, R2
+	BLT uavg3_neon_done
+	MOVWU (R1), R4
+	MOVWU (R0), R5
+	VMOV R4, V1.S[0]
+	VMOV R5, V2.S[0]
+	VUSHLL $0, V1.B8, V1.H8
+	VUSHLL $0, V2.B8, V2.H8
+	VADD V1.H8, V0.H8, V3.H8
+	VUSHR $1, V3.H8, V3.H8
+	VADD V2.H8, V3.H8, V0.H8
+	VAND V15.B16, V0.B16, V0.B16
+	VXTN V0.H8, V4.B8
+	VMOV V4.S[0], R6
+	MOVH R6, 0(R0)
+	LSR $16, R6, R6
+	MOVB R6, 2(R0)
+	ADD $3, R0
+	ADD $3, R1
+	ADD $3, R7
+	SUB $3, R2
+	B uavg3_neon_loop
+uavg3_neon_done:
+	MOVD R7, ret+24(FP)
+	RET
+
+TEXT ·pngUnfilterPaeth4NEON(SB), NOSPLIT, $0-24
+	MOVD cur+0(FP), R0
+	MOVD prev+8(FP), R1
+	MOVD n+16(FP), R2
+	MOVD $255, R3
+	VDUP R3, V15.H8
+	MOVWU (R1), R4
+	MOVWU (R0), R5
+	VMOV R4, V2.S[0]
+	VMOV R5, V0.S[0]
+	VUSHLL $0, V2.B8, V2.H8
+	VUSHLL $0, V0.B8, V0.H8
+	VADD V2.H8, V0.H8, V0.H8
+	VAND V15.B16, V0.B16, V0.B16
+	VXTN V0.H8, V3.B8
+	VMOV V3.S[0], R6
+	MOVW R6, 0(R0)
+	ADD $4, R0
+	ADD $4, R1
+	SUBS $4, R2
+	BLE upaeth4_neon_done
+upaeth4_neon_loop:
+	MOVWU (R1), R4
+	MOVWU (R0), R5
+	VMOV R4, V1.S[0]
+	VMOV R5, V14.S[0]
+	VUSHLL $0, V1.B8, V1.H8
+	VUSHLL $0, V14.B8, V14.H8
+	VSUB V2.H8, V1.H8, V4.H8
+	VSUB V2.H8, V0.H8, V5.H8
+	VADD V5.H8, V4.H8, V6.H8
+	VABS V4.H8, V4.H8
+	VABS V5.H8, V5.H8
+	VABS V6.H8, V6.H8
+	VCMGT V6.H8, V5.H8, V9.H8
+	VAND V9.B16, V6.B16, V7.B16
+	VBIC V9.B16, V5.B16, V8.B16
+	VORR V8.B16, V7.B16, V7.B16
+	VCMGT V7.H8, V4.H8, V8.H8
+	VAND V9.B16, V2.B16, V10.B16
+	VBIC V9.B16, V1.B16, V11.B16
+	VORR V11.B16, V10.B16, V10.B16
+	VAND V8.B16, V10.B16, V11.B16
+	VBIC V8.B16, V0.B16, V12.B16
+	VORR V12.B16, V11.B16, V11.B16
+	VADD V14.H8, V11.H8, V0.H8
+	VAND V15.B16, V0.B16, V0.B16
+	VMOV V1.B16, V2.B16
+	VXTN V0.H8, V3.B8
+	VMOV V3.S[0], R6
+	MOVW R6, 0(R0)
+	ADD $4, R0
+	ADD $4, R1
+	SUB $4, R2
+	CBNZ R2, upaeth4_neon_loop
+upaeth4_neon_done:
+	RET
+
+TEXT ·pngUnfilterPaeth3NEON(SB), NOSPLIT, $0-32
+	MOVD cur+0(FP), R0
+	MOVD prev+8(FP), R1
+	MOVD n+16(FP), R2
+	MOVD $0, R7
+	MOVD $255, R3
+	VDUP R3, V15.H8
+	MOVWU (R1), R4
+	MOVWU (R0), R5
+	VMOV R4, V2.S[0]
+	VMOV R5, V0.S[0]
+	VUSHLL $0, V2.B8, V2.H8
+	VUSHLL $0, V0.B8, V0.H8
+	VADD V2.H8, V0.H8, V0.H8
+	VAND V15.B16, V0.B16, V0.B16
+	VXTN V0.H8, V3.B8
+	VMOV V3.S[0], R6
+	MOVH R6, 0(R0)
+	LSR $16, R6, R6
+	MOVB R6, 2(R0)
+	ADD $3, R0
+	ADD $3, R1
+	ADD $3, R7
+	SUB $3, R2
+upaeth3_neon_loop:
+	CMP $4, R2
+	BLT upaeth3_neon_done
+	MOVWU (R1), R4
+	MOVWU (R0), R5
+	VMOV R4, V1.S[0]
+	VMOV R5, V14.S[0]
+	VUSHLL $0, V1.B8, V1.H8
+	VUSHLL $0, V14.B8, V14.H8
+	VSUB V2.H8, V1.H8, V4.H8
+	VSUB V2.H8, V0.H8, V5.H8
+	VADD V5.H8, V4.H8, V6.H8
+	VABS V4.H8, V4.H8
+	VABS V5.H8, V5.H8
+	VABS V6.H8, V6.H8
+	VCMGT V6.H8, V5.H8, V9.H8
+	VAND V9.B16, V6.B16, V7.B16
+	VBIC V9.B16, V5.B16, V8.B16
+	VORR V8.B16, V7.B16, V7.B16
+	VCMGT V7.H8, V4.H8, V8.H8
+	VAND V9.B16, V2.B16, V10.B16
+	VBIC V9.B16, V1.B16, V11.B16
+	VORR V11.B16, V10.B16, V10.B16
+	VAND V8.B16, V10.B16, V11.B16
+	VBIC V8.B16, V0.B16, V12.B16
+	VORR V12.B16, V11.B16, V11.B16
+	VADD V14.H8, V11.H8, V0.H8
+	VAND V15.B16, V0.B16, V0.B16
+	VMOV V1.B16, V2.B16
+	VXTN V0.H8, V3.B8
+	VMOV V3.S[0], R6
+	MOVH R6, 0(R0)
+	LSR $16, R6, R6
+	MOVB R6, 2(R0)
+	ADD $3, R0
+	ADD $3, R1
+	ADD $3, R7
+	SUB $3, R2
+	B upaeth3_neon_loop
+upaeth3_neon_done:
+	MOVD R7, ret+24(FP)
+	RET
+
+TEXT ·flateMatchLenNEON(SB), NOSPLIT, $0-32
+	MOVD a+0(FP), R0
+	MOVD b+8(FP), R1
+	MOVD maxLen+16(FP), R2
+	MOVD $0, R3
+fml_neon_loop16:
+	CMP $16, R2
+	BLT fml_neon_loop8
+	VLD1.P 16(R0), [V0.B16]
+	VLD1.P 16(R1), [V1.B16]
+	VEOR V1.B16, V0.B16, V0.B16
+	VMOV V0.D[0], R4
+	CBNZ R4, fml_neon_found8
+	VMOV V0.D[1], R4
+	CBNZ R4, fml_neon_found16hi
+	ADD $16, R3
+	SUB $16, R2
+	B fml_neon_loop16
+fml_neon_found16hi:
+	ADD $8, R3
+fml_neon_found8:
+	RBIT R4, R4
+	CLZ R4, R4
+	LSR $3, R4, R4
+	ADD R4, R3, R3
+	MOVD R3, ret+24(FP)
+	RET
+fml_neon_loop8:
+	CMP $8, R2
+	BLT fml_neon_tail1
+	MOVD.P 8(R0), R4
+	MOVD.P 8(R1), R5
+	EOR R5, R4, R4
+	CBNZ R4, fml_neon_found8
+	ADD $8, R3
+	SUB $8, R2
+	B fml_neon_loop8
+fml_neon_tail1:
+	CBZ R2, fml_neon_done
+	MOVBU.P 1(R0), R4
+	MOVBU.P 1(R1), R5
+	CMP R5, R4
+	BNE fml_neon_done
+	ADD $1, R3
+	SUB $1, R2
+	B fml_neon_tail1
+fml_neon_done:
+	MOVD R3, ret+24(FP)
 	RET

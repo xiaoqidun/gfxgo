@@ -109,57 +109,78 @@ type glyphRunSpan struct {
 	end   int
 }
 
-// Scene 表示不可变、并发只读安全的SoA紧凑二维显示列表（Display List），面向多核CPU与GPU复用
-type Scene struct {
-	id         uint64
-	bounds     Rect
-	ops        []sceneOp
-	opIndex    []int
-	matrices   []Matrix
-	paths      []Path
-	paints     []Paint
-	strokes    []StrokeStyle
-	surfaces   []*Surface
-	layers     []LayerSpec
-	tags       []Tag
-	subScenes  []*Scene
-	glyphItems []GlyphItem
-	glyphRuns  []GlyphRun
-	fills      []fillCmd
-	strokeOps  []strokeCmd
-	images     []imageCmd
-	subCmds    []subSceneCmd
-	layerCmds  []layerCmd
-	glyphCmds  []glyphRunCmd
+// pathArenaSpan 记录PathBuilder直录路径在扁平Arena中的索引与切片起止区间
+type pathArenaSpan struct {
+	pathIdx  int
+	arenaIdx int
+	vStart   int
+	vEnd     int
+	pStart   int
+	pEnd     int
+	wStart   int
+	wEnd     int
 }
 
-// Recorder 录制二维绘图命令并冻结为不可变Scene，零值可用且支持变换栈、图层栈、扁平字形Arena与Reset复用
+// Scene 表示不可变、并发只读安全的SoA紧凑二维显示列表（Display List），面向多核CPU与GPU复用
+type Scene struct {
+	id          uint64
+	bounds      Rect
+	ops         []sceneOp
+	opIndex     []int
+	matrices    []Matrix
+	paths       []Path
+	pathArena   []pathData
+	pathVerbs   []Verb
+	pathPoints  []Point
+	pathWeights []float64
+	paints      []Paint
+	strokes     []StrokeStyle
+	surfaces    []*Surface
+	layers      []LayerSpec
+	tags        []Tag
+	subScenes   []*Scene
+	glyphItems  []GlyphItem
+	glyphRuns   []GlyphRun
+	fills       []fillCmd
+	strokeOps   []strokeCmd
+	images      []imageCmd
+	subCmds     []subSceneCmd
+	layerCmds   []layerCmd
+	glyphCmds   []glyphRunCmd
+}
+
+// Recorder 录制二维绘图命令并冻结为不可变Scene，零值可用且支持变换栈、图层栈、扁平路径与字形Arena及Reset复用
 type Recorder struct {
-	matStack   []Matrix
-	curMat     Matrix
-	layerDepth int
-	tagDepth   int
-	ops        []sceneOp
-	opIndex    []int
-	matrices   []Matrix
-	paths      []Path
-	paints     []Paint
-	strokes    []StrokeStyle
-	surfaces   []*Surface
-	layers     []LayerSpec
-	tags       []Tag
-	subScenes  []*Scene
-	glyphItems []GlyphItem
-	glyphSpans []glyphRunSpan
-	glyphRuns  []GlyphRun
-	fills      []fillCmd
-	strokeOps  []strokeCmd
-	images     []imageCmd
-	subCmds    []subSceneCmd
-	layerCmds  []layerCmd
-	glyphCmds  []glyphRunCmd
-	bounds     Rect
-	hasBounds  bool
+	matStack    []Matrix
+	curMat      Matrix
+	layerDepth  int
+	tagDepth    int
+	ops         []sceneOp
+	opIndex     []int
+	matrices    []Matrix
+	paths       []Path
+	pathArena   []pathData
+	pathVerbs   []Verb
+	pathPoints  []Point
+	pathWeights []float64
+	pathSpans   []pathArenaSpan
+	paints      []Paint
+	strokes     []StrokeStyle
+	surfaces    []*Surface
+	layers      []LayerSpec
+	tags        []Tag
+	subScenes   []*Scene
+	glyphItems  []GlyphItem
+	glyphSpans  []glyphRunSpan
+	glyphRuns   []GlyphRun
+	fills       []fillCmd
+	strokeOps   []strokeCmd
+	images      []imageCmd
+	subCmds     []subSceneCmd
+	layerCmds   []layerCmd
+	glyphCmds   []glyphRunCmd
+	bounds      Rect
+	hasBounds   bool
 }
 
 // NewRecorder 创建单位矩阵初始化的场景录制器
@@ -179,6 +200,12 @@ func (r *Recorder) Reset() {
 	r.matrices = r.matrices[:0]
 	clear(r.paths)
 	r.paths = r.paths[:0]
+	clear(r.pathArena)
+	r.pathArena = r.pathArena[:0]
+	r.pathVerbs = r.pathVerbs[:0]
+	r.pathPoints = r.pathPoints[:0]
+	r.pathWeights = r.pathWeights[:0]
+	r.pathSpans = r.pathSpans[:0]
 	clear(r.paints)
 	r.paints = r.paints[:0]
 	clear(r.strokes)
@@ -244,15 +271,17 @@ func (r *Recorder) Fill(path Path, rule FillRule, paint Paint) {
 	if path.Empty() {
 		return
 	}
-	cur := r.curMatrix()
-	mi := r.addMatrix(cur)
-	pi := r.addPath(path)
-	pni := r.addPaint(paint)
-	idx := len(r.fills)
-	r.fills = append(r.fills, fillCmd{pathIdx: pi, paintIdx: pni, matIdx: mi, rule: rule})
-	r.ops = append(r.ops, opFill)
-	r.opIndex = append(r.opIndex, idx)
-	r.unionBounds(path.Bounds().Transform(cur))
+	r.recordFill(r.addPath(path), path.Bounds(), rule, paint)
+}
+
+// FillBuilder 将PathBuilder中的路径数据扁平追加至内部Arena并录制填充指令，跳过单路径Build堆分配且隔离外部复用
+// 入参: b 路径构造器, rule 填充规则, paint 着色器
+func (r *Recorder) FillBuilder(b *PathBuilder, rule FillRule, paint Paint) {
+	if b == nil || len(b.verbs) == 0 {
+		return
+	}
+	pi, bounds := r.addPathBuilder(b)
+	r.recordFill(pi, bounds, rule, paint)
 }
 
 // Stroke 录制一条矢量路径描边指令
@@ -261,10 +290,38 @@ func (r *Recorder) Stroke(path Path, style StrokeStyle, paint Paint) {
 	if path.Empty() {
 		return
 	}
+	r.recordStroke(r.addPath(path), path.Bounds(), style, paint)
+}
+
+// StrokeBuilder 将PathBuilder中的路径数据扁平追加至内部Arena并录制描边指令，跳过单路径Build堆分配且隔离外部复用
+// 入参: b 路径构造器, style 描边样式, paint 着色器
+func (r *Recorder) StrokeBuilder(b *PathBuilder, style StrokeStyle, paint Paint) {
+	if b == nil || len(b.verbs) == 0 {
+		return
+	}
+	pi, bounds := r.addPathBuilder(b)
+	r.recordStroke(pi, bounds, style, paint)
+}
+
+// recordFill 录制已完成路径入池的填充指令并更新场景包围盒
+// 入参: pi 路径索引, bounds 路径包围盒, rule 填充规则, paint 着色器
+func (r *Recorder) recordFill(pi int, bounds Rect, rule FillRule, paint Paint) {
+	cur := r.curMatrix()
+	mi := r.addMatrix(cur)
+	pni := r.addPaint(paint)
+	idx := len(r.fills)
+	r.fills = append(r.fills, fillCmd{pathIdx: pi, paintIdx: pni, matIdx: mi, rule: rule})
+	r.ops = append(r.ops, opFill)
+	r.opIndex = append(r.opIndex, idx)
+	r.unionBounds(bounds.Transform(cur))
+}
+
+// recordStroke 录制已完成路径入池的描边指令并更新场景保守包围盒
+// 入参: pi 路径索引, bounds 路径包围盒, style 描边样式, paint 着色器
+func (r *Recorder) recordStroke(pi int, bounds Rect, style StrokeStyle, paint Paint) {
 	cur := r.curMatrix()
 	cloned := cloneStrokeStyle(style)
 	mi := r.addMatrix(cur)
-	pi := r.addPath(path)
 	si := len(r.strokes)
 	r.strokes = append(r.strokes, cloned)
 	pni := r.addPaint(paint)
@@ -280,7 +337,7 @@ func (r *Recorder) Stroke(path Path, style StrokeStyle, paint Paint) {
 	if !cloned.PenMatrix.IsZero() && !cloned.PenMatrix.IsIdentity() {
 		pad *= max(cloned.PenMatrix.MaxScale(), 1)
 	}
-	r.unionBounds(path.Bounds().Expand(pad, pad).Transform(cur))
+	r.unionBounds(bounds.Expand(pad, pad).Transform(cur))
 }
 
 // DrawImage 录制一条像素表面绘制指令
@@ -464,36 +521,50 @@ func (r *Recorder) Finish() *Scene {
 	for r.tagDepth > 0 {
 		r.PopTag()
 	}
+	for _, sp := range r.pathSpans {
+		pd := &r.pathArena[sp.arenaIdx]
+		pd.verbs = r.pathVerbs[sp.vStart:sp.vEnd:sp.vEnd]
+		pd.points = r.pathPoints[sp.pStart:sp.pEnd:sp.pEnd]
+		if sp.wEnd > sp.wStart {
+			pd.weights = r.pathWeights[sp.wStart:sp.wEnd:sp.wEnd]
+		}
+		r.paths[sp.pathIdx] = Path{data: pd}
+	}
 	for i, sp := range r.glyphSpans {
 		if sp.start >= 0 {
 			r.glyphRuns[i].Glyphs = r.glyphItems[sp.start:sp.end:sp.end]
 		}
 	}
 	s := &Scene{
-		id:         allocResourceID(),
-		bounds:     r.bounds,
-		ops:        r.ops,
-		opIndex:    r.opIndex,
-		matrices:   r.matrices,
-		paths:      r.paths,
-		paints:     r.paints,
-		strokes:    r.strokes,
-		surfaces:   r.surfaces,
-		layers:     r.layers,
-		tags:       r.tags,
-		subScenes:  r.subScenes,
-		glyphItems: r.glyphItems,
-		glyphRuns:  r.glyphRuns,
-		fills:      r.fills,
-		strokeOps:  r.strokeOps,
-		images:     r.images,
-		subCmds:    r.subCmds,
-		layerCmds:  r.layerCmds,
-		glyphCmds:  r.glyphCmds,
+		id:          allocResourceID(),
+		bounds:      r.bounds,
+		ops:         r.ops,
+		opIndex:     r.opIndex,
+		matrices:    r.matrices,
+		paths:       r.paths,
+		pathArena:   r.pathArena,
+		pathVerbs:   r.pathVerbs,
+		pathPoints:  r.pathPoints,
+		pathWeights: r.pathWeights,
+		paints:      r.paints,
+		strokes:     r.strokes,
+		surfaces:    r.surfaces,
+		layers:      r.layers,
+		tags:        r.tags,
+		subScenes:   r.subScenes,
+		glyphItems:  r.glyphItems,
+		glyphRuns:   r.glyphRuns,
+		fills:       r.fills,
+		strokeOps:   r.strokeOps,
+		images:      r.images,
+		subCmds:     r.subCmds,
+		layerCmds:   r.layerCmds,
+		glyphCmds:   r.glyphCmds,
 	}
 	matStack := r.matStack[:0]
 	glyphSpans := r.glyphSpans[:0]
-	*r = Recorder{curMat: Identity(), matStack: matStack, glyphSpans: glyphSpans}
+	pathSpans := r.pathSpans[:0]
+	*r = Recorder{curMat: Identity(), matStack: matStack, glyphSpans: glyphSpans, pathSpans: pathSpans}
 	return s
 }
 
@@ -623,6 +694,49 @@ func (r *Recorder) addMatrix(m Matrix) int {
 func (r *Recorder) addPath(p Path) int {
 	r.paths = append(r.paths, p)
 	return len(r.paths) - 1
+}
+
+// addPathBuilder 将PathBuilder的verbs、points与weights扁平拷入录制器Arena并计算包围盒，延迟至Finish绑定稳定切片视图
+// 入参: b 路径构造器
+// 返回: int 路径索引, Rect 路径精确包围盒
+func (r *Recorder) addPathBuilder(b *PathBuilder) (int, Rect) {
+	v0 := len(r.pathVerbs)
+	r.pathVerbs = append(r.pathVerbs, b.verbs...)
+	v1 := len(r.pathVerbs)
+	p0 := len(r.pathPoints)
+	r.pathPoints = append(r.pathPoints, b.points...)
+	p1 := len(r.pathPoints)
+	w0 := len(r.pathWeights)
+	if len(b.weights) > 0 {
+		r.pathWeights = append(r.pathWeights, b.weights...)
+	}
+	w1 := len(r.pathWeights)
+	pd := pathData{
+		id:      allocResourceID(),
+		verbs:   r.pathVerbs[v0:v1:v1],
+		points:  r.pathPoints[p0:p1:p1],
+		weights: r.pathWeights[w0:w1:w1],
+	}
+	bounds := computePathBounds(&pd)
+	pd.bounds = bounds
+	pd.verbs = nil
+	pd.points = nil
+	pd.weights = nil
+	ai := len(r.pathArena)
+	r.pathArena = append(r.pathArena, pd)
+	pi := len(r.paths)
+	r.paths = append(r.paths, Path{})
+	r.pathSpans = append(r.pathSpans, pathArenaSpan{
+		pathIdx:  pi,
+		arenaIdx: ai,
+		vStart:   v0,
+		vEnd:     v1,
+		pStart:   p0,
+		pEnd:     p1,
+		wStart:   w0,
+		wEnd:     w1,
+	})
+	return pi, bounds
 }
 
 // addPaint 快照复制着色器可变引用后追加并返回索引，PaintSolid相邻同色直接复用

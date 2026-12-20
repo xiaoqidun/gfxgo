@@ -754,13 +754,14 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		go func() {
 			defer close(consumerDone)
 			first := true
+			stitch := pngBitStitcher{dst: iw}
 			for ch := range ordered {
 				res := <-ch
 				if writeErr == nil {
 					if res.err != nil {
 						writeErr = res.err
 						cancel()
-					} else if _, err := iw.Write(res.state.buf.Bytes()); err != nil {
+					} else if err := stitch.append(res.state.buf.Bytes(), res.state.tailByte, res.state.tailBits, res.state.usedStored); err != nil {
 						writeErr = err
 						cancel()
 					} else if first {
@@ -772,6 +773,11 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 				}
 				pngOpts.Encoder.release(res.state)
 				<-inflightSem
+			}
+			if writeErr == nil {
+				if err := stitch.finish(); err != nil {
+					writeErr = err
+				}
 			}
 		}()
 		return nil

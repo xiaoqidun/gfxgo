@@ -115,15 +115,28 @@ type PNGEncoder struct {
 	slots []*pngStripeState
 }
 
-// pngStripeState 保存单个PNG条带编码所需的压缩器、批输出、扫描行、预设窗口与5路滤波器候选缓冲
+// pngStripeState 保存单个PNG条带编码所需的压缩器、批输出、扫描行、预设窗口、5路滤波器候选缓冲与位流拼接尾状态
 type pngStripeState struct {
-	fw     *pngFlateWriter
-	buf    bytes.Buffer
-	batch  []byte
-	raw    []byte
-	prev   []byte
-	preset []byte
-	cand   [5][]byte
+	fw         *pngFlateWriter
+	buf        bytes.Buffer
+	batch      []byte
+	raw        []byte
+	prev       []byte
+	preset     []byte
+	cand       [5][]byte
+	lastFilter int8
+	tailByte   byte
+	tailBits   uint
+	usedStored bool
+}
+
+// pngBitStitcher 将多条带独立编码的RFC 1951比特流按精确比特偏移无Z_SYNC_FLUSH拼接写入目标流
+type pngBitStitcher struct {
+	dst io.Writer
+	acc uint64
+	nb  uint
+	buf [pngFlateBitBufSize]byte
+	n   int
 }
 
 // pngIDATWriter 以256KB固定缓冲流式写出标准RFC 2083多IDAT数据块
@@ -374,6 +387,7 @@ func (e *PNGStreamEncoder) WritePackedRows(ctx context.Context, src []byte, stri
 				e.err = err
 				return err
 			}
+			st.lastFilter = 2
 			e.adler = pngAdler32UpdateZeroUpRow(e.adler, e.rowLen)
 			e.writtenY++
 			continue
@@ -494,6 +508,7 @@ func (e *PNGStreamEncoder) WriteRGBARows(ctx context.Context, pix []byte, stride
 				e.err = err
 				return err
 			}
+			st.lastFilter = 2
 			e.adler = pngAdler32UpdateZeroUpRow(e.adler, e.rowLen)
 			e.writtenY++
 			continue
@@ -551,6 +566,67 @@ func (e *PNGStreamEncoder) Close() error {
 	iend := [12]byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
 	_, err := e.dst.Write(iend[:])
 	return err
+}
+
+// UnfilterPNGRow 按RFC 2083第6节对单行PNG滤波数据执行原地无损逆滤波还原（prev为nil表示首行）
+// 入参: filter 滤镜类型(0=None,1=Sub,2=Up,3=Average,4=Paeth), cur 当前行切片(原地还原), prev 上一行原始像素切片(首行可为nil), bpp 每像素字节数
+func UnfilterPNGRow(filter byte, cur, prev []byte, bpp int) {
+	n := len(cur)
+	if n == 0 || bpp <= 0 {
+		return
+	}
+	switch filter {
+	case 0:
+		return
+	case 1:
+		if n <= bpp {
+			return
+		}
+		simdPNGUnfilterSub(cur, bpp)
+	case 2:
+		if len(prev) == 0 {
+			return
+		}
+		m := min(n, len(prev))
+		simdPNGUnfilterUp(cur[:m], prev[:m])
+	case 3:
+		if len(prev) == 0 {
+			for i := bpp; i < n; i++ {
+				cur[i] += cur[i-bpp] >> 1
+			}
+			return
+		}
+		if len(prev) >= n {
+			simdPNGUnfilterAvg(cur, prev[:n], bpp)
+			return
+		}
+		simdPNGUnfilterAvg(cur[:len(prev)], prev, bpp)
+		for i := max(len(prev), bpp); i < n; i++ {
+			cur[i] += cur[i-bpp] >> 1
+		}
+	case 4:
+		if len(prev) == 0 {
+			if n > bpp {
+				simdPNGUnfilterSub(cur, bpp)
+			}
+			return
+		}
+		if len(prev) >= n {
+			simdPNGUnfilterPaeth(cur, prev[:n], bpp)
+			return
+		}
+		simdPNGUnfilterPaeth(cur[:len(prev)], prev, bpp)
+		for i := len(prev); i < n; i++ {
+			var a, c byte
+			if i >= bpp {
+				a = cur[i-bpp]
+				if i-bpp < len(prev) {
+					c = prev[i-bpp]
+				}
+			}
+			cur[i] += paethPredictorBranchless(a, 0, c)
+		}
+	}
 }
 
 // EncodePNG 按标准RFC 1950/1951/2083无损编码PNG图像
@@ -734,7 +810,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	}
 	filterRow := func(cur, prev []byte, st *pngStripeState) []byte {
 		if level >= 5 {
-			return filterPNGRowBest(cur, prev, bpp, colorType, bitDepth, &st.cand)
+			return filterPNGRowBest(cur, prev, bpp, colorType, bitDepth, &st.cand, &st.lastFilter)
 		}
 		out := st.cand[0][:rowLen+1]
 		filterPNGRowFast(cur, prev, out, bpp, colorType, bitDepth, level)
@@ -825,6 +901,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 						preset = preset[:pos+rowLen+1]
 						preset[pos] = 2
 						clear(preset[pos+1:])
+						st.lastFilter = 2
 					} else {
 						var ps []byte
 						if hasP {
@@ -852,6 +929,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 						preset = preset[:pos+rowLen+1]
 						preset[pos] = 2
 						clear(preset[pos+1:])
+						st.lastFilter = 2
 					} else {
 						packRowAt(wRaw, y)
 						var ps []byte
@@ -988,6 +1066,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 					if err := st.fw.writeZeroUpRow(rowLen); err != nil {
 						return st, 0, 0, err
 					}
+					st.lastFilter = 2
 					adler = pngAdler32UpdateZeroUpRow(adler, rowLen)
 					rawBytes += int64(rowLen + 1)
 					prevSrc = curSrc
@@ -1035,6 +1114,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 					if err := st.fw.writeZeroUpRow(rowLen); err != nil {
 						return st, 0, 0, err
 					}
+					st.lastFilter = 2
 					adler = pngAdler32UpdateZeroUpRow(adler, rowLen)
 					rawBytes += int64(rowLen + 1)
 					prevSrc = curSrc
@@ -1063,14 +1143,18 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		if err := flushBatch(); err != nil {
 			return st, 0, 0, err
 		}
-		if isLast {
+		if dst != nil {
 			if err := st.fw.close(); err != nil {
 				return st, 0, 0, err
 			}
 		} else {
-			if err := st.fw.flush(); err != nil {
+			tb, tn, err := st.fw.finishBlock(isLast)
+			if err != nil {
 				return st, 0, 0, err
 			}
+			st.tailByte = tb
+			st.tailBits = tn
+			st.usedStored = st.fw.usedStored
 		}
 		return st, adler, rawBytes, nil
 	}
@@ -1103,6 +1187,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 			}(wi, y0, y1, isLast)
 		}
 		var firstErr error
+		stitch := pngBitStitcher{dst: iw}
 		for wi := range workers {
 			res := <-doneCh[wi]
 			if firstErr != nil {
@@ -1115,7 +1200,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 				enc.release(res.state)
 				continue
 			}
-			if _, err := iw.Write(res.state.buf.Bytes()); err != nil {
+			if err := stitch.append(res.state.buf.Bytes(), res.state.tailByte, res.state.tailBits, res.state.usedStored); err != nil {
 				firstErr = err
 				cancel()
 				enc.release(res.state)
@@ -1127,6 +1212,9 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 				combinedAdler = pngAdler32Combine(combinedAdler, res.adler, res.rawLen)
 			}
 			enc.release(res.state)
+		}
+		if firstErr == nil {
+			firstErr = stitch.finish()
 		}
 		if firstErr != nil {
 			return firstErr
@@ -1322,6 +1410,10 @@ func (e *PNGEncoder) acquire(level int, dst io.Writer) *pngStripeState {
 	st.buf.Reset()
 	st.batch = st.batch[:0]
 	st.preset = st.preset[:0]
+	st.lastFilter = -1
+	st.tailByte = 0
+	st.tailBits = 0
+	st.usedStored = false
 	if dst == nil {
 		dst = &st.buf
 	}
@@ -1604,7 +1696,7 @@ func (e *PNGStreamEncoder) emitPackedRow(raw, prev []byte) error {
 	}
 	var filtered []byte
 	if e.level >= 5 {
-		filtered = filterPNGRowBest(raw, pSlice, e.bpp, e.colorType, e.bitDepth, &st.cand)
+		filtered = filterPNGRowBest(raw, pSlice, e.bpp, e.colorType, e.bitDepth, &st.cand, &st.lastFilter)
 	} else {
 		filtered = st.cand[0][:e.rowLen+1]
 		filterPNGRowFast(raw, pSlice, filtered, e.bpp, e.colorType, e.bitDepth, e.level)
@@ -2512,7 +2604,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 	st.ensureWorkBuffers(rowLen, level, true)
 	filterRow := func(cur, prev []byte) []byte {
 		if level >= 5 {
-			return filterPNGRowBest(cur, prev, bpp, colorType, bitDepth, &st.cand)
+			return filterPNGRowBest(cur, prev, bpp, colorType, bitDepth, &st.cand, &st.lastFilter)
 		}
 		out := st.cand[0][:rowLen+1]
 		filterPNGRowFast(cur, prev, out, bpp, colorType, bitDepth, level)
@@ -2554,6 +2646,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 				preset = preset[:pos+rowLen+1]
 				preset[pos] = 2
 				clear(preset[pos+1:])
+				st.lastFilter = 2
 			} else {
 				packPNGRow(wRaw, cSrc, colorType, bitDepth, premul, scan)
 				var ps []byte
@@ -2617,6 +2710,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 				}
 				return st, 0, 0, err
 			}
+			st.lastFilter = 2
 			adler = pngAdler32UpdateZeroUpRow(adler, rowLen)
 			rawBytes += int64(rowLen + 1)
 			prevRow = curSrc
@@ -2656,15 +2750,13 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 		}
 		close(outTailCh)
 	}
-	if isLast {
-		if err := st.fw.close(); err != nil {
-			return st, 0, 0, err
-		}
-	} else {
-		if err := st.fw.flush(); err != nil {
-			return st, 0, 0, err
-		}
+	tb, tn, err := st.fw.finishBlock(isLast)
+	if err != nil {
+		return st, 0, 0, err
 	}
+	st.tailByte = tb
+	st.tailBits = tn
+	st.usedStored = st.fw.usedStored
 	return st, adler, rawBytes, nil
 }
 
@@ -2746,6 +2838,7 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 					if err := st.fw.writeZeroUpRow(rowLen); err != nil {
 						return err
 					}
+					st.lastFilter = 2
 					adler = pngAdler32UpdateZeroUpRow(adler, rowLen)
 					prevRow = curSrc
 					continue
@@ -2762,7 +2855,7 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 				}
 				var filtered []byte
 				if level >= 5 {
-					filtered = filterPNGRowBest(raw, pSlice, bpp, colorType, bitDepth, &st.cand)
+					filtered = filterPNGRowBest(raw, pSlice, bpp, colorType, bitDepth, &st.cand, &st.lastFilter)
 				} else {
 					filtered = st.cand[0][:rowLen+1]
 					filterPNGRowFast(raw, pSlice, filtered, bpp, colorType, bitDepth, level)
@@ -2857,12 +2950,13 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 	}
 	var combinedAdler uint32
 	var writeErr error
+	stitch := pngBitStitcher{dst: iw}
 	for i := range results {
 		res := &results[i]
 		if writeErr == nil {
 			if res.err != nil {
 				writeErr = res.err
-			} else if _, err := iw.Write(res.state.buf.Bytes()); err != nil {
+			} else if err := stitch.append(res.state.buf.Bytes(), res.state.tailByte, res.state.tailBits, res.state.usedStored); err != nil {
 				writeErr = err
 			} else if i == 0 {
 				combinedAdler = res.adler
@@ -2871,6 +2965,9 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 			}
 		}
 		pngOpts.Encoder.release(res.state)
+	}
+	if writeErr == nil {
+		writeErr = stitch.finish()
 	}
 	if writeErr != nil {
 		return writeErr
@@ -2888,12 +2985,141 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 	return err
 }
 
-// filterPNGRowBest 评估5种RFC 2083行滤波器，Indexed与低位深强制FilterNone，其余使用低SAD早停、Paeth滞后阈值与AVX2/NEON加速选优
-// 入参: cur 当前行, prev 上一行（首行为nil）, bpp 每像素字节数, colorType 颜色类型, bitDepth 位深, cand 5路复用候选缓冲
+// flush 将位流拼接缓冲内累积字节写出到底层io.Writer
+// 返回: error 写入错误
+func (s *pngBitStitcher) flush() error {
+	if s.n == 0 {
+		return nil
+	}
+	_, err := s.dst.Write(s.buf[:s.n])
+	s.n = 0
+	return err
+}
+
+// alignForStored 仅在后续条带包含Stored块且当前非字节对齐时写入标准空Stored同步块以归零位偏移
+// 返回: error 写入错误
+func (s *pngBitStitcher) alignForStored() error {
+	if s.nb == 0 {
+		return nil
+	}
+	if s.n+8 > len(s.buf) {
+		if err := s.flush(); err != nil {
+			return err
+		}
+	}
+	s.nb += 3
+	if s.nb >= 8 {
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc >>= 8
+		s.nb -= 8
+	}
+	if s.nb > 0 {
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc = 0
+		s.nb = 0
+	}
+	s.buf[s.n] = 0x00
+	s.buf[s.n+1] = 0x00
+	s.buf[s.n+2] = 0xFF
+	s.buf[s.n+3] = 0xFF
+	s.n += 4
+	return nil
+}
+
+// append 按64-bit移位快路将单个条带的完整字节与尾部残留比特无Z_SYNC_FLUSH拼接写入位流
+// 入参: data 条带已编码整字节切片, tailByte 尾部低位残留比特, tailBits 尾部有效比特数(0..7), usedStored 该条带是否含Stored块
+// 返回: error 写入错误
+func (s *pngBitStitcher) append(data []byte, tailByte byte, tailBits uint, usedStored bool) error {
+	if usedStored && s.nb > 0 {
+		if err := s.alignForStored(); err != nil {
+			return err
+		}
+	}
+	if s.nb == 0 {
+		if len(data) > 0 {
+			if s.n > 0 {
+				if err := s.flush(); err != nil {
+					return err
+				}
+			}
+			if _, err := s.dst.Write(data); err != nil {
+				return err
+			}
+		}
+		if tailBits > 0 {
+			s.acc = uint64(tailByte) & ((uint64(1) << tailBits) - 1)
+			s.nb = tailBits
+		}
+		return nil
+	}
+	shift := s.nb
+	rshift := 64 - shift
+	i := 0
+	lim := len(data)
+	for i+8 <= lim {
+		if s.n+16 > len(s.buf) {
+			if err := s.flush(); err != nil {
+				return err
+			}
+		}
+		v := binary.LittleEndian.Uint64(data[i:])
+		binary.LittleEndian.PutUint64(s.buf[s.n:], s.acc|(v<<shift))
+		s.n += 8
+		s.acc = v >> rshift
+		i += 8
+	}
+	if s.n+16 > len(s.buf) {
+		if err := s.flush(); err != nil {
+			return err
+		}
+	}
+	for ; i < lim; i++ {
+		s.acc |= uint64(data[i]) << shift
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc >>= 8
+	}
+	if tailBits > 0 {
+		s.acc |= (uint64(tailByte) & ((uint64(1) << tailBits) - 1)) << s.nb
+		s.nb += tailBits
+		if s.nb >= 8 {
+			s.buf[s.n] = byte(s.acc)
+			s.n++
+			s.acc >>= 8
+			s.nb -= 8
+		}
+	}
+	return nil
+}
+
+// finish 补零写出最后残留比特并刷出全部缓冲字节至底层io.Writer
+// 返回: error 写入错误
+func (s *pngBitStitcher) finish() error {
+	if s.nb > 0 {
+		if s.n+1 > len(s.buf) {
+			if err := s.flush(); err != nil {
+				return err
+			}
+		}
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc = 0
+		s.nb = 0
+	}
+	return s.flush()
+}
+
+// filterPNGRowBest 评估5种RFC 2083行滤波器，Indexed与低位深强制FilterNone，其余保持快滤镜优先剪枝顺序并施加6.25%行间滤镜滞后与AVX2/NEON加速选优
+// 入参: cur 当前行, prev 上一行（首行为nil）, bpp 每像素字节数, colorType 颜色类型, bitDepth 位深, cand 5路复用候选缓冲, lastFilter 上一行滤镜状态指针(可nil)
 // 返回: []byte 带1字节滤镜类型头的最佳滤波行切片
-func filterPNGRowBest(cur, prev []byte, bpp int, colorType, bitDepth byte, cand *[5][]byte) []byte {
+func filterPNGRowBest(cur, prev []byte, bpp int, colorType, bitDepth byte, cand *[5][]byte, lastFilter *int8) []byte {
 	n := len(cur)
 	if colorType == 3 || bitDepth < 8 {
+		if lastFilter != nil {
+			*lastFilter = 0
+		}
 		outNone := cand[0][:n+1]
 		outNone[0] = 0
 		copy(outNone[1:], cur)
@@ -2902,47 +3128,45 @@ func filterPNGRowBest(cur, prev []byte, bpp int, colorType, bitDepth byte, cand 
 	if prev == nil {
 		bestSAD := simdPNGRowNoneSAD(cur, ^uint32(0))
 		bestIdx := 0
-		if bestSAD <= uint32(n>>2) {
-			outNone := cand[0][:n+1]
-			outNone[0] = 0
-			copy(outNone[1:], cur)
-			return outNone
-		}
-		outSub := cand[1][:n+1]
-		outSub[0] = 1
-		dstSub := outSub[1:]
-		var sadSub uint32
-		for i := range bpp {
-			d := cur[i]
-			dstSub[i] = d
-			sadSub += uint32(paethAbs(int32(int8(d))))
-		}
-		if sadSub < bestSAD && n > bpp {
-			sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], bestSAD-sadSub)
-		}
-		if sadSub < bestSAD {
-			bestSAD = sadSub
-			bestIdx = 1
-			if bestSAD <= uint32(n>>3) {
-				return outSub
+		if bestSAD > uint32(n>>2) {
+			outSub := cand[1][:n+1]
+			outSub[0] = 1
+			dstSub := outSub[1:]
+			var sadSub uint32
+			for i := range bpp {
+				d := cur[i]
+				dstSub[i] = d
+				sadSub += uint32(paethAbs(int32(int8(d))))
+			}
+			if sadSub < bestSAD && n > bpp {
+				sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], bestSAD-sadSub)
+			}
+			if sadSub < bestSAD {
+				bestSAD = sadSub
+				bestIdx = 1
+			}
+			if bestSAD > uint32(n>>3) {
+				outAvg := cand[3][:n+1]
+				outAvg[0] = 3
+				dstAvg := outAvg[1:]
+				var sadAvg uint32
+				for i := range bpp {
+					d := cur[i]
+					dstAvg[i] = d
+					sadAvg += uint32(paethAbs(int32(int8(d))))
+				}
+				for i := bpp; i < n && sadAvg < bestSAD; i++ {
+					d := cur[i] - (cur[i-bpp] >> 1)
+					dstAvg[i] = d
+					sadAvg += uint32(paethAbs(int32(int8(d))))
+				}
+				if sadAvg < bestSAD {
+					bestIdx = 3
+				}
 			}
 		}
-		outAvg := cand[3][:n+1]
-		outAvg[0] = 3
-		dstAvg := outAvg[1:]
-		var sadAvg uint32
-		for i := range bpp {
-			d := cur[i]
-			dstAvg[i] = d
-			sadAvg += uint32(paethAbs(int32(int8(d))))
-		}
-		for i := bpp; i < n && sadAvg < bestSAD; i++ {
-			d := cur[i] - (cur[i-bpp] >> 1)
-			dstAvg[i] = d
-			sadAvg += uint32(paethAbs(int32(int8(d))))
-		}
-		if sadAvg < bestSAD {
-			bestIdx = 3
+		if lastFilter != nil {
+			*lastFilter = int8(bestIdx)
 		}
 		if bestIdx == 0 {
 			outNone := cand[0][:n+1]
@@ -2952,23 +3176,51 @@ func filterPNGRowBest(cur, prev []byte, bpp int, colorType, bitDepth byte, cand 
 		}
 		return cand[bestIdx][:n+1]
 	}
+	pf := -1
+	if lastFilter != nil {
+		pf = int(*lastFilter)
+	}
 	outUp := cand[2][:n+1]
 	outUp[0] = 2
-	bestSAD := simdPNGFilterSubUpSAD(outUp[1:], cur, prev, ^uint32(0))
+	sadUp := simdPNGFilterSubUpSAD(outUp[1:], cur, prev, ^uint32(0))
+	bestScore := sadUp
+	if pf == 2 {
+		bestScore -= bestScore >> 4
+	}
 	bestIdx := 2
 	earlyLow := uint32(n >> 4)
-	if bestSAD <= earlyLow {
+	if sadUp <= earlyLow {
+		if lastFilter != nil {
+			*lastFilter = 2
+		}
 		return outUp
 	}
-	if sadNone := simdPNGRowNoneSAD(cur, bestSAD); sadNone < bestSAD {
-		bestSAD = sadNone
-		bestIdx = 0
-		if bestSAD <= earlyLow {
-			outNone := cand[0][:n+1]
-			outNone[0] = 0
-			copy(outNone[1:], cur)
-			return outNone
+	noneLim := bestScore
+	if pf == 0 {
+		noneLim += (noneLim >> 4) + 1
+	}
+	if sadNone := simdPNGRowNoneSAD(cur, noneLim); sadNone < noneLim {
+		score := sadNone
+		if pf == 0 {
+			score -= score >> 4
 		}
+		if score < bestScore {
+			bestScore = score
+			bestIdx = 0
+			if sadNone <= earlyLow {
+				if lastFilter != nil {
+					*lastFilter = 0
+				}
+				outNone := cand[0][:n+1]
+				outNone[0] = 0
+				copy(outNone[1:], cur)
+				return outNone
+			}
+		}
+	}
+	subLim := bestScore
+	if pf == 1 {
+		subLim += (subLim >> 4) + 1
 	}
 	outSub := cand[1][:n+1]
 	outSub[0] = 1
@@ -2979,15 +3231,28 @@ func filterPNGRowBest(cur, prev []byte, bpp int, colorType, bitDepth byte, cand 
 		dstSub[i] = d
 		sadSub += uint32(paethAbs(int32(int8(d))))
 	}
-	if sadSub < bestSAD && n > bpp {
-		sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], bestSAD-sadSub)
+	if sadSub < subLim && n > bpp {
+		sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], subLim-sadSub)
 	}
-	if sadSub < bestSAD {
-		bestSAD = sadSub
-		bestIdx = 1
-		if bestSAD <= uint32(n>>3) {
-			return outSub
+	if sadSub < subLim {
+		score := sadSub
+		if pf == 1 {
+			score -= score >> 4
 		}
+		if score < bestScore {
+			bestScore = score
+			bestIdx = 1
+			if sadSub <= uint32(n>>3) {
+				if lastFilter != nil {
+					*lastFilter = 1
+				}
+				return outSub
+			}
+		}
+	}
+	avgLim := bestScore
+	if pf == 3 {
+		avgLim += (avgLim >> 4) + 1
 	}
 	outAvg := cand[3][:n+1]
 	outAvg[0] = 3
@@ -2998,17 +3263,29 @@ func filterPNGRowBest(cur, prev []byte, bpp int, colorType, bitDepth byte, cand 
 		dstAvg[i] = d
 		sadAvg += uint32(paethAbs(int32(int8(d))))
 	}
-	if sadAvg < bestSAD && n > bpp {
-		sadAvg += simdPNGFilterAvgSAD(dstAvg[bpp:], cur[bpp:], cur[:n-bpp], prev[bpp:], bestSAD-sadAvg)
+	if sadAvg < avgLim && n > bpp {
+		sadAvg += simdPNGFilterAvgSAD(dstAvg[bpp:], cur[bpp:], cur[:n-bpp], prev[bpp:], avgLim-sadAvg)
 	}
-	if sadAvg < bestSAD {
-		bestSAD = sadAvg
-		bestIdx = 3
-		if bestSAD == 0 {
-			return outAvg
+	if sadAvg < avgLim {
+		score := sadAvg
+		if pf == 3 {
+			score -= score >> 4
+		}
+		if score < bestScore {
+			bestScore = score
+			bestIdx = 3
+			if sadAvg == 0 {
+				if lastFilter != nil {
+					*lastFilter = 3
+				}
+				return outAvg
+			}
 		}
 	}
-	paethLim := bestSAD - (bestSAD >> 5)
+	paethLim := bestScore - (bestScore >> 5)
+	if pf == 4 {
+		paethLim = bestScore + (bestScore >> 5)
+	}
 	if paethLim > 0 {
 		outPaeth := cand[4][:n+1]
 		outPaeth[0] = 4
@@ -3023,8 +3300,20 @@ func filterPNGRowBest(cur, prev []byte, bpp int, colorType, bitDepth byte, cand 
 			sadPaeth += simdPNGFilterPaethSAD(dstPaeth[bpp:], cur[bpp:], cur[:n-bpp], prev[bpp:], prev[:n-bpp], paethLim-sadPaeth)
 		}
 		if sadPaeth < paethLim {
-			return outPaeth
+			score := sadPaeth
+			if pf == 4 {
+				score -= score >> 4
+			}
+			if score < bestScore {
+				if lastFilter != nil {
+					*lastFilter = 4
+				}
+				return outPaeth
+			}
 		}
+	}
+	if lastFilter != nil {
+		*lastFilter = int8(bestIdx)
 	}
 	if bestIdx == 0 {
 		outNone := cand[0][:n+1]

@@ -112,6 +112,13 @@ func simdJPEGQuantizeNatural(raw *[64]int32, half *[64]int32, recip *[64]uint32,
 	return simdJPEGQuantizeNaturalGeneric(raw, half, recip, dst)
 }
 
+// simdJPEGFDCTQuantZigZag 调度纯Go回退融合FDCT、无除法量化与ZigZag重排
+// 入参: raw 8x8电平平移像素块, qt 量化表, zz ZigZag序量化输出块
+// 返回: uint64 64-bit ZigZag序非零位图
+func simdJPEGFDCTQuantZigZag(raw *[64]int32, qt *jpegQuantTable, zz *[64]int16) uint64 {
+	return simdJPEGFDCTQuantZigZagGeneric(raw, qt, zz)
+}
+
 // simdRGBAAllOpaque 调度纯Go回退RGBA行不透明检查
 // 入参: row 4字节对齐的RGBA像素行字节切片
 // 返回: bool 是否全不透明
@@ -135,6 +142,12 @@ func simdYCbCr42xRowToRGBA(dst, yRow, cbRow, crRow []byte, pairs int) {
 // 入参: dst0 偶行RGBA8, dst1 奇行RGBA8, yRow0 偶行亮度, yRow1 奇行亮度, cbRow 共享Cb行, crRow 共享Cr行, pairs 色度对数
 func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pairs int) {
 	simdYCbCr420DualRowToRGBAGeneric(dst0, dst1, yRow0, yRow1, cbRow, crRow, pairs)
+}
+
+// simdJPEGMCU420ToRGBA 调度纯Go回退转换16x16的4:2:0 MCU至不透明RGBA8像素块
+// 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块
+func simdJPEGMCU420ToRGBA(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
+	simdJPEGMCU420ToRGBAGeneric(dst, stride, yBlk, cbBlk, crBlk)
 }
 
 // simdMipmap2x2RGBA8 调度纯Go回退2x2像素平均降采样
@@ -190,4 +203,42 @@ func simdBlendRowMode(dst, src []byte, count int, mode BlendMode) {
 // 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, tf 初始定点位置, dtf 步进增量, count 像素数
 func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, count int) {
 	simdFillLinearGradSpanOpaqueGeneric(dst, lut, tf, dtf, count)
+}
+
+// simdPNGUnfilterUp 调度纯Go回退PNG Up行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片
+func simdPNGUnfilterUp(cur, prev []byte) {
+	simdPNGUnfilterUpGeneric(cur, prev)
+}
+
+// simdPNGUnfilterSub 调度纯Go回退PNG Sub行原地逆滤波
+// 入参: cur 当前行切片, bpp 每像素字节数
+func simdPNGUnfilterSub(cur []byte, bpp int) {
+	simdPNGUnfilterSubGeneric(cur, bpp)
+}
+
+// simdPNGUnfilterAvg 调度纯Go回退PNG Average行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片, bpp 每像素字节数
+func simdPNGUnfilterAvg(cur, prev []byte, bpp int) {
+	simdPNGUnfilterAvgGeneric(cur, prev, bpp)
+}
+
+// simdPNGUnfilterPaeth 调度纯Go回退无分支算术版PNG Paeth行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片, bpp 每像素字节数
+func simdPNGUnfilterPaeth(cur, prev []byte, bpp int) {
+	simdPNGUnfilterPaethGeneric(cur, prev, bpp)
+}
+
+// simdFlateMatchLen 调度纯Go回退计算两段切片最长公共前缀长度
+// 入参: a 历史起始切片, b 当前起始切片, maxLen 最大比较长度
+// 返回: int 公共前缀长度
+func simdFlateMatchLen(a, b []byte, maxLen int) int {
+	return simdFlateMatchLenGeneric(a, b, maxLen)
+}
+
+// simdFlateWriteSeqs 在非amd64平台回退优化纯Go 256项shortDistPack融合写出
+// 入参: st 序列比特流游标与查表状态
+// 返回: bool 恒为false
+func simdFlateWriteSeqs(_ *flateWriteSeqsState) bool {
+	return false
 }

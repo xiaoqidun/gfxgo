@@ -1368,14 +1368,18 @@ func writeGrayMCU8x8(dst []byte, stride, w, h, mx, my int, blk *[64]uint8, outGr
 	}
 }
 
-// writeMCU420ToRGBA8 将4:2:0的16x16 MCU按2x2色度共享查表高速直出不透明RGBA8
+// writeMCU420ToRGBA8 将4:2:0的16x16 MCU按2x2色度共享通过AVX2/NEON或查表高速直出不透明RGBA8
 // 入参: dst 目标RGBA8缓冲, stride 行跨度, w/h 图像宽高, mx/my MCU坐标, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块
 func writeMCU420ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
-	crRTab := &ycbcrCrToR
-	cbGTab := &ycbcrCbToG
-	crGTab := &ycbcrCrToG
-	cbBTab := &ycbcrCbToB
 	if mx+16 <= w && my+16 <= h {
+		if simdHasAVX2 || simdHasNEON {
+			simdJPEGMCU420ToRGBA(dst[my*stride+mx*4:], stride, yBlk, cbBlk, crBlk)
+			return
+		}
+		crRTab := &ycbcrCrToR
+		cbGTab := &ycbcrCbToG
+		crGTab := &ycbcrCrToG
+		cbBTab := &ycbcrCbToB
 		for cy := range 8 {
 			ySub := (cy >> 2) * 2
 			yRowInBlk := (cy & 3) * 16
@@ -1416,6 +1420,40 @@ func writeMCU420ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8
 	}
 	maxY := min(16, h-my)
 	maxX := min(16, w-mx)
+	if maxX == 16 && (simdHasAVX2 || simdHasNEON) {
+		var y0, y1 [16]byte
+		y := 0
+		for ; y+2 <= maxY; y += 2 {
+			cy := y >> 1
+			ySub := (cy >> 2) * 2
+			yRowInBlk := (cy & 3) * 16
+			copy(y0[:8], yBlk[ySub][yRowInBlk:yRowInBlk+8])
+			copy(y0[8:], yBlk[ySub+1][yRowInBlk:yRowInBlk+8])
+			copy(y1[:8], yBlk[ySub][yRowInBlk+8:yRowInBlk+16])
+			copy(y1[8:], yBlk[ySub+1][yRowInBlk+8:yRowInBlk+16])
+			cbRow := cbBlk[cy*8 : cy*8+8]
+			crRow := crBlk[cy*8 : cy*8+8]
+			d0 := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+16)*4]
+			d1 := dst[(my+y+1)*stride+mx*4 : (my+y+1)*stride+(mx+16)*4]
+			simdYCbCr420DualRowToRGBA(d0, d1, y0[:], y1[:], cbRow, crRow, 8)
+		}
+		if y < maxY {
+			cy := y >> 1
+			ySub := (cy >> 2) * 2
+			yRowInBlk := (cy & 3) * 16
+			copy(y0[:8], yBlk[ySub][yRowInBlk:yRowInBlk+8])
+			copy(y0[8:], yBlk[ySub+1][yRowInBlk:yRowInBlk+8])
+			cbRow := cbBlk[cy*8 : cy*8+8]
+			crRow := crBlk[cy*8 : cy*8+8]
+			d0 := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+16)*4]
+			simdYCbCr42xRowToRGBA(d0, y0[:], cbRow, crRow, 8)
+		}
+		return
+	}
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
 	for y := range maxY {
 		cy := y >> 1
 		ySubRow := (y >> 3) * 2

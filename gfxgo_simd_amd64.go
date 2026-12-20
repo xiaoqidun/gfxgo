@@ -101,6 +101,11 @@ func jpegFDCTLLMAVX2(b *[64]int32)
 //go:noescape
 func jpegQuantizeNaturalAVX2(raw, half *int32, recip *uint32, dst *int16) uint64
 
+// jpegFDCTQuantZigZagAVX2 使用AVX2融合单核执行FDCT、16-bit VPMULHUW无除法量化、全寄存器ZigZag重排并产出64-bit非零位图
+//
+//go:noescape
+func jpegFDCTQuantZigZagAVX2(raw *int32, half16, recip16, shift16 *uint16, zz *int16) uint64
+
 // rgbaAllOpaqueAVX2 使用AVX2内核检查RGBA像素行Alpha通道是否全为255
 //
 //go:noescape
@@ -120,6 +125,11 @@ func ycbcr42xRowToRGBAAVX2(dst, yRow, cbRow, crRow *byte, pairs int)
 //
 //go:noescape
 func ycbcr420DualRowToRGBAAVX2(dst0, dst1, yRow0, yRow1, cbRow, crRow *byte, pairs int)
+
+// jpegMCU420ToRGBAAVX2 使用AVX2内核零拷贝将16x16的4:2:0 MCU四个亮度块与色度块单次直出不透明RGBA8
+//
+//go:noescape
+func jpegMCU420ToRGBAAVX2(dst *byte, stride int, yBlk *uint8, cbBlk, crBlk *uint8)
 
 // mipmap2x2RGBA8AVX2 使用AVX2内核按4输出像素步进精确计算2x2盒式平均降采样
 //
@@ -165,6 +175,51 @@ func blendRowModeAVX2(dst, src *byte, count int, mode uint32) int
 //
 //go:noescape
 func fillLinearGradSpanOpaqueAVX2(dst *byte, lut *uint32, tf, dtf int32, count int)
+
+// pngUnfilterUpAVX2 使用AVX2 32B VPADDB内核执行PNG Up行原地逆滤波
+//
+//go:noescape
+func pngUnfilterUpAVX2(cur, prev *byte, n int)
+
+// pngUnfilterSub3AVX2 使用SSE/AVX2 12B四像素前缀和内核执行bpp=3的PNG Sub行原地逆滤波
+//
+//go:noescape
+func pngUnfilterSub3AVX2(cur *byte, n int) int
+
+// pngUnfilterSub4AVX2 使用SSE/AVX2 16B四像素前缀和内核执行bpp=4的PNG Sub行原地逆滤波
+//
+//go:noescape
+func pngUnfilterSub4AVX2(cur *byte, n int)
+
+// pngUnfilterAvg3AVX2 使用SSE/AVX2 8-bit反码VPAVGB内核执行bpp=3的PNG Average行原地逆滤波
+//
+//go:noescape
+func pngUnfilterAvg3AVX2(cur, prev *byte, n int) int
+
+// pngUnfilterAvg4AVX2 使用SSE/AVX2 8-bit反码VPAVGB内核执行bpp=4的PNG Average行原地逆滤波
+//
+//go:noescape
+func pngUnfilterAvg4AVX2(cur, prev *byte, n int)
+
+// pngUnfilterPaeth3AVX2 使用SSE/AVX2 16-bit三通道并行无分支内核执行bpp=3的PNG Paeth行原地逆滤波
+//
+//go:noescape
+func pngUnfilterPaeth3AVX2(cur, prev *byte, n int) int
+
+// pngUnfilterPaeth4AVX2 使用SSE/AVX2 16-bit四通道并行无分支内核执行bpp=4的PNG Paeth行原地逆滤波
+//
+//go:noescape
+func pngUnfilterPaeth4AVX2(cur, prev *byte, n int)
+
+// flateMatchLenAVX2 使用AVX2 32B VPCMPEQB内核计算两段字节的最长公共前缀长度
+//
+//go:noescape
+func flateMatchLenAVX2(a, b *byte, maxLen int) int
+
+// flateWriteSeqsAsm 使用amd64全寄存器热循环与shortDistPack高速写出DEFLATE LZ77序列比特流
+//
+//go:noescape
+func flateWriteSeqsAsm(st *flateWriteSeqsState)
 
 // simdAdler32Update 优先通过AVX2内核增量更新Adler-32校验和并自动处理不足32字节尾段
 // 入参: adler 当前校验和, p 待累加字节切片
@@ -445,6 +500,16 @@ func simdJPEGQuantizeNatural(raw *[64]int32, half *[64]int32, recip *[64]uint32,
 	return jpegQuantizeNaturalAVX2(&raw[0], &half[0], &recip[0], &dst[0])
 }
 
+// simdJPEGFDCTQuantZigZag 优先通过AVX2融合单核执行FDCT、16-bit量化与ZigZag直出并产出64-bit ZigZag非零位图
+// 入参: raw 8x8电平平移像素块, qt 量化表, zz ZigZag序量化输出块
+// 返回: uint64 64-bit ZigZag序非零位图
+func simdJPEGFDCTQuantZigZag(raw *[64]int32, qt *jpegQuantTable, zz *[64]int16) uint64 {
+	if !simdHasAVX2 {
+		return simdJPEGFDCTQuantZigZagGeneric(raw, qt, zz)
+	}
+	return jpegFDCTQuantZigZagAVX2(&raw[0], &qt.natHalf16[0], &qt.natRecip16[0], &qt.natShift16[0], &zz[0])
+}
+
 // simdRGBAAllOpaque 优先通过AVX2 128B/拍内核检查RGBA行像素是否全不透明
 // 入参: row 4字节对齐的RGBA像素行字节切片
 // 返回: bool 是否全不透明
@@ -526,6 +591,17 @@ func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pa
 	if vec < pairs {
 		simdYCbCr420DualRowToRGBAGeneric(dst0[vec*8:], dst1[vec*8:], yRow0[vec*2:], yRow1[vec*2:], cbRow[vec:], crRow[vec:], pairs-vec)
 	}
+}
+
+// simdJPEGMCU420ToRGBA 优先使用AVX2单次直出16x16的4:2:0 MCU不透明RGBA8像素块
+// 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块
+func simdJPEGMCU420ToRGBA(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
+	if !simdHasAVX2 {
+		simdJPEGMCU420ToRGBAGeneric(dst, stride, yBlk, cbBlk, crBlk)
+		return
+	}
+	_ = dst[15*stride+63]
+	jpegMCU420ToRGBAAVX2(&dst[0], stride, &yBlk[0][0], &cbBlk[0], &crBlk[0])
 }
 
 // simdMipmap2x2RGBA8 优先通过AVX2内核精确计算2x2盒式平均降采样
@@ -701,4 +777,131 @@ func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, 
 	if vec < count {
 		simdFillLinearGradSpanOpaqueGeneric(dst[vec*4:], lut, tf+int32(vec)*dtf, dtf, count-vec)
 	}
+}
+
+// simdPNGUnfilterUp 优先通过AVX2 32B VPADDB内核执行PNG Up行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片
+func simdPNGUnfilterUp(cur, prev []byte) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 32 {
+		simdPNGUnfilterUpGeneric(cur, prev)
+		return
+	}
+	_ = prev[n-1]
+	vecN := n &^ 31
+	pngUnfilterUpAVX2(&cur[0], &prev[0], vecN)
+	if vecN < n {
+		simdPNGUnfilterUpGeneric(cur[vecN:], prev[vecN:])
+	}
+}
+
+// simdPNGUnfilterSub 优先通过AVX2前缀和内核执行bpp=3/4的PNG Sub行原地逆滤波
+// 入参: cur 当前行切片, bpp 每像素字节数
+func simdPNGUnfilterSub(cur []byte, bpp int) {
+	n := len(cur)
+	if n <= bpp {
+		return
+	}
+	if simdHasAVX2 {
+		if bpp == 4 && n >= 16 {
+			vecN := n &^ 15
+			pngUnfilterSub4AVX2(&cur[0], vecN)
+			for i := vecN; i < n; i++ {
+				cur[i] += cur[i-4]
+			}
+			return
+		}
+		if bpp == 3 && n >= 16 {
+			done := pngUnfilterSub3AVX2(&cur[0], n)
+			for i := done; i < n; i++ {
+				cur[i] += cur[i-3]
+			}
+			return
+		}
+	}
+	simdPNGUnfilterSubGeneric(cur, bpp)
+}
+
+// simdPNGUnfilterAvg 优先通过AVX2反码VPAVGB内核执行bpp=3/4的PNG Average行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片(与cur等长), bpp 每像素字节数
+func simdPNGUnfilterAvg(cur, prev []byte, bpp int) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	if simdHasAVX2 {
+		if bpp == 4 && n >= 16 {
+			_ = prev[n-1]
+			vecN := n &^ 15
+			pngUnfilterAvg4AVX2(&cur[0], &prev[0], vecN)
+			for i := vecN; i < n; i++ {
+				cur[i] += byte((uint16(cur[i-4]) + uint16(prev[i])) >> 1)
+			}
+			return
+		}
+		if bpp == 3 && n >= 16 {
+			_ = prev[n-1]
+			done := pngUnfilterAvg3AVX2(&cur[0], &prev[0], n)
+			for i := done; i < n; i++ {
+				cur[i] += byte((uint16(cur[i-3]) + uint16(prev[i])) >> 1)
+			}
+			return
+		}
+	}
+	simdPNGUnfilterAvgGeneric(cur, prev, bpp)
+}
+
+// simdPNGUnfilterPaeth 优先通过AVX2通道并行无分支内核执行bpp=3/4的PNG Paeth行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片(与cur等长), bpp 每像素字节数
+func simdPNGUnfilterPaeth(cur, prev []byte, bpp int) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	if simdHasAVX2 {
+		if bpp == 4 && n >= 8 {
+			_ = prev[n-1]
+			vecN := n &^ 3
+			pngUnfilterPaeth4AVX2(&cur[0], &prev[0], vecN)
+			for i := vecN; i < n; i++ {
+				cur[i] += paethPredictorBranchless(cur[i-4], prev[i], prev[i-4])
+			}
+			return
+		}
+		if bpp == 3 && n >= 7 {
+			_ = prev[n-1]
+			done := pngUnfilterPaeth3AVX2(&cur[0], &prev[0], n)
+			for i := done; i < n; i++ {
+				cur[i] += paethPredictorBranchless(cur[i-3], prev[i], prev[i-3])
+			}
+			return
+		}
+	}
+	simdPNGUnfilterPaethGeneric(cur, prev, bpp)
+}
+
+// simdFlateMatchLen 优先通过AVX2 32B VPCMPEQB内核计算两段切片最长公共前缀长度
+// 入参: a 历史起始切片, b 当前起始切片, maxLen 最大比较长度
+// 返回: int 公共前缀长度
+func simdFlateMatchLen(a, b []byte, maxLen int) int {
+	if maxLen <= 0 {
+		return 0
+	}
+	if !simdHasAVX2 || maxLen < 32 {
+		return simdFlateMatchLenGeneric(a, b, maxLen)
+	}
+	_ = a[maxLen-1]
+	_ = b[maxLen-1]
+	return flateMatchLenAVX2(&a[0], &b[0], maxLen)
+}
+
+// simdFlateWriteSeqs 在amd64平台调用全寄存器汇编热循环写出DEFLATE LZ77序列
+// 入参: st 序列比特流游标与查表状态
+// 返回: bool 是否由汇编内核处理
+func simdFlateWriteSeqs(st *flateWriteSeqsState) bool {
+	flateWriteSeqsAsm(st)
+	return true
 }

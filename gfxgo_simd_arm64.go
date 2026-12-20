@@ -156,6 +156,46 @@ func blendRowModeNEON(dst, src *byte, count int, mode uint32) int
 //go:noescape
 func fillLinearGradSpanOpaqueNEON(dst *byte, lut *uint32, tf, dtf int32, count int)
 
+// pngUnfilterUpNEON 使用NEON 16B VADD内核执行PNG Up行原地逆滤波
+//
+//go:noescape
+func pngUnfilterUpNEON(cur, prev *byte, n int)
+
+// pngUnfilterSub3NEON 使用NEON 12B四像素VTBL前缀和内核执行bpp=3的PNG Sub行原地逆滤波
+//
+//go:noescape
+func pngUnfilterSub3NEON(cur *byte, n int) int
+
+// pngUnfilterSub4NEON 使用NEON 16B四像素VTBL前缀和内核执行bpp=4的PNG Sub行原地逆滤波
+//
+//go:noescape
+func pngUnfilterSub4NEON(cur *byte, n int)
+
+// pngUnfilterAvg3NEON 使用NEON三通道并行内核执行bpp=3的PNG Average行原地逆滤波
+//
+//go:noescape
+func pngUnfilterAvg3NEON(cur, prev *byte, n int) int
+
+// pngUnfilterAvg4NEON 使用NEON四通道并行内核执行bpp=4的PNG Average行原地逆滤波
+//
+//go:noescape
+func pngUnfilterAvg4NEON(cur, prev *byte, n int)
+
+// pngUnfilterPaeth3NEON 使用NEON三通道并行无分支内核执行bpp=3的PNG Paeth行原地逆滤波
+//
+//go:noescape
+func pngUnfilterPaeth3NEON(cur, prev *byte, n int) int
+
+// pngUnfilterPaeth4NEON 使用NEON四通道并行无分支内核执行bpp=4的PNG Paeth行原地逆滤波
+//
+//go:noescape
+func pngUnfilterPaeth4NEON(cur, prev *byte, n int)
+
+// flateMatchLenNEON 使用NEON 16B向量比较计算两段字节的最长公共前缀长度
+//
+//go:noescape
+func flateMatchLenNEON(a, b *byte, maxLen int) int
+
 // simdAdler32Update 通过NEON内核增量更新Adler-32校验和并处理尾段
 // 入参: adler 当前校验和, p 待累加字节切片
 // 返回: uint32 更新后校验和
@@ -432,6 +472,13 @@ func simdJPEGQuantizeNatural(raw *[64]int32, half *[64]int32, recip *[64]uint32,
 	return simdJPEGQuantizeNaturalGeneric(raw, half, recip, dst)
 }
 
+// simdJPEGFDCTQuantZigZag 执行FDCT、无除法量化与ZigZag重排并产出64-bit ZigZag非零位图
+// 入参: raw 8x8电平平移像素块, qt 量化表, zz ZigZag序量化输出块
+// 返回: uint64 64-bit ZigZag序非零位图
+func simdJPEGFDCTQuantZigZag(raw *[64]int32, qt *jpegQuantTable, zz *[64]int16) uint64 {
+	return simdJPEGFDCTQuantZigZagGeneric(raw, qt, zz)
+}
+
 // simdRGBAAllOpaque 通过NEON 64B/拍内核检查RGBA行像素是否全不透明
 // 入参: row 4字节对齐的RGBA像素行字节切片
 // 返回: bool 是否全不透明
@@ -512,6 +559,24 @@ func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pa
 	ycbcr420DualRowToRGBANEON(&dst0[0], &dst1[0], &yRow0[0], &yRow1[0], &cbRow[0], &crRow[0], vec)
 	if vec < pairs {
 		simdYCbCr420DualRowToRGBAGeneric(dst0[vec*8:], dst1[vec*8:], yRow0[vec*2:], yRow1[vec*2:], cbRow[vec:], crRow[vec:], pairs-vec)
+	}
+}
+
+// simdJPEGMCU420ToRGBA 通过NEON双行共享色度内核直出16x16的4:2:0 MCU不透明RGBA8像素块
+// 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块
+func simdJPEGMCU420ToRGBA(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
+	_ = dst[15*stride+63]
+	var y0, y1 [16]byte
+	for cy := range 8 {
+		ySub := (cy >> 2) * 2
+		yRowInBlk := (cy & 3) * 16
+		copy(y0[:8], yBlk[ySub][yRowInBlk:yRowInBlk+8])
+		copy(y0[8:], yBlk[ySub+1][yRowInBlk:yRowInBlk+8])
+		copy(y1[:8], yBlk[ySub][yRowInBlk+8:yRowInBlk+16])
+		copy(y1[8:], yBlk[ySub+1][yRowInBlk+8:yRowInBlk+16])
+		d0 := dst[(cy*2)*stride : (cy*2)*stride+64]
+		d1 := dst[(cy*2+1)*stride : (cy*2+1)*stride+64]
+		ycbcr420DualRowToRGBANEON(&d0[0], &d1[0], &y0[0], &y1[0], &cbBlk[cy*8], &crBlk[cy*8], 8)
 	}
 }
 
@@ -673,4 +738,124 @@ func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, 
 	if vec < count {
 		simdFillLinearGradSpanOpaqueGeneric(dst[vec*4:], lut, tf+int32(vec)*dtf, dtf, count-vec)
 	}
+}
+
+// simdPNGUnfilterUp 通过NEON 16B VADD内核执行PNG Up行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片
+func simdPNGUnfilterUp(cur, prev []byte) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	if n < 16 {
+		simdPNGUnfilterUpGeneric(cur, prev)
+		return
+	}
+	_ = prev[n-1]
+	vecN := n &^ 15
+	pngUnfilterUpNEON(&cur[0], &prev[0], vecN)
+	if vecN < n {
+		simdPNGUnfilterUpGeneric(cur[vecN:], prev[vecN:])
+	}
+}
+
+// simdPNGUnfilterSub 通过NEON前缀和内核执行bpp=3/4的PNG Sub行原地逆滤波
+// 入参: cur 当前行切片, bpp 每像素字节数
+func simdPNGUnfilterSub(cur []byte, bpp int) {
+	n := len(cur)
+	if n <= bpp {
+		return
+	}
+	if bpp == 4 && n >= 16 {
+		vecN := n &^ 15
+		pngUnfilterSub4NEON(&cur[0], vecN)
+		for i := vecN; i < n; i++ {
+			cur[i] += cur[i-4]
+		}
+		return
+	}
+	if bpp == 3 && n >= 16 {
+		done := pngUnfilterSub3NEON(&cur[0], n)
+		for i := done; i < n; i++ {
+			cur[i] += cur[i-3]
+		}
+		return
+	}
+	simdPNGUnfilterSubGeneric(cur, bpp)
+}
+
+// simdPNGUnfilterAvg 通过NEON通道并行内核执行bpp=3/4的PNG Average行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片(与cur等长), bpp 每像素字节数
+func simdPNGUnfilterAvg(cur, prev []byte, bpp int) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	if bpp == 4 && n >= 8 {
+		_ = prev[n-1]
+		vecN := n &^ 3
+		pngUnfilterAvg4NEON(&cur[0], &prev[0], vecN)
+		for i := vecN; i < n; i++ {
+			cur[i] += byte((uint16(cur[i-4]) + uint16(prev[i])) >> 1)
+		}
+		return
+	}
+	if bpp == 3 && n >= 7 {
+		_ = prev[n-1]
+		done := pngUnfilterAvg3NEON(&cur[0], &prev[0], n)
+		for i := done; i < n; i++ {
+			cur[i] += byte((uint16(cur[i-3]) + uint16(prev[i])) >> 1)
+		}
+		return
+	}
+	simdPNGUnfilterAvgGeneric(cur, prev, bpp)
+}
+
+// simdPNGUnfilterPaeth 通过NEON通道并行无分支内核执行bpp=3/4的PNG Paeth行原地逆滤波
+// 入参: cur 当前行切片, prev 上一行切片(与cur等长), bpp 每像素字节数
+func simdPNGUnfilterPaeth(cur, prev []byte, bpp int) {
+	n := len(cur)
+	if n == 0 {
+		return
+	}
+	if bpp == 4 && n >= 8 {
+		_ = prev[n-1]
+		vecN := n &^ 3
+		pngUnfilterPaeth4NEON(&cur[0], &prev[0], vecN)
+		for i := vecN; i < n; i++ {
+			cur[i] += paethPredictorBranchless(cur[i-4], prev[i], prev[i-4])
+		}
+		return
+	}
+	if bpp == 3 && n >= 7 {
+		_ = prev[n-1]
+		done := pngUnfilterPaeth3NEON(&cur[0], &prev[0], n)
+		for i := done; i < n; i++ {
+			cur[i] += paethPredictorBranchless(cur[i-3], prev[i], prev[i-3])
+		}
+		return
+	}
+	simdPNGUnfilterPaethGeneric(cur, prev, bpp)
+}
+
+// simdFlateMatchLen 通过NEON 16B向量比较计算两段切片最长公共前缀长度
+// 入参: a 历史起始切片, b 当前起始切片, maxLen 最大比较长度
+// 返回: int 公共前缀长度
+func simdFlateMatchLen(a, b []byte, maxLen int) int {
+	if maxLen <= 0 {
+		return 0
+	}
+	if maxLen < 16 {
+		return simdFlateMatchLenGeneric(a, b, maxLen)
+	}
+	_ = a[maxLen-1]
+	_ = b[maxLen-1]
+	return flateMatchLenNEON(&a[0], &b[0], maxLen)
+}
+
+// simdFlateWriteSeqs 在arm64平台回退优化纯Go 256项shortDistPack融合写出
+// 入参: st 序列比特流游标与查表状态
+// 返回: bool 恒为false
+func simdFlateWriteSeqs(_ *flateWriteSeqsState) bool {
+	return false
 }

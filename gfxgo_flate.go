@@ -36,7 +36,7 @@ type sliceAppendWriter struct {
 	buf []byte
 }
 
-// FlateWriter 实现严格遵循RFC 1951的零依赖高速无损DEFLATE流式压缩器，采用15-bit绝对偏移哈希表/4路桶、64KB块上限与无分支64-bit位流刷写
+// FlateWriter 实现严格遵循RFC 1951的零依赖高速无损DEFLATE流式压缩器，采用15-bit绝对偏移哈希表/4路桶、4KB 3B近距表、64KB块上限与无分支64-bit位流刷写
 type FlateWriter struct {
 	level       int
 	bw          pngFlateBitWriter
@@ -48,6 +48,7 @@ type FlateWriter struct {
 	winBase     uint32
 	minValidAbs uint32
 	head        [pngFlateHashSize]uint32
+	head3       [pngFlateHash3Size]uint16
 	prev        [pngFlateWindowSize]uint16
 	seqs        []pngFlateLZSeq
 	lits        []byte
@@ -55,6 +56,7 @@ type FlateWriter struct {
 	distFreq    [30]uint32
 	miss        uint32
 	canStore    bool
+	usedStored  bool
 	closed      bool
 	huff        pngFlateHuffScratch
 }
