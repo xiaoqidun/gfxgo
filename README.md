@@ -12,7 +12,7 @@ go get -u github.com/xiaoqidun/gfxgo
 ```
 
 # 应用案例
-[OFDGo](https://github.com/xiaoqidun/ofdgo)、[PDFGo](https://github.com/xiaoqidun/pdfgo)：使用 GFXGo 实现 OFD、PDF 中的矢量几何与页面渲染
+[OFDGo](https://github.com/xiaoqidun/ofdgo)、[PDFGo](https://github.com/xiaoqidun/pdfgo)、[XPSGo](https://github.com/xiaoqidun/xpsgo)、[OOXGo](https://github.com/xiaoqidun/ooxgo)：使用 GFXGo 实现 OFD、PDF、XPS、Office 中的矢量几何与页面渲染
 
 # 绘制图像
 ```go

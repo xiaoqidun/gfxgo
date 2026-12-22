@@ -36,6 +36,213 @@ func Pt(x, y float64) Point {
 	return Point{X: x, Y: y}
 }
 
+// RectXYWH 按左上坐标与宽高构造规范化矩形
+// 入参: x 左边界, y 上边界, w 宽度, h 高度
+// 返回: Rect 矩形区域
+func RectXYWH(x, y, w, h float64) Rect {
+	x0, x1 := x, x+w
+	if x1 < x0 {
+		x0, x1 = x1, x0
+	}
+	y0, y1 := y, y+h
+	if y1 < y0 {
+		y0, y1 = y1, y0
+	}
+	return Rect{Min: Point{X: x0, Y: y0}, Max: Point{X: x1, Y: y1}}
+}
+
+// Identity 返回3x3单位变换矩阵
+// 返回: Matrix 单位矩阵
+func Identity() Matrix {
+	return Matrix{1, 0, 0, 0, 1, 0, 0, 0, 1}
+}
+
+// Affine 按标准六参数[a b c d e f]构造仿射变换矩阵
+// 入参: a x缩放, b y错切, c x错切, d y缩放, e x平移, f y平移
+// 返回: Matrix 仿射矩阵
+func Affine(a, b, c, d, e, f float64) Matrix {
+	return Matrix{a, c, e, b, d, f, 0, 0, 1}
+}
+
+// Translate 构造平移变换矩阵
+// 入参: tx 水平平移, ty 垂直平移
+// 返回: Matrix 平移矩阵
+func Translate(tx, ty float64) Matrix {
+	return Matrix{1, 0, tx, 0, 1, ty, 0, 0, 1}
+}
+
+// Scale 构造缩放变换矩阵
+// 入参: sx 水平缩放, sy 垂直缩放
+// 返回: Matrix 缩放矩阵
+func Scale(sx, sy float64) Matrix {
+	return Matrix{sx, 0, 0, 0, sy, 0, 0, 0, 1}
+}
+
+// Rotate 构造绕原点顺时针旋转（Y轴向下）弧度变换矩阵
+// 入参: rad 旋转弧度
+// 返回: Matrix 旋转矩阵
+func Rotate(rad float64) Matrix {
+	s, c := math.Sincos(rad)
+	return Matrix{c, -s, 0, s, c, 0, 0, 0, 1}
+}
+
+// Skew 构造错切变换矩阵
+// 入参: sx 水平错切正切值, sy 垂直错切正切值
+// 返回: Matrix 错切矩阵
+func Skew(sx, sy float64) Matrix {
+	return Matrix{1, sx, 0, sy, 1, 0, 0, 0, 1}
+}
+
+// QuadToQuad 通过坐标归一化与单位正方形中转闭式解求解将源四边形映射到目标四边形的8自由度透视单应矩阵
+// 入参: src 源四边形四顶点, dst 目标四边形四顶点
+// 返回: Matrix 单应变换矩阵, bool 是否存在非奇异解
+func QuadToQuad(src, dst [4]Point) (Matrix, bool) {
+	sNorm, s0, sScale, ok := normalizeQuadPoints(src)
+	if !ok {
+		return Matrix{}, false
+	}
+	dNorm, d0, dScale, ok := normalizeQuadPoints(dst)
+	if !ok {
+		return Matrix{}, false
+	}
+	ms, ok := quadFromUnitSquare(sNorm)
+	if !ok {
+		return Matrix{}, false
+	}
+	md, ok := quadFromUnitSquare(dNorm)
+	if !ok {
+		return Matrix{}, false
+	}
+	detS := ms[0]*ms[4] - ms[1]*ms[3]
+	if !(math.Abs(detS) > 1e-12) {
+		return Matrix{}, false
+	}
+	invDetS := 1.0 / detS
+	si0, si1 := ms[4]*invDetS, -ms[1]*invDetS
+	si3, si4 := -ms[3]*invDetS, ms[0]*invDetS
+	si6 := (ms[3]*ms[7] - ms[4]*ms[6]) * invDetS
+	si7 := (ms[1]*ms[6] - ms[0]*ms[7]) * invDetS
+	hn := Matrix{
+		md[0]*si0 + md[1]*si3, md[0]*si1 + md[1]*si4, 0,
+		md[3]*si0 + md[4]*si3, md[3]*si1 + md[4]*si4, 0,
+		md[6]*si0 + md[7]*si3 + si6, md[6]*si1 + md[7]*si4 + si7, 1,
+	}
+	if !(math.Abs(hn[0]*hn[4]-hn[1]*hn[3]) > 1e-12) {
+		return Matrix{}, false
+	}
+	for i := 1; i < 4; i++ {
+		if math.Abs(hn[6]*sNorm[i].X+hn[7]*sNorm[i].Y+1) <= 1e-10 {
+			return Matrix{}, false
+		}
+	}
+	if math.Abs(hn[6]) <= 1e-12 && math.Abs(hn[7]) <= 1e-12 {
+		hn[6], hn[7] = 0, 0
+	}
+	invS := 1.0 / sScale
+	r := dScale * invS
+	gS, kS := hn[6]*invS, hn[7]*invS
+	w0 := 1.0 - (gS*s0.X + kS*s0.Y)
+	h := Matrix{
+		hn[0]*r + d0.X*gS, hn[1]*r + d0.X*kS, d0.X*w0 - (hn[0]*s0.X+hn[1]*s0.Y)*r,
+		hn[3]*r + d0.Y*gS, hn[4]*r + d0.Y*kS, d0.Y*w0 - (hn[3]*s0.X+hn[4]*s0.Y)*r,
+		gS, kS, w0,
+	}
+	if !h.Finite() {
+		return Matrix{}, false
+	}
+	if !h.IsAffine() {
+		if math.Abs(h[8]) > 1e-12 {
+			inv := 1.0 / h[8]
+			for i := range 8 {
+				h[i] *= inv
+			}
+			h[8] = 1
+		} else {
+			maxAbs := 0.0
+			for _, v := range h {
+				maxAbs = max(maxAbs, math.Abs(v))
+			}
+			if !(maxAbs > 1e-18) {
+				return Matrix{}, false
+			}
+			inv := 1.0 / maxAbs
+			for i := range h {
+				h[i] *= inv
+			}
+		}
+		for i := range 4 {
+			if math.Abs(h[6]*src[i].X+h[7]*src[i].Y+h[8]) <= 1e-18 {
+				return Matrix{}, false
+			}
+		}
+	}
+	return h, true
+}
+
+// normalizeQuadPoints 将四边形首点平移至原点并按最大跨度缩放到单位尺度，同时检验任意三点非共线
+// 入参: pts 四边形顶点数组
+// 返回: [4]Point 归一化顶点, Point 原始首点, float64 归一化尺度, bool 顶点是否合法且无三点共线
+func normalizeQuadPoints(pts [4]Point) ([4]Point, Point, float64, bool) {
+	for i := range 4 {
+		if !pts[i].Finite() {
+			return [4]Point{}, Point{}, 0, false
+		}
+	}
+	p0 := pts[0]
+	scale := 0.0
+	for i := 1; i < 4; i++ {
+		scale = max(scale, math.Abs(pts[i].X-p0.X))
+		scale = max(scale, math.Abs(pts[i].Y-p0.Y))
+	}
+	if !(scale > 1e-12) || scale-scale != 0 {
+		return [4]Point{}, Point{}, 0, false
+	}
+	inv := 1.0 / scale
+	var norm [4]Point
+	for i := 1; i < 4; i++ {
+		norm[i] = Point{X: (pts[i].X - p0.X) * inv, Y: (pts[i].Y - p0.Y) * inv}
+	}
+	triples := [4][3]int{{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}}
+	for _, t := range triples {
+		a, b, c := norm[t[0]], norm[t[1]], norm[t[2]]
+		cross := (b.X-a.X)*(c.Y-a.Y) - (b.Y-a.Y)*(c.X-a.X)
+		if math.Abs(cross) <= 1e-11 {
+			return [4]Point{}, Point{}, 0, false
+		}
+	}
+	return norm, p0, scale, true
+}
+
+// quadFromUnitSquare 计算将单位正方形映射到首点在原点的归一化四边形的闭式单应矩阵
+// 入参: q 首点在原点的归一化四边形四顶点
+// 返回: Matrix 闭式单应矩阵, bool 是否非奇异
+func quadFromUnitSquare(q [4]Point) (Matrix, bool) {
+	x1, y1 := q[1].X, q[1].Y
+	x2, y2 := q[2].X, q[2].Y
+	x3, y3 := q[3].X, q[3].Y
+	dx1, dy1 := x1-x2, y1-y2
+	dx2, dy2 := x3-x2, y3-y2
+	det := dx1*dy2 - dy1*dx2
+	if !(math.Abs(det) > 1e-12) {
+		return Matrix{}, false
+	}
+	dx3, dy3 := x2-x1-x3, y2-y1-y3
+	invDet := 1.0 / det
+	g := (dx3*dy2 - dy3*dx2) * invDet
+	h := (dx1*dy3 - dy1*dx3) * invDet
+	return Matrix{x1 * (1 + g), x3 * (1 + h), 0, y1 * (1 + g), y3 * (1 + h), 0, g, h, 1}, true
+}
+
+// normalizeMatrix 将未初始化零值矩阵归整为单位矩阵
+// 入参: m 原始矩阵
+// 返回: Matrix 归整矩阵
+func normalizeMatrix(m Matrix) Matrix {
+	if m.IsZero() {
+		return Identity()
+	}
+	return m
+}
+
 // Add 返回两点向量和
 // 入参: q 另一坐标点
 // 返回: Point 相加结果
@@ -120,21 +327,6 @@ func (p Point) Dist(q Point) float64 {
 // 返回: bool 是否有限
 func (p Point) Finite() bool {
 	return p.X-p.X == 0 && p.Y-p.Y == 0
-}
-
-// RectXYWH 按左上坐标与宽高构造规范化矩形
-// 入参: x 左边界, y 上边界, w 宽度, h 高度
-// 返回: Rect 矩形区域
-func RectXYWH(x, y, w, h float64) Rect {
-	x0, x1 := x, x+w
-	if x1 < x0 {
-		x0, x1 = x1, x0
-	}
-	y0, y1 := y, y+h
-	if y1 < y0 {
-		y0, y1 = y1, y0
-	}
-	return Rect{Min: Point{X: x0, Y: y0}, Max: Point{X: x1, Y: y1}}
 }
 
 // Empty 判断矩形是否为空或无效
@@ -261,48 +453,6 @@ func (r Rect) Transform(m Matrix) Rect {
 		Min: Point{X: min(min(p0.X, p1.X), min(p2.X, p3.X)), Y: min(min(p0.Y, p1.Y), min(p2.Y, p3.Y))},
 		Max: Point{X: max(max(p0.X, p1.X), max(p2.X, p3.X)), Y: max(max(p0.Y, p1.Y), max(p2.Y, p3.Y))},
 	}
-}
-
-// Identity 返回3x3单位变换矩阵
-// 返回: Matrix 单位矩阵
-func Identity() Matrix {
-	return Matrix{1, 0, 0, 0, 1, 0, 0, 0, 1}
-}
-
-// Affine 按标准六参数[a b c d e f]构造仿射变换矩阵
-// 入参: a x缩放, b y错切, c x错切, d y缩放, e x平移, f y平移
-// 返回: Matrix 仿射矩阵
-func Affine(a, b, c, d, e, f float64) Matrix {
-	return Matrix{a, c, e, b, d, f, 0, 0, 1}
-}
-
-// Translate 构造平移变换矩阵
-// 入参: tx 水平平移, ty 垂直平移
-// 返回: Matrix 平移矩阵
-func Translate(tx, ty float64) Matrix {
-	return Matrix{1, 0, tx, 0, 1, ty, 0, 0, 1}
-}
-
-// Scale 构造缩放变换矩阵
-// 入参: sx 水平缩放, sy 垂直缩放
-// 返回: Matrix 缩放矩阵
-func Scale(sx, sy float64) Matrix {
-	return Matrix{sx, 0, 0, 0, sy, 0, 0, 0, 1}
-}
-
-// Rotate 构造绕原点顺时针旋转（Y轴向下）弧度变换矩阵
-// 入参: rad 旋转弧度
-// 返回: Matrix 旋转矩阵
-func Rotate(rad float64) Matrix {
-	s, c := math.Sincos(rad)
-	return Matrix{c, -s, 0, s, c, 0, 0, 0, 1}
-}
-
-// Skew 构造错切变换矩阵
-// 入参: sx 水平错切正切值, sy 垂直错切正切值
-// 返回: Matrix 错切矩阵
-func Skew(sx, sy float64) Matrix {
-	return Matrix{1, sx, 0, sy, 1, 0, 0, 0, 1}
 }
 
 // IsZero 判断矩阵是否为未初始化零值
@@ -434,14 +584,4 @@ func (m Matrix) MaxScale() float64 {
 // 返回: [6]float64 六元仿射参数
 func (m Matrix) AffineParams() [6]float64 {
 	return [6]float64{m[0], m[3], m[1], m[4], m[2], m[5]}
-}
-
-// normalizeMatrix 将未初始化零值矩阵归整为单位矩阵
-// 入参: m 原始矩阵
-// 返回: Matrix 归整矩阵
-func normalizeMatrix(m Matrix) Matrix {
-	if m.IsZero() {
-		return Identity()
-	}
-	return m
 }
