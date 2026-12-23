@@ -36,7 +36,7 @@ type sliceAppendWriter struct {
 	buf []byte
 }
 
-// FlateWriter 实现严格遵循RFC 1951的零依赖高速无损DEFLATE流式压缩器，采用15-bit绝对偏移哈希表/4路桶、4KB 3B近距表、64KB块上限与无分支64-bit位流刷写
+// FlateWriter 实现严格遵循RFC 1951的零依赖高速无损DEFLATE流式压缩器，采用15-bit绝对偏移哈希表/32K 4路桶、15-bit绝对偏移3B表、高熵大块上限与无分支64-bit位流刷写
 type FlateWriter struct {
 	level       int
 	bw          pngFlateBitWriter
@@ -47,8 +47,8 @@ type FlateWriter struct {
 	pendingLit  int
 	winBase     uint32
 	minValidAbs uint32
-	head        [pngFlateHashSize]uint32
-	head3       [pngFlateHash3Size]uint16
+	head        [pngFlateBucketSlots]uint32
+	head3       [pngFlateHash3Size]uint32
 	prev        [pngFlateWindowSize]uint16
 	seqs        []pngFlateLZSeq
 	lits        []byte
@@ -105,10 +105,10 @@ func ReleaseFlateWriter(fw *FlateWriter) {
 	if fw == nil {
 		return
 	}
-	if cap(fw.seqs) > 24576 {
+	if cap(fw.seqs) > 40960 {
 		fw.seqs = make([]pngFlateLZSeq, 0, pngFlateInitSeqCap)
 	}
-	if cap(fw.lits) > 65536 {
+	if cap(fw.lits) > 131072 {
 		fw.lits = make([]byte, 0, pngFlateInitLitCap)
 	} else {
 		fw.lits = fw.lits[:0]

@@ -71,12 +71,26 @@ type ColorSpace struct {
 	Transform ColorTransform
 }
 
-// 常用预定义颜色变量
+// 常用预定义颜色变量与sRGB线性转换加速查找表
 var (
-	Transparent = Color{0, 0, 0, 0}
-	Black       = Color{0, 0, 0, 1}
-	White       = Color{1, 1, 1, 1}
+	Transparent     = Color{0, 0, 0, 0}
+	Black           = Color{0, 0, 0, 1}
+	White           = Color{1, 1, 1, 1}
+	srgbToLinearLUT [257]float32
+	linearToSRGBLUT [4098]float32
 )
+
+// init 预计算sRGB与线性亮度双向转换查找表
+func init() {
+	for i := range 256 {
+		srgbToLinearLUT[i] = float32(srgbToLinear(float64(i) / 255.0))
+	}
+	srgbToLinearLUT[256] = 1
+	for i := range 4097 {
+		linearToSRGBLUT[i] = float32(linearToSRGB(float64(i) / 4096.0))
+	}
+	linearToSRGBLUT[4097] = 1
+}
 
 // SRGB 返回标准sRGB色彩空间
 // 返回: ColorSpace sRGB色彩空间
@@ -177,152 +191,6 @@ func FromStdColor(c color.Color) Color {
 	return Color{R: float32(r) * inv, G: float32(g) * inv, B: float32(b) * inv, A: float32(a) / 65535.0}
 }
 
-// WithAlpha 返回替换透明度后的颜色副本
-// 入参: a 新透明度
-// 返回: Color 颜色副本
-func (c Color) WithAlpha(a float32) Color {
-	c.A = clampUnit32(a)
-	return c
-}
-
-// MulAlpha 返回按比例缩放透明度后的颜色副本
-// 入参: factor 透明度乘子
-// 返回: Color 颜色副本
-func (c Color) MulAlpha(factor float32) Color {
-	c.A = clampUnit32(c.A * factor)
-	return c
-}
-
-// Premul 返回预乘透明度后的浮点颜色
-// 返回: Color 预乘颜色
-func (c Color) Premul() Color {
-	a := clampUnit32(c.A)
-	return Color{R: c.R * a, G: c.G * a, B: c.B * a, A: a}
-}
-
-// ToRGBA8 将非预乘颜色量化为预乘八位color.RGBA
-// 返回: color.RGBA 预乘八位颜色
-func (c Color) ToRGBA8() color.RGBA {
-	a := clampUnit32(c.A)
-	return color.RGBA{
-		R: clampByte(float64(c.R*a) * 255.0),
-		G: clampByte(float64(c.G*a) * 255.0),
-		B: clampByte(float64(c.B*a) * 255.0),
-		A: clampByte(float64(a) * 255.0),
-	}
-}
-
-// ToNRGBA8 将非预乘颜色量化为八位color.NRGBA
-// 返回: color.NRGBA 非预乘八位颜色
-func (c Color) ToNRGBA8() color.NRGBA {
-	return color.NRGBA{
-		R: clampByte(float64(c.R) * 255.0),
-		G: clampByte(float64(c.G) * 255.0),
-		B: clampByte(float64(c.B) * 255.0),
-		A: clampByte(float64(c.A) * 255.0),
-	}
-}
-
-// ToRGBA64 将非预乘颜色量化为预乘十六位color.RGBA64
-// 返回: color.RGBA64 预乘十六位颜色
-func (c Color) ToRGBA64() color.RGBA64 {
-	a := clampUnit32(c.A)
-	return color.RGBA64{
-		R: clampUint16(float64(c.R*a) * 65535.0),
-		G: clampUint16(float64(c.G*a) * 65535.0),
-		B: clampUint16(float64(c.B*a) * 65535.0),
-		A: clampUint16(float64(a) * 65535.0),
-	}
-}
-
-// Lerp 在预乘空间内按因子t线性插值到目标颜色
-// 入参: other 目标颜色, t 插值因子
-// 返回: Color 非预乘插值颜色
-func (c Color) Lerp(other Color, t float32) Color {
-	u := 1 - t
-	a := c.A*u + other.A*t
-	if a <= 1e-7 {
-		return Transparent
-	}
-	inv := 1 / a
-	return Color{
-		R: (c.R*c.A*u + other.R*other.A*t) * inv,
-		G: (c.G*c.A*u + other.G*other.A*t) * inv,
-		B: (c.B*c.A*u + other.B*other.A*t) * inv,
-		A: a,
-	}
-}
-
-// LerpOklab 按CSS Color 4规范在预乘Alpha的Oklab感知均匀空间内插值到目标颜色
-// 入参: other 目标颜色, t 插值因子
-// 返回: Color 感知均匀插值颜色
-func (c Color) LerpOklab(other Color, t float32) Color {
-	ft := float64(t)
-	fu := 1 - ft
-	w1 := float64(clampUnit32(c.A)) * fu
-	w2 := float64(clampUnit32(other.A)) * ft
-	alpha := w1 + w2
-	if alpha <= 1e-7 {
-		return Transparent
-	}
-	l1, a1, b1 := linearSRGBToOklab(srgbToLinear(float64(c.R)), srgbToLinear(float64(c.G)), srgbToLinear(float64(c.B)))
-	l2, a2, b2 := linearSRGBToOklab(srgbToLinear(float64(other.R)), srgbToLinear(float64(other.G)), srgbToLinear(float64(other.B)))
-	inv := 1 / alpha
-	r, g, b := oklabToLinearSRGB((l1*w1+l2*w2)*inv, (a1*w1+a2*w2)*inv, (b1*w1+b2*w2)*inv)
-	return Color{
-		R: float32(linearToSRGB(r)),
-		G: float32(linearToSRGB(g)),
-		B: float32(linearToSRGB(b)),
-		A: float32(alpha),
-	}
-}
-
-// IsLinear 判断色彩空间是否为线性sRGB
-// 返回: bool 是否为线性sRGB
-func (cs ColorSpace) IsLinear() bool {
-	return cs.Transform == nil && cs.Primaries == PrimariesSRGB && cs.Transfer == TransferLinear
-}
-
-// IsSRGB 判断色彩空间是否为标准sRGB
-// 返回: bool 是否为标准sRGB
-func (cs ColorSpace) IsSRGB() bool {
-	return cs.Transform == nil && cs.Primaries == PrimariesSRGB && cs.Transfer == TransferSRGB
-}
-
-// ToLinear 将当前色彩空间下的非预乘颜色转换到线性sRGB
-// 入参: c 源色彩空间颜色
-// 返回: Color 线性sRGB颜色
-func (cs ColorSpace) ToLinear(c Color) Color {
-	if cs.IsLinear() {
-		return c
-	}
-	if cs.Transform != nil {
-		in := [3]float64{float64(c.R), float64(c.G), float64(c.B)}
-		if rgb, err := cs.Transform.ToLinearSRGB(in[:], IntentRelativeColorimetric); err == nil {
-			return Color{R: float32(rgb[0]), G: float32(rgb[1]), B: float32(rgb[2]), A: c.A}
-		}
-	}
-	r, g, b := decodeTransfer(cs, float64(c.R)), decodeTransfer(cs, float64(c.G)), decodeTransfer(cs, float64(c.B))
-	r, g, b = primariesToLinearSRGB(cs.Primaries, r, g, b)
-	return Color{R: float32(r), G: float32(g), B: float32(b), A: c.A}
-}
-
-// FromLinear 将线性sRGB非预乘颜色转换到当前色彩空间
-// 入参: c 线性sRGB颜色
-// 返回: Color 目标色彩空间颜色
-func (cs ColorSpace) FromLinear(c Color) Color {
-	if cs.IsLinear() {
-		return c
-	}
-	if cs.Transform != nil {
-		if comps, err := cs.Transform.FromLinearSRGB([3]float64{float64(c.R), float64(c.G), float64(c.B)}, IntentRelativeColorimetric); err == nil && len(comps) >= 3 {
-			return Color{R: float32(comps[0]), G: float32(comps[1]), B: float32(comps[2]), A: c.A}
-		}
-	}
-	r, g, b := linearSRGBToPrimaries(cs.Primaries, float64(c.R), float64(c.G), float64(c.B))
-	return Color{R: float32(encodeTransfer(cs, r)), G: float32(encodeTransfer(cs, g)), B: float32(encodeTransfer(cs, b)), A: c.A}
-}
-
 // ToneMapHDR 对超出SDR范围的线性HDR颜色执行平滑亮压色调映射
 // 入参: c 线性HDR颜色, peakNits 峰值亮度（0采用1000）
 // 返回: Color 映射到SDR范围的线性颜色
@@ -390,6 +258,40 @@ func encodeTransfer(cs ColorSpace, v float64) float64 {
 	default:
 		return linearToSRGB(v)
 	}
+}
+
+// srgbToLinearFast 通过256项查找表与线性插值快速将[0,1]内sRGB分量解码为线性亮度，越界回退精确公式
+// 入参: v sRGB分量
+// 返回: float32 线性分量
+func srgbToLinearFast(v float32) float32 {
+	if v >= 0 && v <= 1 {
+		f := v * 255
+		i := int(f)
+		t := f - float32(i)
+		a := srgbToLinearLUT[i]
+		return a + (srgbToLinearLUT[i+1]-a)*t
+	}
+	return float32(srgbToLinear(float64(v)))
+}
+
+// linearToSRGBFast 通过4096项查找表与线性插值快速将[0,1]内线性亮度编码为sRGB分量，暗部与越界使用精确公式
+// 入参: v 线性分量
+// 返回: float32 sRGB分量
+func linearToSRGBFast(v float32) float32 {
+	if v >= 0 && v <= 1 {
+		if v <= 0.0031308 {
+			return v * 12.92
+		}
+		if v == 1 {
+			return 1
+		}
+		f := v * 4096
+		i := int(f)
+		t := f - float32(i)
+		a := linearToSRGBLUT[i]
+		return a + (linearToSRGBLUT[i+1]-a)*t
+	}
+	return float32(linearToSRGB(float64(v)))
 }
 
 // srgbToLinear 按IEC 61966-2-1将sRGB分量解码为线性亮度（保留负值扩展）
@@ -565,4 +467,156 @@ func clampUint16(v float64) uint16 {
 		return 65535
 	}
 	return uint16(v + 0.5)
+}
+
+// WithAlpha 返回替换透明度后的颜色副本
+// 入参: a 新透明度
+// 返回: Color 颜色副本
+func (c Color) WithAlpha(a float32) Color {
+	c.A = clampUnit32(a)
+	return c
+}
+
+// MulAlpha 返回按比例缩放透明度后的颜色副本
+// 入参: factor 透明度乘子
+// 返回: Color 颜色副本
+func (c Color) MulAlpha(factor float32) Color {
+	c.A = clampUnit32(c.A * factor)
+	return c
+}
+
+// Premul 返回预乘透明度后的浮点颜色
+// 返回: Color 预乘颜色
+func (c Color) Premul() Color {
+	a := clampUnit32(c.A)
+	return Color{R: c.R * a, G: c.G * a, B: c.B * a, A: a}
+}
+
+// ToRGBA8 将非预乘颜色量化为预乘八位color.RGBA
+// 返回: color.RGBA 预乘八位颜色
+func (c Color) ToRGBA8() color.RGBA {
+	a := clampUnit32(c.A)
+	return color.RGBA{
+		R: clampByte(float64(c.R*a) * 255.0),
+		G: clampByte(float64(c.G*a) * 255.0),
+		B: clampByte(float64(c.B*a) * 255.0),
+		A: clampByte(float64(a) * 255.0),
+	}
+}
+
+// ToNRGBA8 将非预乘颜色量化为八位color.NRGBA
+// 返回: color.NRGBA 非预乘八位颜色
+func (c Color) ToNRGBA8() color.NRGBA {
+	return color.NRGBA{
+		R: clampByte(float64(c.R) * 255.0),
+		G: clampByte(float64(c.G) * 255.0),
+		B: clampByte(float64(c.B) * 255.0),
+		A: clampByte(float64(c.A) * 255.0),
+	}
+}
+
+// ToRGBA64 将非预乘颜色量化为预乘十六位color.RGBA64
+// 返回: color.RGBA64 预乘十六位颜色
+func (c Color) ToRGBA64() color.RGBA64 {
+	a := clampUnit32(c.A)
+	return color.RGBA64{
+		R: clampUint16(float64(c.R*a) * 65535.0),
+		G: clampUint16(float64(c.G*a) * 65535.0),
+		B: clampUint16(float64(c.B*a) * 65535.0),
+		A: clampUint16(float64(a) * 65535.0),
+	}
+}
+
+// Lerp 在预乘空间内按因子t线性插值到目标颜色
+// 入参: other 目标颜色, t 插值因子
+// 返回: Color 非预乘插值颜色
+func (c Color) Lerp(other Color, t float32) Color {
+	u := 1 - t
+	a := c.A*u + other.A*t
+	if a <= 1e-7 {
+		return Transparent
+	}
+	inv := 1 / a
+	return Color{
+		R: (c.R*c.A*u + other.R*other.A*t) * inv,
+		G: (c.G*c.A*u + other.G*other.A*t) * inv,
+		B: (c.B*c.A*u + other.B*other.A*t) * inv,
+		A: a,
+	}
+}
+
+// LerpOklab 按CSS Color 4规范在预乘Alpha的Oklab感知均匀空间内插值到目标颜色
+// 入参: other 目标颜色, t 插值因子
+// 返回: Color 感知均匀插值颜色
+func (c Color) LerpOklab(other Color, t float32) Color {
+	ft := float64(t)
+	fu := 1 - ft
+	w1 := float64(clampUnit32(c.A)) * fu
+	w2 := float64(clampUnit32(other.A)) * ft
+	alpha := w1 + w2
+	if alpha <= 1e-7 {
+		return Transparent
+	}
+	l1, a1, b1 := linearSRGBToOklab(srgbToLinear(float64(c.R)), srgbToLinear(float64(c.G)), srgbToLinear(float64(c.B)))
+	l2, a2, b2 := linearSRGBToOklab(srgbToLinear(float64(other.R)), srgbToLinear(float64(other.G)), srgbToLinear(float64(other.B)))
+	inv := 1 / alpha
+	r, g, b := oklabToLinearSRGB((l1*w1+l2*w2)*inv, (a1*w1+a2*w2)*inv, (b1*w1+b2*w2)*inv)
+	return Color{
+		R: float32(linearToSRGB(r)),
+		G: float32(linearToSRGB(g)),
+		B: float32(linearToSRGB(b)),
+		A: float32(alpha),
+	}
+}
+
+// IsLinear 判断色彩空间是否为线性sRGB
+// 返回: bool 是否为线性sRGB
+func (cs ColorSpace) IsLinear() bool {
+	return cs.Transform == nil && cs.Primaries == PrimariesSRGB && cs.Transfer == TransferLinear
+}
+
+// IsSRGB 判断色彩空间是否为标准sRGB
+// 返回: bool 是否为标准sRGB
+func (cs ColorSpace) IsSRGB() bool {
+	return cs.Transform == nil && cs.Primaries == PrimariesSRGB && cs.Transfer == TransferSRGB
+}
+
+// ToLinear 将当前色彩空间下的非预乘颜色转换到线性sRGB
+// 入参: c 源色彩空间颜色
+// 返回: Color 线性sRGB颜色
+func (cs ColorSpace) ToLinear(c Color) Color {
+	if cs.IsLinear() {
+		return c
+	}
+	if cs.IsSRGB() {
+		return Color{R: srgbToLinearFast(c.R), G: srgbToLinearFast(c.G), B: srgbToLinearFast(c.B), A: c.A}
+	}
+	if cs.Transform != nil {
+		in := [3]float64{float64(c.R), float64(c.G), float64(c.B)}
+		if rgb, err := cs.Transform.ToLinearSRGB(in[:], IntentRelativeColorimetric); err == nil {
+			return Color{R: float32(rgb[0]), G: float32(rgb[1]), B: float32(rgb[2]), A: c.A}
+		}
+	}
+	r, g, b := decodeTransfer(cs, float64(c.R)), decodeTransfer(cs, float64(c.G)), decodeTransfer(cs, float64(c.B))
+	r, g, b = primariesToLinearSRGB(cs.Primaries, r, g, b)
+	return Color{R: float32(r), G: float32(g), B: float32(b), A: c.A}
+}
+
+// FromLinear 将线性sRGB非预乘颜色转换到当前色彩空间
+// 入参: c 线性sRGB颜色
+// 返回: Color 目标色彩空间颜色
+func (cs ColorSpace) FromLinear(c Color) Color {
+	if cs.IsLinear() {
+		return c
+	}
+	if cs.IsSRGB() {
+		return Color{R: linearToSRGBFast(c.R), G: linearToSRGBFast(c.G), B: linearToSRGBFast(c.B), A: c.A}
+	}
+	if cs.Transform != nil {
+		if comps, err := cs.Transform.FromLinearSRGB([3]float64{float64(c.R), float64(c.G), float64(c.B)}, IntentRelativeColorimetric); err == nil && len(comps) >= 3 {
+			return Color{R: float32(comps[0]), G: float32(comps[1]), B: float32(comps[2]), A: c.A}
+		}
+	}
+	r, g, b := linearSRGBToPrimaries(cs.Primaries, float64(c.R), float64(c.G), float64(c.B))
+	return Color{R: float32(encodeTransfer(cs, r)), G: float32(encodeTransfer(cs, g)), B: float32(encodeTransfer(cs, b)), A: c.A}
 }

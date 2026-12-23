@@ -35,11 +35,13 @@ const (
 	PixelGray8
 	PixelGray16
 	PixelGray1
-	surfacePoolMaxItemBytes = 36 << 20
-	surfacePoolSmallTiers   = 16
+	surfacePoolMaxItemBytes    = 36 << 20
+	surfacePoolMaxHotItemBytes = 4 << 20
+	surfacePoolSmallTiers      = 16
+	surfaceMaxAllocBytes       = (uint64(1) << (31 + (^uint(0)>>63)*16)) - 1
 )
 
-// surfacePoolMaxTotalBytes、surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存按核自适应热池上限、分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
+// surfacePoolMaxTotalBytes、surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存低水位强热池上限、分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
 var (
 	surfacePoolMaxTotalBytes = surfacePoolDefaultMaxBytes()
 	surfacePoolSizes         = [surfacePoolSmallTiers]int{
@@ -61,10 +63,10 @@ var (
 		36 << 20,
 	}
 	surfacePoolTierCaps = [surfacePoolSmallTiers]int{
-		24, 24, 24, 24,
-		16, 16, 16, 16,
-		16, 16, 16, 8,
-		6, 6, 2, 2,
+		12, 12, 12, 12,
+		8, 8, 6, 4,
+		2, 2, 0, 0,
+		0, 0, 0, 0,
 	}
 	ycbcrCrToR        [256]int32
 	ycbcrCbToG        [256]int32
@@ -111,17 +113,17 @@ type surfacePoolBucket struct {
 	entries []*pooledBuf
 }
 
-// surfaceBufPool 对36MiB及以下条带与200..300DPI A4整页画布维持按核自适应有界强引用热池（满载溢流sync.Pool）
+// surfaceBufPool 对4MiB及以下常规条带维持低水位强引用热池(总上限<=32MiB)，超出强热槽或大于4MiB的大缓冲全部溢流至sync.Pool随GC自动回收
 type surfaceBufPool struct {
 	buckets    [surfacePoolSmallTiers]surfacePoolBucket
 	overflow   [surfacePoolSmallTiers]sync.Pool
 	totalBytes atomic.Int64
 }
 
-// surfacePoolDefaultMaxBytes 按CPU核心数计算强引用热池字节上限(72MiB..256MiB)
+// surfacePoolDefaultMaxBytes 按CPU核心数计算低水位强引用热池字节上限(16MiB..32MiB)
 // 返回: int64 强热池总字节上限
 func surfacePoolDefaultMaxBytes() int64 {
-	return min(max(int64(runtime.GOMAXPROCS(0))*(12<<20), 72<<20), 256<<20)
+	return min(max(int64(runtime.GOMAXPROCS(0))*(4<<20), 16<<20), 32<<20)
 }
 
 // init 预计算YCbCr到RGB精确整数查找表与1-bit位展开RGBA8查找表
@@ -687,36 +689,40 @@ func surfacePoolTier(size int) (int, int) {
 	return -1, size
 }
 
-// get 从强热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
+// get 从低水位强热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
 // 入参: size 所需字节数
 // 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
 func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 	tier, allocCap := surfacePoolTier(size)
-	if tier < 0 || surfacePoolTierCaps[tier] == 0 {
+	if tier < 0 {
 		return make([]byte, size), nil, 0
 	}
 	var pb *pooledBuf
-	b := &p.buckets[tier]
-	b.mu.Lock()
-	if n := len(b.entries); n > 0 {
-		pb = b.entries[n-1]
-		b.entries[n-1] = nil
-		b.entries = b.entries[:n-1]
+	if surfacePoolTierCaps[tier] > 0 {
+		b := &p.buckets[tier]
+		b.mu.Lock()
+		if n := len(b.entries); n > 0 {
+			pb = b.entries[n-1]
+			b.entries[n-1] = nil
+			b.entries = b.entries[:n-1]
+		}
+		b.mu.Unlock()
 	}
-	b.mu.Unlock()
 	if pb != nil {
 		p.totalBytes.Add(-int64(cap(pb.buf)))
 	} else if v := p.overflow[tier].Get(); v != nil {
 		pb = v.(*pooledBuf)
 	} else if next := tier + 1; next < surfacePoolSmallTiers && surfacePoolSizes[next] <= allocCap*2 {
-		nb := &p.buckets[next]
-		nb.mu.Lock()
-		if n := len(nb.entries); n > 0 {
-			pb = nb.entries[n-1]
-			nb.entries[n-1] = nil
-			nb.entries = nb.entries[:n-1]
+		if surfacePoolTierCaps[next] > 0 {
+			nb := &p.buckets[next]
+			nb.mu.Lock()
+			if n := len(nb.entries); n > 0 {
+				pb = nb.entries[n-1]
+				nb.entries[n-1] = nil
+				nb.entries = nb.entries[:n-1]
+			}
+			nb.mu.Unlock()
 		}
-		nb.mu.Unlock()
 		if pb != nil {
 			p.totalBytes.Add(-int64(cap(pb.buf)))
 		} else if v := p.overflow[next].Get(); v != nil {
@@ -729,7 +735,7 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 	return pb.buf[:size], pb, pb.gen.Add(1)
 }
 
-// put 凭借出代际CAS原子幂等归还分档缓冲切片，36MiB及以下受按核自适应强热池与sync.Pool溢流管理
+// put 凭借出代际CAS原子幂等归还分档缓冲切片，4MiB及以下受低水位强热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
 // 入参: pb 池归还句柄, expected 借出时的奇数代际
 func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
 	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {
@@ -739,9 +745,13 @@ func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
 	if len(pb.buf) == 0 || tier < 0 || tier >= len(surfacePoolTierCaps) {
 		return
 	}
-	maxCount := surfacePoolTierCaps[tier]
 	allocCap := int64(cap(pb.buf))
-	if maxCount == 0 || allocCap > surfacePoolMaxItemBytes {
+	if allocCap > surfacePoolMaxItemBytes {
+		return
+	}
+	maxCount := surfacePoolTierCaps[tier]
+	if maxCount == 0 || allocCap > surfacePoolMaxHotItemBytes {
+		p.overflow[tier].Put(pb)
 		return
 	}
 	for {
@@ -790,7 +800,7 @@ func validYCbCrImage(src *image.YCbCr, b image.Rectangle) bool {
 	return c0 >= 0 && cLast >= c0 && cLast < len(src.Cb) && cLast < len(src.Cr)
 }
 
-// surfaceRowBytes 计算给定宽度与像素格式的单行有效字节数并检测整数溢出
+// surfaceRowBytes 计算给定宽度与像素格式的单行有效字节数并检测整数溢出与系统可寻址上限
 // 入参: w 宽度, format 像素格式
 // 返回: int 单行字节数, bool 是否合法
 func surfaceRowBytes(w int, format PixelFormat) (int, bool) {
@@ -801,13 +811,13 @@ func surfaceRowBytes(w int, format PixelFormat) (int, bool) {
 		return (w-1)/8 + 1, true
 	}
 	bpp := format.BytesPerPixel()
-	if int64(w) > int64(math.MaxInt)/int64(bpp) {
+	if uint64(w) > surfaceMaxAllocBytes/uint64(bpp) {
 		return 0, false
 	}
 	return w * bpp, true
 }
 
-// surfaceByteLayout 校验表面尺寸并计算行步幅与总字节数
+// surfaceByteLayout 校验表面尺寸并计算行步幅与总字节数，拦截乘积溢出及超出系统可寻址上限的分配请求
 // 入参: w 宽度, h 高度, format 像素格式
 // 返回: int 行步幅, int 总字节数, error 参数错误
 func surfaceByteLayout(w, h int, format PixelFormat) (int, int, error) {
@@ -818,7 +828,7 @@ func surfaceByteLayout(w, h int, format PixelFormat) (int, int, error) {
 	if !ok {
 		return 0, 0, ErrInvalid
 	}
-	if int64(h) > int64(math.MaxInt)/int64(stride) {
+	if uint64(h) > surfaceMaxAllocBytes/uint64(stride) {
 		return 0, 0, ErrInvalid
 	}
 	return stride, stride * h, nil

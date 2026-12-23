@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build arm64
+//go:build arm64 && !purego
 
 package gfxgo
 
@@ -66,6 +66,11 @@ func blendSolidSpanNEON(dst *byte, srcRGBA uint32, inv uint32, count int)
 //go:noescape
 func blitGlyphSolidNEON(dst, alpha *byte, srcRGBA uint32, count int, dstOpaque uint32)
 
+// blitGlyphRectSolidNEON 使用NEON内核整块执行不透明纯色字形2D矩形Alpha8覆盖率合成
+//
+//go:noescape
+func blitGlyphRectSolidNEON(dst *byte, dstStride int, alpha *byte, alphaStride int, srcRGBA uint32, w, h int, dstOpaque uint32)
+
 // blendPremulRowNEON 使用NEON内核执行预乘RGBA8源行SrcOver合成
 //
 //go:noescape
@@ -90,6 +95,21 @@ func extractRGBAMCU420OpaqueNEON(pix *byte, stride int, yBlocks *[4][64]int32, c
 //
 //go:noescape
 func jpegFDCTLLMNEON(b *[64]int32)
+
+// jpegQuantizeNaturalNEON 使用NEON内核按自然序无除法量化8x8块并同步产出64-bit非零位图
+//
+//go:noescape
+func jpegQuantizeNaturalNEON(raw, half *int32, recip *uint32, dst *int16) uint64
+
+// jpegFDCTQuantZigZagNEON 使用NEON融合单核执行FDCT、无除法量化、ZigZag重排并产出64-bit非零位图
+//
+//go:noescape
+func jpegFDCTQuantZigZagNEON(raw *int32, half *int32, recip *uint32, zz *int16) uint64
+
+// jpegMCU420ToRGBANEON 使用NEON内核零拷贝将16x16的4:2:0 MCU四个亮度块与色度块单次直出不透明RGBA8
+//
+//go:noescape
+func jpegMCU420ToRGBANEON(dst *byte, stride int, yBlk *uint8, cbBlk, crBlk *uint8)
 
 // rgbaAllOpaqueNEON 使用NEON内核检查RGBA像素行Alpha通道是否全为255
 //
@@ -195,6 +215,46 @@ func pngUnfilterPaeth4NEON(cur, prev *byte, n int)
 //
 //go:noescape
 func flateMatchLenNEON(a, b *byte, maxLen int) int
+
+// flateWriteSeqsAsm 使用ARM64全寄存器热循环与shortDistPack高速写出DEFLATE LZ77序列比特流
+//
+//go:noescape
+func flateWriteSeqsAsm(st *flateWriteSeqsState)
+
+// resampleHorizGray8BilinearU16NEON 使用NEON内核执行Gray8双线性14位定点水平卷积
+//
+//go:noescape
+func resampleHorizGray8BilinearU16NEON(sRow *byte, taps *horizBilinearTap, hRow *[4]uint16, outN int)
+
+// resampleHorizGray8MultiU16NEON 使用NEON内核执行Gray8多tap非负14位定点水平卷积
+//
+//go:noescape
+func resampleHorizGray8MultiU16NEON(sRow *byte, taps *axisTap, tapOff *int, tapLen *int, hRow *[4]uint16, outN int)
+
+// resampleHorizCubicI16NEON 使用NEON内核执行RGBA8双三次4-tap有符号14位定点水平卷积
+//
+//go:noescape
+func resampleHorizCubicI16NEON(sRow *byte, taps *horizCubicTap, hRow *[4]int16, outN int)
+
+// writeVertCubicI16RowNEON 使用NEON内核执行双三次4-tap有符号定点垂直卷积并输出RGBA8行
+//
+//go:noescape
+func writeVertCubicI16RowNEON(dRow *byte, r0, r1, r2, r3 *[4]int16, tapW *int32, outW int, forceOpaque uint32)
+
+// writeAlphaMaskFillNEON 使用NEON 16B内核向Alpha8掩码跨度填充固定覆盖率
+//
+//go:noescape
+func writeAlphaMaskFillNEON(dst *byte, n int, cov uint32)
+
+// writeAlphaMaskMulNEON 使用NEON 16B内核将前序Alpha8掩码按精确div255乘以cov写入目标跨度
+//
+//go:noescape
+func writeAlphaMaskMulNEON(dst, prev *byte, n int, cov uint32)
+
+// fillRadialGradSpanOpaqueNEON 使用ARM64双精度FSQRTD双路内核填充同心圆径向渐变Span
+//
+//go:noescape
+func fillRadialGradSpanOpaqueNEON(dst *byte, lut *uint32, rx, ry, m0, m3, scale, r1Sq float64, count int)
 
 // simdAdler32Update 通过NEON内核增量更新Adler-32校验和并处理尾段
 // 入参: adler 当前校验和, p 待累加字节切片
@@ -353,7 +413,7 @@ func simdBlendSolidSpan(dst []byte, sr, sg, sb, sa uint8, count int) {
 	}
 }
 
-// simdBlitGlyphRectSolid 按行通过NEON内核执行不透明纯色字形2D矩形合成
+// simdBlitGlyphRectSolid 通过NEON 2D矩形整块内核执行不透明纯色字形合成
 // 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, r/g/b 源颜色, w 宽度, h 高度, dstOpaque 目标表面是否全不透明
 func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride int, r, g, b uint8, w, h int, dstOpaque bool) {
 	if w <= 0 || h <= 0 {
@@ -363,22 +423,14 @@ func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride
 		simdBlitGlyphRectSolidGeneric(dst, dstStride, alpha, alphaStride, r, g, b, w, h, dstOpaque)
 		return
 	}
-	vec := w &^ 3
+	_ = dst[(h-1)*dstStride+w*4-1]
+	_ = alpha[(h-1)*alphaStride+w-1]
 	srcRGBA := uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
 	var opFlag uint32
 	if dstOpaque {
 		opFlag = 1
 	}
-	for y := range h {
-		dRow := dst[y*dstStride:]
-		aRow := alpha[y*alphaStride:]
-		_ = dRow[w*4-1]
-		_ = aRow[w-1]
-		blitGlyphSolidNEON(&dRow[0], &aRow[0], srcRGBA, vec, opFlag)
-		if vec < w {
-			simdBlitGlyphSolidGeneric(dRow[vec*4:], aRow[vec:], r, g, b, w-vec, dstOpaque)
-		}
-	}
+	blitGlyphRectSolidNEON(&dst[0], dstStride, &alpha[0], alphaStride, srcRGBA, w, h, opFlag)
 }
 
 // simdBlendPremulRow 通过NEON内核执行预乘RGBA8行SrcOver合成
@@ -465,18 +517,18 @@ func simdJPEGFDCTLLM(b *[64]int32) {
 	jpegFDCTLLMNEON(b)
 }
 
-// simdJPEGQuantizeNatural 按自然序无除法量化8x8块并产出64-bit非零位图
+// simdJPEGQuantizeNatural 通过NEON内核按自然序无除法量化8x8块并产出64-bit非零位图
 // 入参: raw 8x8 FDCT系数块, half 自然序半步长表, recip 自然序32位倒数表, dst 自然序int16量化输出
 // 返回: uint64 64-bit自然序非零位图
 func simdJPEGQuantizeNatural(raw *[64]int32, half *[64]int32, recip *[64]uint32, dst *[64]int16) uint64 {
-	return simdJPEGQuantizeNaturalGeneric(raw, half, recip, dst)
+	return jpegQuantizeNaturalNEON(&raw[0], &half[0], &recip[0], &dst[0])
 }
 
-// simdJPEGFDCTQuantZigZag 执行FDCT、无除法量化与ZigZag重排并产出64-bit ZigZag非零位图
+// simdJPEGFDCTQuantZigZag 通过NEON融合单核执行FDCT、无除法量化与ZigZag直出并产出64-bit ZigZag非零位图
 // 入参: raw 8x8电平平移像素块, qt 量化表, zz ZigZag序量化输出块
 // 返回: uint64 64-bit ZigZag序非零位图
 func simdJPEGFDCTQuantZigZag(raw *[64]int32, qt *jpegQuantTable, zz *[64]int16) uint64 {
-	return simdJPEGFDCTQuantZigZagGeneric(raw, qt, zz)
+	return jpegFDCTQuantZigZagNEON(&raw[0], &qt.natHalf[0], &qt.natRecip[0], &zz[0])
 }
 
 // simdRGBAAllOpaque 通过NEON 64B/拍内核检查RGBA行像素是否全不透明
@@ -562,22 +614,11 @@ func simdYCbCr420DualRowToRGBA(dst0, dst1, yRow0, yRow1, cbRow, crRow []byte, pa
 	}
 }
 
-// simdJPEGMCU420ToRGBA 通过NEON双行共享色度内核直出16x16的4:2:0 MCU不透明RGBA8像素块
+// simdJPEGMCU420ToRGBA 通过NEON零拷贝单核直出16x16的4:2:0 MCU不透明RGBA8像素块
 // 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块
 func simdJPEGMCU420ToRGBA(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
 	_ = dst[15*stride+63]
-	var y0, y1 [16]byte
-	for cy := range 8 {
-		ySub := (cy >> 2) * 2
-		yRowInBlk := (cy & 3) * 16
-		copy(y0[:8], yBlk[ySub][yRowInBlk:yRowInBlk+8])
-		copy(y0[8:], yBlk[ySub+1][yRowInBlk:yRowInBlk+8])
-		copy(y1[:8], yBlk[ySub][yRowInBlk+8:yRowInBlk+16])
-		copy(y1[8:], yBlk[ySub+1][yRowInBlk+8:yRowInBlk+16])
-		d0 := dst[(cy*2)*stride : (cy*2)*stride+64]
-		d1 := dst[(cy*2+1)*stride : (cy*2+1)*stride+64]
-		ycbcr420DualRowToRGBANEON(&d0[0], &d1[0], &y0[0], &y1[0], &cbBlk[cy*8], &crBlk[cy*8], 8)
-	}
+	jpegMCU420ToRGBANEON(&dst[0], stride, &yBlk[0][0], &cbBlk[0], &crBlk[0])
 }
 
 // simdMipmap2x2RGBA8 通过NEON内核精确计算2x2盒式平均降采样
@@ -853,9 +894,135 @@ func simdFlateMatchLen(a, b []byte, maxLen int) int {
 	return flateMatchLenNEON(&a[0], &b[0], maxLen)
 }
 
-// simdFlateWriteSeqs 在arm64平台回退优化纯Go 256项shortDistPack融合写出
+// simdFlateWriteSeqs 在ARM64平台调用全寄存器汇编热循环写出DEFLATE LZ77序列
 // 入参: st 序列比特流游标与查表状态
-// 返回: bool 恒为false
-func simdFlateWriteSeqs(_ *flateWriteSeqsState) bool {
-	return false
+// 返回: bool 是否由汇编内核处理
+func simdFlateWriteSeqs(st *flateWriteSeqsState) bool {
+	flateWriteSeqsAsm(st)
+	return true
+}
+
+// simdResampleHorizGray8BilinearU16 通过NEON内核执行Gray8双线性14位定点水平卷积
+// 入参: sRow 8位灰度源行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8BilinearU16(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	if outN < 4 {
+		simdResampleHorizGray8BilinearU16Generic(sRow, taps, hRow, outN)
+		return
+	}
+	_ = taps[outN-1]
+	_ = hRow[outN-1]
+	vec := outN &^ 3
+	resampleHorizGray8BilinearU16NEON(&sRow[0], &taps[0], &hRow[0], vec)
+	if vec < outN {
+		simdResampleHorizGray8BilinearU16Generic(sRow, taps[vec:], hRow[vec:], outN-vec)
+	}
+}
+
+// simdResampleHorizGray8MultiU16 通过NEON内核执行Gray8多tap非负14位定点水平卷积
+// 入参: sRow 8位灰度源行, taps 权重数组, tapOff 偏移数组, tapLen 长度数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8MultiU16(sRow []byte, taps []axisTap, tapOff, tapLen []int, hRow [][4]uint16, outN int) {
+	if outN <= 0 || len(taps) == 0 {
+		return
+	}
+	_ = hRow[outN-1]
+	_ = tapOff[outN-1]
+	_ = tapLen[outN-1]
+	resampleHorizGray8MultiU16NEON(&sRow[0], &taps[0], &tapOff[0], &tapLen[0], &hRow[0], outN)
+}
+
+// simdResampleHorizCubicI16 通过NEON内核执行RGBA8双三次有符号14位定点水平卷积
+// 入参: sRow 源RGBA8行, taps 24B紧凑双三次采样权重数组, hRow 输出有符号int16行, outN 输出像素数
+func simdResampleHorizCubicI16(sRow []byte, taps []horizCubicTap, hRow [][4]int16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	_ = taps[outN-1]
+	_ = hRow[outN-1]
+	resampleHorizCubicI16NEON(&sRow[0], &taps[0], &hRow[0], outN)
+}
+
+// simdWriteVertCubicI16Row 通过NEON内核执行双三次有符号定点垂直卷积输出
+// 入参: dRow 目标RGBA8行, tapRows 4行有符号int16采样行, tapW 4个14位定点垂直权重, outW 输出宽度, forceOpaque 是否强制不透明
+func simdWriteVertCubicI16Row(dRow []byte, tapRows [4][][4]int16, tapW [4]int32, outW int, forceOpaque bool) {
+	if outW <= 0 {
+		return
+	}
+	if outW < 4 {
+		simdWriteVertCubicI16RowGeneric(dRow, tapRows, tapW, outW, forceOpaque)
+		return
+	}
+	_ = dRow[outW*4-1]
+	_ = tapRows[0][outW-1]
+	_ = tapRows[1][outW-1]
+	_ = tapRows[2][outW-1]
+	_ = tapRows[3][outW-1]
+	var opFlag uint32
+	if forceOpaque {
+		opFlag = 1
+	}
+	vec := outW &^ 3
+	writeVertCubicI16RowNEON(&dRow[0], &tapRows[0][0], &tapRows[1][0], &tapRows[2][0], &tapRows[3][0], &tapW[0], vec, opFlag)
+	if vec < outW {
+		tailRows := [4][][4]int16{tapRows[0][vec:], tapRows[1][vec:], tapRows[2][vec:], tapRows[3][vec:]}
+		simdWriteVertCubicI16RowGeneric(dRow[vec*4:], tailRows, tapW, outW-vec, forceOpaque)
+	}
+}
+
+// simdWriteAlphaMaskFill 通过NEON 16B内核填充Alpha8掩码跨度
+// 入参: dst 目标掩码跨度切片, cov 覆盖率
+func simdWriteAlphaMaskFill(dst []byte, cov uint8) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if n < 16 {
+		simdWriteAlphaMaskFillGeneric(dst, cov)
+		return
+	}
+	vec := n &^ 15
+	writeAlphaMaskFillNEON(&dst[0], vec, uint32(cov))
+	if vec < n {
+		simdWriteAlphaMaskFillGeneric(dst[vec:], cov)
+	}
+}
+
+// simdWriteAlphaMaskMul 通过NEON 16B内核将前序Alpha8掩码按精确div255乘以cov写出
+// 入参: dst 目标掩码跨度, prev 前序掩码跨度, cov 覆盖率
+func simdWriteAlphaMaskMul(dst, prev []byte, cov uint8) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if n < 16 {
+		simdWriteAlphaMaskMulGeneric(dst, prev, cov)
+		return
+	}
+	_ = prev[n-1]
+	vec := n &^ 15
+	writeAlphaMaskMulNEON(&dst[0], &prev[0], vec, uint32(cov))
+	if vec < n {
+		simdWriteAlphaMaskMulGeneric(dst[vec:], prev[vec:], cov)
+	}
+}
+
+// simdFillRadialGradSpanOpaque 通过ARM64双精度FSQRTD双路内核填充同心圆径向渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对中心坐标, m0/m3 X步进增量, scale LUT缩放系数, r1Sq 半径平方, count 像素数
+func simdFillRadialGradSpanOpaque(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, scale, r1Sq float64, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 2 {
+		simdFillRadialGradSpanOpaqueGeneric(dst, lut, rx, ry, m0, m3, scale, r1Sq, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 1
+	fillRadialGradSpanOpaqueNEON(&dst[0], &lut[0], rx, ry, m0, m3, scale, r1Sq, vec)
+	if vec < count {
+		fv := float64(vec)
+		simdFillRadialGradSpanOpaqueGeneric(dst[vec*4:], lut, rx+fv*m0, ry+fv*m3, m0, m3, scale, r1Sq, count-vec)
+	}
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build amd64
+//go:build amd64 && !purego
 
 package gfxgo
 
@@ -220,6 +220,41 @@ func flateMatchLenAVX2(a, b *byte, maxLen int) int
 //
 //go:noescape
 func flateWriteSeqsAsm(st *flateWriteSeqsState)
+
+// resampleHorizGray8BilinearU16AVX2 使用AVX2内核执行Gray8双线性14位定点水平卷积
+//
+//go:noescape
+func resampleHorizGray8BilinearU16AVX2(sRow *byte, taps *horizBilinearTap, hRow *[4]uint16, outN int)
+
+// resampleHorizGray8MultiU16AVX2 使用AVX2内核执行Gray8多tap非负14位定点水平卷积
+//
+//go:noescape
+func resampleHorizGray8MultiU16AVX2(sRow *byte, taps *axisTap, tapOff *int, tapLen *int, hRow *[4]uint16, outN int)
+
+// resampleHorizCubicI16AVX2 使用AVX2内核执行RGBA8双三次4-tap有符号14位定点水平卷积
+//
+//go:noescape
+func resampleHorizCubicI16AVX2(sRow *byte, taps *horizCubicTap, hRow *[4]int16, outN int)
+
+// writeVertCubicI16RowAVX2 使用AVX2内核执行双三次4-tap有符号定点垂直卷积并输出RGBA8行
+//
+//go:noescape
+func writeVertCubicI16RowAVX2(dRow *byte, r0, r1, r2, r3 *[4]int16, tapW *int32, outW int, forceOpaque uint32)
+
+// writeAlphaMaskFillAVX2 使用AVX2 32B内核向Alpha8掩码跨度填充固定覆盖率
+//
+//go:noescape
+func writeAlphaMaskFillAVX2(dst *byte, n int, cov uint32)
+
+// writeAlphaMaskMulAVX2 使用AVX2 16B内核将前序Alpha8掩码按精确div255乘以cov写入目标跨度
+//
+//go:noescape
+func writeAlphaMaskMulAVX2(dst, prev *byte, n int, cov uint32)
+
+// fillRadialGradSpanOpaqueAVX2 使用AVX2 4路双精度VSQRTPD与VPGATHERDD内核填充同心圆径向渐变Span
+//
+//go:noescape
+func fillRadialGradSpanOpaqueAVX2(dst *byte, lut *uint32, rx, ry, m0, m3, scale, r1Sq float64, count int)
 
 // simdAdler32Update 优先通过AVX2内核增量更新Adler-32校验和并自动处理不足32字节尾段
 // 入参: adler 当前校验和, p 待累加字节切片
@@ -904,4 +939,141 @@ func simdFlateMatchLen(a, b []byte, maxLen int) int {
 func simdFlateWriteSeqs(st *flateWriteSeqsState) bool {
 	flateWriteSeqsAsm(st)
 	return true
+}
+
+// simdResampleHorizGray8BilinearU16 优先通过AVX2内核执行Gray8双线性14位定点水平卷积
+// 入参: sRow 8位灰度源行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8BilinearU16(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	if !simdHasAVX2 || outN < 4 {
+		simdResampleHorizGray8BilinearU16Generic(sRow, taps, hRow, outN)
+		return
+	}
+	_ = taps[outN-1]
+	_ = hRow[outN-1]
+	vec := outN &^ 3
+	resampleHorizGray8BilinearU16AVX2(&sRow[0], &taps[0], &hRow[0], vec)
+	if vec < outN {
+		simdResampleHorizGray8BilinearU16Generic(sRow, taps[vec:], hRow[vec:], outN-vec)
+	}
+}
+
+// simdResampleHorizGray8MultiU16 优先通过AVX2内核执行Gray8多tap非负14位定点水平卷积
+// 入参: sRow 8位灰度源行, taps 权重数组, tapOff 偏移数组, tapLen 长度数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8MultiU16(sRow []byte, taps []axisTap, tapOff, tapLen []int, hRow [][4]uint16, outN int) {
+	if outN <= 0 || len(taps) == 0 {
+		return
+	}
+	if !simdHasAVX2 {
+		simdResampleHorizGray8MultiU16Generic(sRow, taps, tapOff, tapLen, hRow, outN)
+		return
+	}
+	_ = hRow[outN-1]
+	_ = tapOff[outN-1]
+	_ = tapLen[outN-1]
+	resampleHorizGray8MultiU16AVX2(&sRow[0], &taps[0], &tapOff[0], &tapLen[0], &hRow[0], outN)
+}
+
+// simdResampleHorizCubicI16 优先通过AVX2内核执行RGBA8双三次有符号14位定点水平卷积
+// 入参: sRow 源RGBA8行, taps 24B紧凑双三次采样权重数组, hRow 输出有符号int16行, outN 输出像素数
+func simdResampleHorizCubicI16(sRow []byte, taps []horizCubicTap, hRow [][4]int16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	if !simdHasAVX2 || outN < 2 {
+		simdResampleHorizCubicI16Generic(sRow, taps, hRow, outN)
+		return
+	}
+	_ = taps[outN-1]
+	_ = hRow[outN-1]
+	vec := outN &^ 1
+	resampleHorizCubicI16AVX2(&sRow[0], &taps[0], &hRow[0], vec)
+	if vec < outN {
+		simdResampleHorizCubicI16Generic(sRow, taps[vec:], hRow[vec:], outN-vec)
+	}
+}
+
+// simdWriteVertCubicI16Row 优先通过AVX2内核执行双三次有符号定点垂直卷积输出
+// 入参: dRow 目标RGBA8行, tapRows 4行有符号int16采样行, tapW 4个14位定点垂直权重, outW 输出宽度, forceOpaque 是否强制不透明
+func simdWriteVertCubicI16Row(dRow []byte, tapRows [4][][4]int16, tapW [4]int32, outW int, forceOpaque bool) {
+	if outW <= 0 {
+		return
+	}
+	if !simdHasAVX2 || outW < 4 {
+		simdWriteVertCubicI16RowGeneric(dRow, tapRows, tapW, outW, forceOpaque)
+		return
+	}
+	_ = dRow[outW*4-1]
+	_ = tapRows[0][outW-1]
+	_ = tapRows[1][outW-1]
+	_ = tapRows[2][outW-1]
+	_ = tapRows[3][outW-1]
+	var opFlag uint32
+	if forceOpaque {
+		opFlag = 1
+	}
+	vec := outW &^ 3
+	writeVertCubicI16RowAVX2(&dRow[0], &tapRows[0][0], &tapRows[1][0], &tapRows[2][0], &tapRows[3][0], &tapW[0], vec, opFlag)
+	if vec < outW {
+		tailRows := [4][][4]int16{tapRows[0][vec:], tapRows[1][vec:], tapRows[2][vec:], tapRows[3][vec:]}
+		simdWriteVertCubicI16RowGeneric(dRow[vec*4:], tailRows, tapW, outW-vec, forceOpaque)
+	}
+}
+
+// simdWriteAlphaMaskFill 优先通过AVX2 32B内核填充Alpha8掩码跨度
+// 入参: dst 目标掩码跨度切片, cov 覆盖率
+func simdWriteAlphaMaskFill(dst []byte, cov uint8) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 32 {
+		simdWriteAlphaMaskFillGeneric(dst, cov)
+		return
+	}
+	vec := n &^ 31
+	writeAlphaMaskFillAVX2(&dst[0], vec, uint32(cov))
+	if vec < n {
+		simdWriteAlphaMaskFillGeneric(dst[vec:], cov)
+	}
+}
+
+// simdWriteAlphaMaskMul 优先通过AVX2 16B内核将前序Alpha8掩码按精确div255乘以cov写出
+// 入参: dst 目标掩码跨度, prev 前序掩码跨度, cov 覆盖率
+func simdWriteAlphaMaskMul(dst, prev []byte, cov uint8) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 16 {
+		simdWriteAlphaMaskMulGeneric(dst, prev, cov)
+		return
+	}
+	_ = prev[n-1]
+	vec := n &^ 15
+	writeAlphaMaskMulAVX2(&dst[0], &prev[0], vec, uint32(cov))
+	if vec < n {
+		simdWriteAlphaMaskMulGeneric(dst[vec:], prev[vec:], cov)
+	}
+}
+
+// simdFillRadialGradSpanOpaque 优先通过AVX2 4路双精度VSQRTPD内核填充同心圆径向渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对中心坐标, m0/m3 X步进增量, scale LUT缩放系数, r1Sq 半径平方, count 像素数
+func simdFillRadialGradSpanOpaque(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, scale, r1Sq float64, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 4 {
+		simdFillRadialGradSpanOpaqueGeneric(dst, lut, rx, ry, m0, m3, scale, r1Sq, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 3
+	fillRadialGradSpanOpaqueAVX2(&dst[0], &lut[0], rx, ry, m0, m3, scale, r1Sq, vec)
+	if vec < count {
+		fv := float64(vec)
+		simdFillRadialGradSpanOpaqueGeneric(dst[vec*4:], lut, rx+fv*m0, ry+fv*m3, m0, m3, scale, r1Sq, count-vec)
+	}
 }

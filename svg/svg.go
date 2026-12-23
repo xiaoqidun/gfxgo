@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/base64"
 	"html"
-	"image/png"
 	"io"
 	"maps"
 	"math"
@@ -685,7 +684,7 @@ func (e *encoder) surfaceHref(s *gfxgo.Surface) (string, error) {
 		return "", nil
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	if err := gfxgo.EncodePNG(&buf, img, gfxgo.PNGEncodeOptions{}); err != nil {
 		return "", err
 	}
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil

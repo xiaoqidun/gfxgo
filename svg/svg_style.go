@@ -43,6 +43,20 @@ type cssRule struct {
 	order     int
 }
 
+// cssIndexedSelector 保存规则索引下标与对应选择器，供分桶O(1)匹配查表
+type cssIndexedSelector struct {
+	ruleIdx int
+	sel     cssSelector
+}
+
+// cssRuleIndex 按最右端简单选择器特征构建的只读CSS规则桶索引
+type cssRuleIndex struct {
+	byID      map[string][]cssIndexedSelector
+	byClass   map[string][]cssIndexedSelector
+	byTag     map[string][]cssIndexedSelector
+	universal []cssIndexedSelector
+}
+
 // parseLength 解析带SVG物理或相对单位的长度数值并转换为逻辑像素
 // 入参: raw 长度文本, ref 百分比参考尺寸, fontSize em/ex字号参考值, dpi 每英寸像素数
 // 返回: float64 换算后长度, bool 是否解析成功
@@ -499,6 +513,43 @@ func matchCSSSelector(sel cssSelector, chain []*svgNode) bool {
 		}
 	}
 	return pi < 0
+}
+
+// buildCSSRuleIndex 按选择器最右端关键特征(ID/Class/Tag/Universal)构建只读规则桶索引
+// 入参: rules 文档解析得到的全部CSS规则切片
+// 返回: cssRuleIndex 只读规则桶索引
+func buildCSSRuleIndex(rules []cssRule) cssRuleIndex {
+	var idx cssRuleIndex
+	for ri, rule := range rules {
+		for _, sel := range rule.selectors {
+			if len(sel.parts) == 0 {
+				continue
+			}
+			entry := cssIndexedSelector{ruleIdx: ri, sel: sel}
+			last := sel.parts[len(sel.parts)-1]
+			switch {
+			case last.id != "":
+				if idx.byID == nil {
+					idx.byID = make(map[string][]cssIndexedSelector)
+				}
+				idx.byID[last.id] = append(idx.byID[last.id], entry)
+			case len(last.classes) > 0:
+				if idx.byClass == nil {
+					idx.byClass = make(map[string][]cssIndexedSelector)
+				}
+				c0 := last.classes[0]
+				idx.byClass[c0] = append(idx.byClass[c0], entry)
+			case last.tag != "":
+				if idx.byTag == nil {
+					idx.byTag = make(map[string][]cssIndexedSelector)
+				}
+				idx.byTag[last.tag] = append(idx.byTag[last.tag], entry)
+			default:
+				idx.universal = append(idx.universal, entry)
+			}
+		}
+	}
+	return idx
 }
 
 // matchSimpleSelector 判断单个复合简单选择器是否匹配目标SVG节点

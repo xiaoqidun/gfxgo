@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !amd64 && !arm64
+//go:build (!amd64 && !arm64) || purego
 
 package gfxgo
 
@@ -241,4 +241,46 @@ func simdFlateMatchLen(a, b []byte, maxLen int) int {
 // 返回: bool 恒为false
 func simdFlateWriteSeqs(_ *flateWriteSeqsState) bool {
 	return false
+}
+
+// simdResampleHorizGray8BilinearU16 调度纯Go回退Gray8双线性14位定点水平卷积
+// 入参: sRow 8位灰度源行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8BilinearU16(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
+	simdResampleHorizGray8BilinearU16Generic(sRow, taps, hRow, outN)
+}
+
+// simdResampleHorizGray8MultiU16 调度纯Go回退Gray8多tap非负14位定点水平卷积
+// 入参: sRow 8位灰度源行, taps 权重数组, tapOff 偏移数组, tapLen 长度数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8MultiU16(sRow []byte, taps []axisTap, tapOff, tapLen []int, hRow [][4]uint16, outN int) {
+	simdResampleHorizGray8MultiU16Generic(sRow, taps, tapOff, tapLen, hRow, outN)
+}
+
+// simdResampleHorizCubicI16 调度纯Go回退RGBA8双三次有符号定点水平卷积
+// 入参: sRow 源RGBA8行, taps 24B紧凑双三次采样权重数组, hRow 输出有符号int16行, outN 输出像素数
+func simdResampleHorizCubicI16(sRow []byte, taps []horizCubicTap, hRow [][4]int16, outN int) {
+	simdResampleHorizCubicI16Generic(sRow, taps, hRow, outN)
+}
+
+// simdWriteVertCubicI16Row 调度纯Go回退双三次有符号定点垂直卷积输出
+// 入参: dRow 目标RGBA8行, tapRows 4行有符号int16采样行, tapW 4个14位定点垂直权重, outW 输出宽度, forceOpaque 是否强制不透明
+func simdWriteVertCubicI16Row(dRow []byte, tapRows [4][][4]int16, tapW [4]int32, outW int, forceOpaque bool) {
+	simdWriteVertCubicI16RowGeneric(dRow, tapRows, tapW, outW, forceOpaque)
+}
+
+// simdWriteAlphaMaskFill 调度纯Go回退Alpha8掩码跨度填充
+// 入参: dst 目标掩码跨度切片, cov 覆盖率
+func simdWriteAlphaMaskFill(dst []byte, cov uint8) {
+	simdWriteAlphaMaskFillGeneric(dst, cov)
+}
+
+// simdWriteAlphaMaskMul 调度纯Go回退Alpha8掩码精确div255相乘写出
+// 入参: dst 目标掩码跨度, prev 前序掩码跨度, cov 覆盖率
+func simdWriteAlphaMaskMul(dst, prev []byte, cov uint8) {
+	simdWriteAlphaMaskMulGeneric(dst, prev, cov)
+}
+
+// simdFillRadialGradSpanOpaque 调度纯Go回退同心圆径向渐变Span填充
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对中心坐标, m0/m3 X步进增量, scale LUT缩放系数, r1Sq 半径平方, count 像素数
+func simdFillRadialGradSpanOpaque(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, scale, r1Sq float64, count int) {
+	simdFillRadialGradSpanOpaqueGeneric(dst, lut, rx, ry, m0, m3, scale, r1Sq, count)
 }

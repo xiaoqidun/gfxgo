@@ -34,6 +34,7 @@ type Document struct {
 	root                *svgNode
 	defs                map[string]*svgNode
 	rules               []cssRule
+	ruleIndex           cssRuleIndex
 	dpi                 float64
 	defaultW            float64
 	defaultH            float64
@@ -217,6 +218,9 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 	}
 	if doc.root == nil {
 		return nil, gfxgo.ErrInvalid
+	}
+	if len(doc.rules) > 0 {
+		doc.ruleIndex = buildCSSRuleIndex(doc.rules)
 	}
 	doc.resolveRootViewport()
 	return doc, nil

@@ -21,8 +21,6 @@ import (
 	"encoding/base64"
 	"image"
 	_ "image/gif"
-	_ "image/jpeg"
-	_ "image/png"
 	"maps"
 	"math"
 	"net/url"
@@ -82,6 +80,9 @@ type evaluator struct {
 	activeIDs  map[string]bool
 	chain      []*svgNode
 	matchedBuf []matchedRule
+	ruleStamp  []uint32
+	rulePos    []int32
+	matchStamp uint32
 	steps      int
 }
 
@@ -187,6 +188,79 @@ func inheritStyle(parent computedStyle) computedStyle {
 	return st
 }
 
+// matchCSSRules 通过规则桶索引O(1)检索匹配当前节点的CSS规则并按特异性与声明序排序
+// 入参: node 目标节点, chain 从根到当前节点的祖先路径
+// 返回: []matchedRule 复用缓冲中按优先级排序的命中规则切片
+func (e *evaluator) matchCSSRules(node *svgNode, chain []*svgNode) []matchedRule {
+	rules := e.doc.rules
+	if len(rules) == 0 {
+		return nil
+	}
+	if len(e.ruleStamp) < len(rules) {
+		e.ruleStamp = make([]uint32, len(rules))
+		e.rulePos = make([]int32, len(rules))
+	}
+	e.matchStamp++
+	if e.matchStamp == 0 {
+		clear(e.ruleStamp)
+		e.matchStamp = 1
+	}
+	stamp := e.matchStamp
+	matched := e.matchedBuf[:0]
+	ruleStamp := e.ruleStamp
+	rulePos := e.rulePos
+	visit := func(bucket []cssIndexedSelector) {
+		for _, cand := range bucket {
+			ri := cand.ruleIdx
+			if ruleStamp[ri] == stamp && matched[rulePos[ri]].spec >= cand.sel.spec {
+				continue
+			}
+			if !matchCSSSelector(cand.sel, chain) {
+				continue
+			}
+			if ruleStamp[ri] == stamp {
+				matched[rulePos[ri]].spec = cand.sel.spec
+				continue
+			}
+			ruleStamp[ri] = stamp
+			rulePos[ri] = int32(len(matched))
+			r := rules[ri]
+			matched = append(matched, matchedRule{spec: cand.sel.spec, order: r.order, decls: r.decls})
+		}
+	}
+	idx := &e.doc.ruleIndex
+	if node.id != "" && len(idx.byID) > 0 {
+		if b := idx.byID[node.id]; len(b) > 0 {
+			visit(b)
+		}
+	}
+	if len(node.classes) > 0 && len(idx.byClass) > 0 {
+		for _, cls := range node.classes {
+			if b := idx.byClass[cls]; len(b) > 0 {
+				visit(b)
+			}
+		}
+	}
+	if len(idx.byTag) > 0 {
+		if b := idx.byTag[node.tag]; len(b) > 0 {
+			visit(b)
+		}
+	}
+	if len(idx.universal) > 0 {
+		visit(idx.universal)
+	}
+	e.matchedBuf = matched
+	if len(matched) > 1 {
+		slices.SortFunc(matched, func(a, b matchedRule) int {
+			if c := cmp.Compare(a.spec, b.spec); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.order, b.order)
+		})
+	}
+	return matched
+}
+
 // resolveStyle 按表现属性、匹配<style>规则（按特异性与顺序）与内联style优先级合并节点样式
 // 入参: node 目标节点, parent 父样式, chain 从根到当前节点的祖先路径
 // 返回: computedStyle 最终计算样式
@@ -196,26 +270,7 @@ func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*s
 		applyStyleProp(&st, k, v, parent, e.dpi)
 	}
 	if len(e.doc.rules) > 0 {
-		matched := e.matchedBuf[:0]
-		for _, rule := range e.doc.rules {
-			bestSpec := -1
-			for _, sel := range rule.selectors {
-				if matchCSSSelector(sel, chain) && sel.spec > bestSpec {
-					bestSpec = sel.spec
-				}
-			}
-			if bestSpec >= 0 {
-				matched = append(matched, matchedRule{spec: bestSpec, order: rule.order, decls: rule.decls})
-			}
-		}
-		e.matchedBuf = matched
-		slices.SortFunc(matched, func(a, b matchedRule) int {
-			if c := cmp.Compare(a.spec, b.spec); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.order, b.order)
-		})
-		for _, mr := range matched {
+		for _, mr := range e.matchCSSRules(node, chain) {
 			for k, v := range mr.decls {
 				applyStyleProp(&st, k, v, parent, e.dpi)
 			}
@@ -666,6 +721,20 @@ func (e *evaluator) loadImageSurface(href string) (*gfxgo.Surface, error) {
 			}
 			data = []byte(unescaped)
 		}
+		if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' && data[4] == 0x0d && data[5] == 0x0a && data[6] == 0x1a && data[7] == 0x0a {
+			surf, err := gfxgo.DecodePNGToSurfaceContext(e.ctx, data)
+			if err != nil {
+				return nil, nil
+			}
+			return surf, nil
+		}
+		if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+			surf, err := gfxgo.DecodeJPEGToSurfaceContext(e.ctx, data, gfxgo.JPEGDecodeOptions{})
+			if err != nil {
+				return nil, nil
+			}
+			return surf, nil
+		}
 		img, _, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, nil
@@ -1028,26 +1097,7 @@ func (e *evaluator) resolveGradientStops(chain []*svgNode, opacity float32, curC
 		opStr := sn.attrs["stop-opacity"]
 		if len(e.doc.rules) > 0 {
 			stopChain[1] = sn
-			matched := e.matchedBuf[:0]
-			for _, rule := range e.doc.rules {
-				bestSpec := -1
-				for _, sel := range rule.selectors {
-					if matchCSSSelector(sel, stopChain[:]) && sel.spec > bestSpec {
-						bestSpec = sel.spec
-					}
-				}
-				if bestSpec >= 0 {
-					matched = append(matched, matchedRule{spec: bestSpec, order: rule.order, decls: rule.decls})
-				}
-			}
-			e.matchedBuf = matched
-			slices.SortFunc(matched, func(a, b matchedRule) int {
-				if c := cmp.Compare(a.spec, b.spec); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.order, b.order)
-			})
-			for _, mr := range matched {
+			for _, mr := range e.matchCSSRules(sn, stopChain[:]) {
 				if v, ok := mr.decls["stop-color"]; ok {
 					colStr = v
 				}

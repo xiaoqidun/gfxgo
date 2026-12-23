@@ -31,12 +31,20 @@ const (
 	denseMaxPixels = 16384
 )
 
-// rasterizerPool 复用解析光栅器并按需小容量起步以压低初始内存峰值
-var rasterizerPool = sync.Pool{
-	New: func() any {
-		return new(analyticRasterizer)
-	},
-}
+// rasterizerPool与flatPathPool复用解析光栅器与帧级展平边表，ciuraGaps为希尔排序最优步长表
+var (
+	rasterizerPool = sync.Pool{
+		New: func() any {
+			return new(analyticRasterizer)
+		},
+	}
+	flatPathPool = sync.Pool{
+		New: func() any {
+			return new(compiledFlatPath)
+		},
+	}
+	ciuraGaps = [...]int{44842, 19930, 8858, 3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1}
+)
 
 // aaCell 保存单个像素在当前扫描行内的累计穿行高度与二倍面积
 type aaCell struct {
@@ -66,13 +74,21 @@ type flatEdge struct {
 	x1, y1 float64
 }
 
-// compiledFlatPath 保存按128px瓦片行分桶的紧凑Arena边表，消除跨多瓦片路径重复变换与贝塞尔细分
+// compiledFlatPath 保存按128px瓦片行或2D瓦片网格分桶的紧凑Arena边表及左侧绕数前缀和，消除跨多瓦片路径重复展平与冗余边扫描
 type compiledFlatPath struct {
-	minTileRow int
-	rowCount   int
-	edges      []flatEdge
-	rowOff     []int32
-	edgeIdx    []int32
+	regionMinX  int
+	regionMinY  int
+	minTileRow  int
+	rowCount    int
+	minTileCol  int
+	colCount    int
+	useTileX    bool
+	edges       []flatEdge
+	edgeRanges  [][2]int32
+	rowOff      []int32
+	edgeIdx     []int32
+	leftWinding []int32
+	hasLeft     []bool
 }
 
 // analyticRasterizer 实现基于256级解析面积覆盖、128x128位图活跃跨度稠密数组与24.8定点DDA的单遍零分配光栅化器
@@ -131,6 +147,636 @@ func releaseRasterizer(r *analyticRasterizer) {
 		r.rowMaxX = nil
 	}
 	rasterizerPool.Put(r)
+}
+
+// releaseFlatPath 按容量上限截断切片后将帧级预展平边表归还池复用
+// 入参: fp 待归还的帧级分桶边表
+func releaseFlatPath(fp *compiledFlatPath) {
+	if fp == nil {
+		return
+	}
+	if cap(fp.edges) > 65536 {
+		fp.edges = nil
+	} else {
+		fp.edges = fp.edges[:0]
+	}
+	if cap(fp.edgeRanges) > 65536 {
+		fp.edgeRanges = nil
+	} else {
+		fp.edgeRanges = fp.edgeRanges[:0]
+	}
+	if cap(fp.rowOff) > 8192 {
+		fp.rowOff = nil
+	} else {
+		fp.rowOff = fp.rowOff[:0]
+	}
+	if cap(fp.edgeIdx) > 131072 {
+		fp.edgeIdx = nil
+	} else {
+		fp.edgeIdx = fp.edgeIdx[:0]
+	}
+	if cap(fp.leftWinding) > 65536 {
+		fp.leftWinding = nil
+	} else {
+		fp.leftWinding = fp.leftWinding[:0]
+	}
+	if cap(fp.hasLeft) > 512 {
+		fp.hasLeft = nil
+	} else {
+		fp.hasLeft = fp.hasLeft[:0]
+	}
+	fp.useTileX = false
+	flatPathPool.Put(fp)
+}
+
+// compileFlatPath 从复用池借出并在帧级一次性将路径展平为按128px瓦片行或2D瓦片网格分桶的紧凑边表
+// 入参: path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
+// 返回: *compiledFlatPath 帧级分桶边表（无可见边时返回nil，使用完毕须调用releaseFlatPath归还）
+func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *compiledFlatPath {
+	if path.Empty() || region.Empty() || !m.Finite() {
+		return nil
+	}
+	if tol <= 0 {
+		tol = 0.25
+	}
+	minXf := float64(region.Min.X)
+	minYf := float64(region.Min.Y)
+	maxYf := float64(region.Max.Y)
+	fp := flatPathPool.Get().(*compiledFlatPath)
+	needEdges := len(path.data.verbs) + 8
+	if cap(fp.edges) < needEdges {
+		fp.edges = make([]flatEdge, 0, needEdges)
+	}
+	edges := fp.edges[:0]
+	pushEdge := func(p0, p1 Point) {
+		if p0.Y == p1.Y || !(math.Abs(p0.X)+math.Abs(p0.Y)+math.Abs(p1.X)+math.Abs(p1.Y) <= 1e15) {
+			return
+		}
+		if (p0.Y <= minYf && p1.Y <= minYf) || (p0.Y >= maxYf && p1.Y >= maxYf) {
+			return
+		}
+		edges = append(edges, flatEdge{x0: p0.X, y0: p0.Y, x1: p1.X, y1: p1.Y})
+	}
+	pushQuad := func(p0, p1, p2 Point) {
+		ax := p0.X - 2*p1.X + p2.X
+		ay := p0.Y - 2*p1.Y + p2.Y
+		dSq := ax*ax + ay*ay
+		thresh := 4 * tol
+		if dSq <= thresh*thresh {
+			pushEdge(p0, p2)
+			return
+		}
+		n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
+		if n > 2048 {
+			n = 2048
+		}
+		if n <= 1 {
+			pushEdge(p0, p2)
+			return
+		}
+		dt := 1.0 / float64(n)
+		dt2 := dt * dt
+		bx := 2 * (p1.X - p0.X)
+		by := 2 * (p1.Y - p0.Y)
+		x, y := p0.X, p0.Y
+		dx := bx*dt + ax*dt2
+		dy := by*dt + ay*dt2
+		ddx := 2 * ax * dt2
+		ddy := 2 * ay * dt2
+		prev := p0
+		for i := 1; i < n; i++ {
+			if i&31 == 0 {
+				t := float64(i) * dt
+				u := 1 - t
+				x = u*u*p0.X + 2*u*t*p1.X + t*t*p2.X
+				y = u*u*p0.Y + 2*u*t*p1.Y + t*t*p2.Y
+				dx = (bx+2*ax*t)*dt + ax*dt2
+				dy = (by+2*ay*t)*dt + ay*dt2
+			} else {
+				x += dx
+				y += dy
+				dx += ddx
+				dy += ddy
+			}
+			next := Point{X: x, Y: y}
+			pushEdge(prev, next)
+			prev = next
+		}
+		pushEdge(prev, p2)
+	}
+	pushCubic := func(p0, p1, p2, p3 Point) {
+		d1x := p0.X - 2*p1.X + p2.X
+		d1y := p0.Y - 2*p1.Y + p2.Y
+		d2x := p1.X - 2*p2.X + p3.X
+		d2y := p1.Y - 2*p2.Y + p3.Y
+		dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
+		thresh := tol * (4.0 / 3.0)
+		if dSq <= thresh*thresh {
+			pushEdge(p0, p3)
+			return
+		}
+		n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
+		if n > 2048 {
+			n = 2048
+		}
+		if n <= 1 {
+			pushEdge(p0, p3)
+			return
+		}
+		dt := 1.0 / float64(n)
+		dt2 := dt * dt
+		dt3 := dt2 * dt
+		ax := -p0.X + 3*p1.X - 3*p2.X + p3.X
+		ay := -p0.Y + 3*p1.Y - 3*p2.Y + p3.Y
+		bx := 3 * d1x
+		by := 3 * d1y
+		cx := 3 * (p1.X - p0.X)
+		cy := 3 * (p1.Y - p0.Y)
+		x, y := p0.X, p0.Y
+		dx := ax*dt3 + bx*dt2 + cx*dt
+		dy := ay*dt3 + by*dt2 + cy*dt
+		dddx := 6 * ax * dt3
+		dddy := 6 * ay * dt3
+		ddx := dddx + 2*bx*dt2
+		ddy := dddy + 2*by*dt2
+		prev := p0
+		for i := 1; i < n; i++ {
+			if i&31 == 0 {
+				t := float64(i) * dt
+				u := 1 - t
+				uu, tt := u*u, t*t
+				x = uu*u*p0.X + 3*uu*t*p1.X + 3*u*tt*p2.X + tt*t*p3.X
+				y = uu*u*p0.Y + 3*uu*t*p1.Y + 3*u*tt*p2.Y + tt*t*p3.Y
+				dx = (3*ax*tt+2*bx*t+cx)*dt + (3*ax*t+bx)*dt2 + ax*dt3
+				dy = (3*ay*tt+2*by*t+cy)*dt + (3*ay*t+by)*dt2 + ay*dt3
+				ddx = (6*ax*t+2*bx)*dt2 + dddx
+				ddy = (6*ay*t+2*by)*dt2 + dddy
+			} else {
+				x += dx
+				y += dy
+				dx += ddx
+				dy += ddy
+				ddx += dddx
+				ddy += dddy
+			}
+			next := Point{X: x, Y: y}
+			pushEdge(prev, next)
+			prev = next
+		}
+		pushEdge(prev, p3)
+	}
+	d := path.data
+	verbs, pts, weights := d.verbs, d.points, d.weights
+	var cur, start, srcCur, srcStart Point
+	hasOpen := false
+	if m.IsAffine() {
+		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
+		pi, wi := 0, 0
+		for _, v := range verbs {
+			switch v {
+			case VerbMove:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				p0 := pts[pi]
+				pi++
+				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
+				cur, start, hasOpen = tp, tp, true
+			case VerbLine:
+				p0 := pts[pi]
+				pi++
+				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
+				if !hasOpen {
+					cur, start, hasOpen = tp, tp, true
+				} else {
+					pushEdge(cur, tp)
+					cur = tp
+				}
+			case VerbQuad:
+				q0, q1 := pts[pi], pts[pi+1]
+				pi += 2
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
+				pushQuad(cur, p1, p2)
+				cur = p2
+			case VerbCubic:
+				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
+				pi += 3
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
+				p3 := Point{X: m0*q2.X + m1*q2.Y + m2, Y: m3*q2.X + m4*q2.Y + m5}
+				pushCubic(cur, p1, p2, p3)
+				cur = p3
+			case VerbConic:
+				q0, q1 := pts[pi], pts[pi+1]
+				w := weights[wi]
+				pi += 2
+				wi++
+				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
+				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
+				prev := cur
+				FlattenConic(cur, p1, p2, w, tol, func(next Point) {
+					pushEdge(prev, next)
+					prev = next
+				})
+				cur = p2
+			case VerbClose:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				cur, hasOpen = start, false
+			}
+		}
+		if hasOpen && cur != start {
+			pushEdge(cur, start)
+		}
+	} else {
+		invTol := tol / max(m.MaxScale(), 1e-6)
+		pi, wi := 0, 0
+		for _, v := range verbs {
+			switch v {
+			case VerbMove:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				p0 := pts[pi]
+				pi++
+				tp := m.TransformPoint(p0)
+				cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
+			case VerbLine:
+				p0 := pts[pi]
+				pi++
+				tp := m.TransformPoint(p0)
+				if !hasOpen {
+					cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
+				} else {
+					pushEdge(cur, tp)
+					cur, srcCur = tp, p0
+				}
+			case VerbQuad:
+				q0, q1 := pts[pi], pts[pi+1]
+				pi += 2
+				prev := cur
+				FlattenQuad(srcCur, q0, q1, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					pushEdge(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, q1
+			case VerbCubic:
+				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
+				pi += 3
+				prev := cur
+				FlattenCubic(srcCur, q0, q1, q2, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					pushEdge(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, q2
+			case VerbConic:
+				q0, q1 := pts[pi], pts[pi+1]
+				w := weights[wi]
+				pi += 2
+				wi++
+				prev := cur
+				FlattenConic(srcCur, q0, q1, w, invTol, func(next Point) {
+					tp := m.TransformPoint(next)
+					pushEdge(prev, tp)
+					prev = tp
+				})
+				cur, srcCur = prev, q1
+			case VerbClose:
+				if hasOpen && cur != start {
+					pushEdge(cur, start)
+				}
+				cur, srcCur, hasOpen = start, srcStart, false
+			}
+		}
+		if hasOpen && cur != start {
+			pushEdge(cur, start)
+		}
+	}
+	fp.edges = edges
+	if len(edges) == 0 {
+		releaseFlatPath(fp)
+		return nil
+	}
+	totalRows := (region.Dy() + tileSize - 1) / tileSize
+	totalCols := (region.Dx() + tileSize - 1) / tileSize
+	if cap(fp.edgeRanges) < len(edges) {
+		fp.edgeRanges = make([][2]int32, len(edges))
+	}
+	edgeRanges := fp.edgeRanges[:len(edges)]
+	minRow := totalRows
+	maxRow := -1
+	minCol := totalCols
+	maxCol := -1
+	const invTileSize = 1.0 / float64(tileSize)
+	for i, e := range edges {
+		yLo, yHi := e.y0, e.y1
+		if yLo > yHi {
+			yLo, yHi = yHi, yLo
+		}
+		if yLo < minYf {
+			yLo = minYf
+		}
+		if yHi > maxYf {
+			yHi = maxYf
+		}
+		r0 := int(math.Floor(yLo-minYf)) / tileSize
+		r1 := int(math.Ceil(yHi-minYf)-1) / tileSize
+		if r0 < 0 {
+			r0 = 0
+		}
+		if r1 < r0 {
+			r1 = r0
+		}
+		if r1 >= totalRows {
+			r1 = totalRows - 1
+		}
+		edgeRanges[i] = [2]int32{int32(r0), int32(r1)}
+		if r0 < minRow {
+			minRow = r0
+		}
+		if r1 > maxRow {
+			maxRow = r1
+		}
+		xLo, xHi := e.x0, e.x1
+		if xLo > xHi {
+			xLo, xHi = xHi, xLo
+		}
+		c0 := int(math.Floor((xLo - minXf) * invTileSize))
+		c1 := int(math.Ceil((xHi-minXf)*invTileSize)) - 1
+		if c0 < 0 {
+			c0 = 0
+		}
+		if c1 >= totalCols {
+			c1 = totalCols - 1
+		}
+		if c0 < minCol {
+			minCol = c0
+		}
+		if c1 > maxCol {
+			maxCol = c1
+		}
+	}
+	if minRow > maxRow {
+		releaseFlatPath(fp)
+		return nil
+	}
+	rowCount := maxRow - minRow + 1
+	fp.regionMinX = region.Min.X
+	fp.regionMinY = region.Min.Y
+	fp.minTileRow = minRow
+	fp.rowCount = rowCount
+	if minCol < 0 {
+		minCol = 0
+	}
+	if maxCol >= totalCols {
+		maxCol = totalCols - 1
+	}
+	colCount := maxCol - minCol + 1
+	if totalCols > 2 && colCount > 2 && len(edges) >= 32 && rowCount*colCount <= 256 {
+		fp.minTileCol = minCol
+		fp.colCount = colCount
+		fp.useTileX = true
+		nTiles := rowCount * colCount
+		if cap(fp.rowOff) < nTiles+1 {
+			fp.rowOff = make([]int32, nTiles+1)
+		} else {
+			fp.rowOff = fp.rowOff[:nTiles+1]
+			clear(fp.rowOff)
+		}
+		rowOff := fp.rowOff
+		lwNeed := nTiles * tileSize
+		if cap(fp.leftWinding) < lwNeed {
+			fp.leftWinding = make([]int32, lwNeed)
+		} else {
+			fp.leftWinding = fp.leftWinding[:lwNeed]
+			clear(fp.leftWinding)
+		}
+		lw := fp.leftWinding
+		if cap(fp.hasLeft) < nTiles {
+			fp.hasLeft = make([]bool, nTiles)
+		} else {
+			fp.hasLeft = fp.hasLeft[:nTiles]
+			clear(fp.hasLeft)
+		}
+		var totalRefs int32
+		for idx, e := range edges {
+			er := edgeRanges[idx]
+			r0, r1 := int(er[0]), int(er[1])
+			dir := int32(1)
+			x0, y0, x1, y1 := e.x0, e.y0, e.x1, e.y1
+			if y0 > y1 {
+				x0, y0, x1, y1 = x1, y1, x0, y0
+				dir = -1
+			}
+			dxdy := (x1 - x0) / (y1 - y0)
+			for row := r0; row <= r1; row++ {
+				rowY0 := minYf + float64(row*tileSize)
+				rowY1 := min(maxYf, rowY0+float64(tileSize))
+				sy0, sx0 := y0, x0
+				sy1, sx1 := y1, x1
+				if sy0 < rowY0 {
+					sx0 += (rowY0 - sy0) * dxdy
+					sy0 = rowY0
+				}
+				if sy1 > rowY1 {
+					sx1 -= (sy1 - rowY1) * dxdy
+					sy1 = rowY1
+				}
+				if sy1 <= sy0 {
+					continue
+				}
+				exMin, exMax := sx0, sx1
+				if exMin > exMax {
+					exMin, exMax = exMax, exMin
+				}
+				firstLeftCol := int(math.Ceil((exMax - minXf) * invTileSize))
+				if firstLeftCol < 0 {
+					firstLeftCol = 0
+				}
+				c0 := int(math.Floor((exMin - minXf) * invTileSize))
+				c1 := firstLeftCol - 1
+				if c0 < minCol {
+					c0 = minCol
+				}
+				if c1 > maxCol {
+					c1 = maxCol
+				}
+				relRow := row - minRow
+				rowBase := relRow * colCount
+				for c := c0; c <= c1; c++ {
+					rowOff[rowBase+(c-minCol)+1]++
+					totalRefs++
+				}
+				if firstLeftCol <= maxCol {
+					startRelCol := firstLeftCol - minCol
+					if startRelCol < 0 {
+						startRelCol = 0
+					}
+					fy0 := fastRoundInt64((sy0 - rowY0) * aaScale)
+					fy1 := fastRoundInt64((sy1 - rowY0) * aaScale)
+					if fy0 != fy1 {
+						ey0 := int(fy0 >> aaShift)
+						ey1 := int((fy1 - 1) >> aaShift)
+						rowH := int(rowY1 - rowY0)
+						if ey0 < 0 {
+							ey0 = 0
+						}
+						if ey1 >= rowH {
+							ey1 = rowH - 1
+						}
+						if ey0 <= ey1 {
+							base := (rowBase + startRelCol) * tileSize
+							if ey0 == ey1 {
+								lw[base+ey0] += int32(fy1-fy0) * dir
+							} else {
+								lw[base+ey0] += int32((int64(ey0+1)<<aaShift)-fy0) * dir
+								fullCov := int32(aaScale) * dir
+								for py := ey0 + 1; py < ey1; py++ {
+									lw[base+py] += fullCov
+								}
+								lw[base+ey1] += int32(fy1-(int64(ey1)<<aaShift)) * dir
+							}
+						}
+					}
+				}
+			}
+		}
+		for relRow := range rowCount {
+			rowBase := relRow * colCount
+			for relCol := range colCount {
+				tileIdx := rowBase + relCol
+				curBase := tileIdx * tileSize
+				nonZero := false
+				if relCol == 0 {
+					for py := range tileSize {
+						if lw[curBase+py] != 0 {
+							nonZero = true
+							break
+						}
+					}
+				} else {
+					prevBase := (tileIdx - 1) * tileSize
+					for py := range tileSize {
+						v := lw[curBase+py] + lw[prevBase+py]
+						lw[curBase+py] = v
+						if v != 0 {
+							nonZero = true
+						}
+					}
+				}
+				fp.hasLeft[tileIdx] = nonZero
+			}
+		}
+		for i := 1; i <= nTiles; i++ {
+			rowOff[i] += rowOff[i-1]
+		}
+		if cap(fp.edgeIdx) < int(totalRefs) {
+			fp.edgeIdx = make([]int32, totalRefs)
+		} else {
+			fp.edgeIdx = fp.edgeIdx[:totalRefs]
+		}
+		edgeIdx := fp.edgeIdx
+		var stackPos [256]int32
+		writePos := stackPos[:nTiles]
+		copy(writePos, rowOff[:nTiles])
+		for idx, e := range edges {
+			er := edgeRanges[idx]
+			r0, r1 := int(er[0]), int(er[1])
+			x0, y0, x1, y1 := e.x0, e.y0, e.x1, e.y1
+			if y0 > y1 {
+				x0, y0, x1, y1 = x1, y1, x0, y0
+			}
+			dxdy := (x1 - x0) / (y1 - y0)
+			for row := r0; row <= r1; row++ {
+				rowY0 := minYf + float64(row*tileSize)
+				rowY1 := min(maxYf, rowY0+float64(tileSize))
+				sy0, sx0 := y0, x0
+				sy1, sx1 := y1, x1
+				if sy0 < rowY0 {
+					sx0 += (rowY0 - sy0) * dxdy
+					sy0 = rowY0
+				}
+				if sy1 > rowY1 {
+					sx1 -= (sy1 - rowY1) * dxdy
+					sy1 = rowY1
+				}
+				if sy1 <= sy0 {
+					continue
+				}
+				exMin, exMax := sx0, sx1
+				if exMin > exMax {
+					exMin, exMax = exMax, exMin
+				}
+				firstLeftCol := int(math.Ceil((exMax - minXf) * invTileSize))
+				if firstLeftCol < 0 {
+					firstLeftCol = 0
+				}
+				c0 := int(math.Floor((exMin - minXf) * invTileSize))
+				c1 := firstLeftCol - 1
+				if c0 < minCol {
+					c0 = minCol
+				}
+				if c1 > maxCol {
+					c1 = maxCol
+				}
+				rowBase := (row - minRow) * colCount
+				for c := c0; c <= c1; c++ {
+					bucket := rowBase + (c - minCol)
+					edgeIdx[writePos[bucket]] = int32(idx)
+					writePos[bucket]++
+				}
+			}
+		}
+		return fp
+	}
+	fp.useTileX = false
+	if cap(fp.rowOff) < rowCount+1 {
+		fp.rowOff = make([]int32, rowCount+1)
+	} else {
+		fp.rowOff = fp.rowOff[:rowCount+1]
+		clear(fp.rowOff)
+	}
+	rowOff := fp.rowOff
+	var totalRefs int32
+	for i := range edges {
+		er := edgeRanges[i]
+		r0, r1 := int(er[0]), int(er[1])
+		for row := r0; row <= r1; row++ {
+			rowOff[row-minRow+1]++
+			totalRefs++
+		}
+	}
+	for i := 1; i <= rowCount; i++ {
+		rowOff[i] += rowOff[i-1]
+	}
+	if cap(fp.edgeIdx) < int(totalRefs) {
+		fp.edgeIdx = make([]int32, totalRefs)
+	} else {
+		fp.edgeIdx = fp.edgeIdx[:totalRefs]
+	}
+	edgeIdx := fp.edgeIdx
+	var stackPos [64]int32
+	var writePos []int32
+	if rowCount <= len(stackPos) {
+		writePos = stackPos[:rowCount]
+	} else {
+		writePos = make([]int32, rowCount)
+	}
+	copy(writePos, rowOff[:rowCount])
+	for idx := range edges {
+		er := edgeRanges[idx]
+		r0, r1 := int(er[0]), int(er[1])
+		for row := r0; row <= r1; row++ {
+			bucket := row - minRow
+			edgeIdx[writePos[bucket]] = int32(idx)
+			writePos[bucket]++
+		}
+	}
+	return fp
 }
 
 // clearDenseActive 仅清零上次光栅化触及的每行[rowMinX,rowMaxX]活跃像素区间
@@ -509,349 +1155,7 @@ func (r *analyticRasterizer) addCubic(p0, p1, p2, p3 Point, tol float64) {
 	r.addLine(prev, p3)
 }
 
-// compileFlatPath 在帧级一次性将路径按变换矩阵与容差展平为按128px瓦片行分桶的紧凑Arena边表
-// 入参: path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
-// 返回: *compiledFlatPath 帧级分桶边表（无可见边时返回nil）
-func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *compiledFlatPath {
-	if path.Empty() || region.Empty() || !m.Finite() {
-		return nil
-	}
-	if tol <= 0 {
-		tol = 0.25
-	}
-	minYf := float64(region.Min.Y)
-	maxYf := float64(region.Max.Y)
-	edges := make([]flatEdge, 0, len(path.data.verbs)+8)
-	pushEdge := func(p0, p1 Point) {
-		if p0.Y == p1.Y || !(math.Abs(p0.X)+math.Abs(p0.Y)+math.Abs(p1.X)+math.Abs(p1.Y) <= 1e15) {
-			return
-		}
-		if (p0.Y <= minYf && p1.Y <= minYf) || (p0.Y >= maxYf && p1.Y >= maxYf) {
-			return
-		}
-		edges = append(edges, flatEdge{x0: p0.X, y0: p0.Y, x1: p1.X, y1: p1.Y})
-	}
-	pushQuad := func(p0, p1, p2 Point) {
-		ax := p0.X - 2*p1.X + p2.X
-		ay := p0.Y - 2*p1.Y + p2.Y
-		dSq := ax*ax + ay*ay
-		thresh := 4 * tol
-		if dSq <= thresh*thresh {
-			pushEdge(p0, p2)
-			return
-		}
-		n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
-		if n > 2048 {
-			n = 2048
-		}
-		if n <= 1 {
-			pushEdge(p0, p2)
-			return
-		}
-		dt := 1.0 / float64(n)
-		dt2 := dt * dt
-		bx := 2 * (p1.X - p0.X)
-		by := 2 * (p1.Y - p0.Y)
-		x, y := p0.X, p0.Y
-		dx := bx*dt + ax*dt2
-		dy := by*dt + ay*dt2
-		ddx := 2 * ax * dt2
-		ddy := 2 * ay * dt2
-		prev := p0
-		for i := 1; i < n; i++ {
-			if i&31 == 0 {
-				t := float64(i) * dt
-				u := 1 - t
-				x = u*u*p0.X + 2*u*t*p1.X + t*t*p2.X
-				y = u*u*p0.Y + 2*u*t*p1.Y + t*t*p2.Y
-				dx = (bx+2*ax*t)*dt + ax*dt2
-				dy = (by+2*ay*t)*dt + ay*dt2
-			} else {
-				x += dx
-				y += dy
-				dx += ddx
-				dy += ddy
-			}
-			next := Point{X: x, Y: y}
-			pushEdge(prev, next)
-			prev = next
-		}
-		pushEdge(prev, p2)
-	}
-	pushCubic := func(p0, p1, p2, p3 Point) {
-		d1x := p0.X - 2*p1.X + p2.X
-		d1y := p0.Y - 2*p1.Y + p2.Y
-		d2x := p1.X - 2*p2.X + p3.X
-		d2y := p1.Y - 2*p2.Y + p3.Y
-		dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
-		thresh := tol * (4.0 / 3.0)
-		if dSq <= thresh*thresh {
-			pushEdge(p0, p3)
-			return
-		}
-		n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
-		if n > 2048 {
-			n = 2048
-		}
-		if n <= 1 {
-			pushEdge(p0, p3)
-			return
-		}
-		dt := 1.0 / float64(n)
-		dt2 := dt * dt
-		dt3 := dt2 * dt
-		ax := -p0.X + 3*p1.X - 3*p2.X + p3.X
-		ay := -p0.Y + 3*p1.Y - 3*p2.Y + p3.Y
-		bx := 3 * d1x
-		by := 3 * d1y
-		cx := 3 * (p1.X - p0.X)
-		cy := 3 * (p1.Y - p0.Y)
-		x, y := p0.X, p0.Y
-		dx := ax*dt3 + bx*dt2 + cx*dt
-		dy := ay*dt3 + by*dt2 + cy*dt
-		dddx := 6 * ax * dt3
-		dddy := 6 * ay * dt3
-		ddx := dddx + 2*bx*dt2
-		ddy := dddy + 2*by*dt2
-		prev := p0
-		for i := 1; i < n; i++ {
-			if i&31 == 0 {
-				t := float64(i) * dt
-				u := 1 - t
-				uu, tt := u*u, t*t
-				x = uu*u*p0.X + 3*uu*t*p1.X + 3*u*tt*p2.X + tt*t*p3.X
-				y = uu*u*p0.Y + 3*uu*t*p1.Y + 3*u*tt*p2.Y + tt*t*p3.Y
-				dx = (3*ax*tt+2*bx*t+cx)*dt + (3*ax*t+bx)*dt2 + ax*dt3
-				dy = (3*ay*tt+2*by*t+cy)*dt + (3*ay*t+by)*dt2 + ay*dt3
-				ddx = (6*ax*t+2*bx)*dt2 + dddx
-				ddy = (6*ay*t+2*by)*dt2 + dddy
-			} else {
-				x += dx
-				y += dy
-				dx += ddx
-				dy += ddy
-				ddx += dddx
-				ddy += dddy
-			}
-			next := Point{X: x, Y: y}
-			pushEdge(prev, next)
-			prev = next
-		}
-		pushEdge(prev, p3)
-	}
-	d := path.data
-	verbs, pts, weights := d.verbs, d.points, d.weights
-	var cur, start, srcCur, srcStart Point
-	hasOpen := false
-	if m.IsAffine() {
-		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
-		pi, wi := 0, 0
-		for _, v := range verbs {
-			switch v {
-			case VerbMove:
-				if hasOpen && cur != start {
-					pushEdge(cur, start)
-				}
-				p0 := pts[pi]
-				pi++
-				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
-				cur, start, hasOpen = tp, tp, true
-			case VerbLine:
-				p0 := pts[pi]
-				pi++
-				tp := Point{X: m0*p0.X + m1*p0.Y + m2, Y: m3*p0.X + m4*p0.Y + m5}
-				if !hasOpen {
-					cur, start, hasOpen = tp, tp, true
-				} else {
-					pushEdge(cur, tp)
-					cur = tp
-				}
-			case VerbQuad:
-				q0, q1 := pts[pi], pts[pi+1]
-				pi += 2
-				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
-				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
-				pushQuad(cur, p1, p2)
-				cur = p2
-			case VerbCubic:
-				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
-				pi += 3
-				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
-				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
-				p3 := Point{X: m0*q2.X + m1*q2.Y + m2, Y: m3*q2.X + m4*q2.Y + m5}
-				pushCubic(cur, p1, p2, p3)
-				cur = p3
-			case VerbConic:
-				q0, q1 := pts[pi], pts[pi+1]
-				w := weights[wi]
-				pi += 2
-				wi++
-				p1 := Point{X: m0*q0.X + m1*q0.Y + m2, Y: m3*q0.X + m4*q0.Y + m5}
-				p2 := Point{X: m0*q1.X + m1*q1.Y + m2, Y: m3*q1.X + m4*q1.Y + m5}
-				prev := cur
-				FlattenConic(cur, p1, p2, w, tol, func(next Point) {
-					pushEdge(prev, next)
-					prev = next
-				})
-				cur = p2
-			case VerbClose:
-				if hasOpen && cur != start {
-					pushEdge(cur, start)
-				}
-				cur, hasOpen = start, false
-			}
-		}
-		if hasOpen && cur != start {
-			pushEdge(cur, start)
-		}
-	} else {
-		invTol := tol / max(m.MaxScale(), 1e-6)
-		pi, wi := 0, 0
-		for _, v := range verbs {
-			switch v {
-			case VerbMove:
-				if hasOpen && cur != start {
-					pushEdge(cur, start)
-				}
-				p0 := pts[pi]
-				pi++
-				tp := m.TransformPoint(p0)
-				cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
-			case VerbLine:
-				p0 := pts[pi]
-				pi++
-				tp := m.TransformPoint(p0)
-				if !hasOpen {
-					cur, start, srcCur, srcStart, hasOpen = tp, tp, p0, p0, true
-				} else {
-					pushEdge(cur, tp)
-					cur, srcCur = tp, p0
-				}
-			case VerbQuad:
-				q0, q1 := pts[pi], pts[pi+1]
-				pi += 2
-				prev := cur
-				FlattenQuad(srcCur, q0, q1, invTol, func(next Point) {
-					tp := m.TransformPoint(next)
-					pushEdge(prev, tp)
-					prev = tp
-				})
-				cur, srcCur = prev, q1
-			case VerbCubic:
-				q0, q1, q2 := pts[pi], pts[pi+1], pts[pi+2]
-				pi += 3
-				prev := cur
-				FlattenCubic(srcCur, q0, q1, q2, invTol, func(next Point) {
-					tp := m.TransformPoint(next)
-					pushEdge(prev, tp)
-					prev = tp
-				})
-				cur, srcCur = prev, q2
-			case VerbConic:
-				q0, q1 := pts[pi], pts[pi+1]
-				w := weights[wi]
-				pi += 2
-				wi++
-				prev := cur
-				FlattenConic(srcCur, q0, q1, w, invTol, func(next Point) {
-					tp := m.TransformPoint(next)
-					pushEdge(prev, tp)
-					prev = tp
-				})
-				cur, srcCur = prev, q1
-			case VerbClose:
-				if hasOpen && cur != start {
-					pushEdge(cur, start)
-				}
-				cur, srcCur, hasOpen = start, srcStart, false
-			}
-		}
-		if hasOpen && cur != start {
-			pushEdge(cur, start)
-		}
-	}
-	if len(edges) == 0 {
-		return nil
-	}
-	totalRows := (region.Dy() + tileSize - 1) / tileSize
-	minRow := totalRows
-	maxRow := -1
-	edgeRange := func(e flatEdge) (int, int) {
-		yLo, yHi := e.y0, e.y1
-		if yLo > yHi {
-			yLo, yHi = yHi, yLo
-		}
-		if yLo < minYf {
-			yLo = minYf
-		}
-		if yHi > maxYf {
-			yHi = maxYf
-		}
-		r0 := int(math.Floor(yLo-minYf)) / tileSize
-		r1 := int(math.Ceil(yHi-minYf)-1) / tileSize
-		if r0 < 0 {
-			r0 = 0
-		}
-		if r1 < r0 {
-			r1 = r0
-		}
-		if r1 >= totalRows {
-			r1 = totalRows - 1
-		}
-		return r0, r1
-	}
-	for _, e := range edges {
-		r0, r1 := edgeRange(e)
-		if r0 < minRow {
-			minRow = r0
-		}
-		if r1 > maxRow {
-			maxRow = r1
-		}
-	}
-	if minRow > maxRow {
-		return nil
-	}
-	rowCount := maxRow - minRow + 1
-	rowOff := make([]int32, rowCount+1)
-	var totalRefs int32
-	for _, e := range edges {
-		r0, r1 := edgeRange(e)
-		for row := r0; row <= r1; row++ {
-			rowOff[row-minRow+1]++
-			totalRefs++
-		}
-	}
-	for i := 1; i <= rowCount; i++ {
-		rowOff[i] += rowOff[i-1]
-	}
-	edgeIdx := make([]int32, totalRefs)
-	var stackPos [64]int32
-	var writePos []int32
-	if rowCount <= len(stackPos) {
-		writePos = stackPos[:rowCount]
-	} else {
-		writePos = make([]int32, rowCount)
-	}
-	copy(writePos, rowOff[:rowCount])
-	for idx, e := range edges {
-		r0, r1 := edgeRange(e)
-		for row := r0; row <= r1; row++ {
-			bucket := row - minRow
-			edgeIdx[writePos[bucket]] = int32(idx)
-			writePos[bucket]++
-		}
-	}
-	return &compiledFlatPath{
-		minTileRow: minRow,
-		rowCount:   rowCount,
-		edges:      edges,
-		rowOff:     rowOff,
-		edgeIdx:    edgeIdx,
-	}
-}
-
-// addFlatPathRow 将帧级预展平边表中命中当前瓦片行的边直接送入解析光栅器
+// addFlatPathRow 将帧级预展平边表中命中当前瓦片行（及2D网格瓦片列与左侧绕数前缀）的边直接送入解析光栅器
 // 入参: fp 帧级分桶边表, tileRow 当前瓦片行号
 func (r *analyticRasterizer) addFlatPathRow(fp *compiledFlatPath, tileRow int) {
 	if fp == nil || r.clip.Empty() {
@@ -861,8 +1165,64 @@ func (r *analyticRasterizer) addFlatPathRow(fp *compiledFlatPath, tileRow int) {
 	if rel < 0 || rel >= fp.rowCount {
 		return
 	}
-	indices := fp.edgeIdx[fp.rowOff[rel]:fp.rowOff[rel+1]]
 	edges := fp.edges
+	if fp.useTileX {
+		rowY0 := fp.regionMinY + tileRow*tileSize
+		col0 := (r.clip.Min.X - fp.regionMinX) / tileSize
+		col1 := (r.clip.Max.X - 1 - fp.regionMinX) / tileSize
+		if col0 == col1 && r.clip.Min.X >= fp.regionMinX && r.clip.Min.Y >= rowY0 && r.clip.Max.Y <= rowY0+tileSize {
+			relCol := col0 - fp.minTileCol
+			if relCol < 0 {
+				return
+			}
+			yOff := r.clip.Min.Y - rowY0
+			clipH := r.clip.Dy()
+			if relCol >= fp.colCount {
+				tileIdx := rel*fp.colCount + fp.colCount - 1
+				if fp.hasLeft[tileIdx] {
+					lw := fp.leftWinding[tileIdx*tileSize+yOff : tileIdx*tileSize+yOff+clipH]
+					for py, cov := range lw {
+						if cov != 0 {
+							if py < r.minY {
+								r.minY = py
+							}
+							if py+1 > r.maxY {
+								r.maxY = py + 1
+							}
+							r.addCell(py, 0, cov, 0)
+						}
+					}
+				}
+				return
+			}
+			tileIdx := rel*fp.colCount + relCol
+			if fp.hasLeft[tileIdx] {
+				lw := fp.leftWinding[tileIdx*tileSize+yOff : tileIdx*tileSize+yOff+clipH]
+				for py, cov := range lw {
+					if cov != 0 {
+						if py < r.minY {
+							r.minY = py
+						}
+						if py+1 > r.maxY {
+							r.maxY = py + 1
+						}
+						r.addCell(py, 0, cov, 0)
+					}
+				}
+			}
+			indices := fp.edgeIdx[fp.rowOff[tileIdx]:fp.rowOff[tileIdx+1]]
+			for _, idx := range indices {
+				e := edges[idx]
+				r.addLine(Point{X: e.x0, Y: e.y0}, Point{X: e.x1, Y: e.y1})
+			}
+			return
+		}
+		for _, e := range edges {
+			r.addLine(Point{X: e.x0, Y: e.y0}, Point{X: e.x1, Y: e.y1})
+		}
+		return
+	}
+	indices := fp.edgeIdx[fp.rowOff[rel]:fp.rowOff[rel+1]]
 	for _, idx := range indices {
 		e := edges[idx]
 		r.addLine(Point{X: e.x0, Y: e.y0}, Point{X: e.x1, Y: e.y1})
@@ -1559,26 +1919,18 @@ func (r *analyticRasterizer) sweepBatch(rule FillRule, emit func(spans []aaSpan)
 	}
 }
 
-// writeAlphaMaskSpan 将单条覆盖率跨度写入Alpha8掩码行（可选与前序掩码按div255相乘）
+// writeAlphaMaskSpan 通过SIMD或纯Go回退将单条覆盖率跨度写入Alpha8掩码行（可选与前序掩码按div255相乘）
 // 入参: dstRow 目标掩码行切片, prevRow 可选前序掩码行切片, lx0 起始相对X, lx1 结束相对X, cov 覆盖率
 func writeAlphaMaskSpan(dstRow, prevRow []byte, lx0, lx1 int, cov uint8) {
 	if prevRow == nil {
-		dstSpan := dstRow[lx0:lx1]
-		for i := range dstSpan {
-			dstSpan[i] = cov
-		}
+		simdWriteAlphaMaskFill(dstRow[lx0:lx1], cov)
 		return
 	}
 	if cov == 255 {
 		copy(dstRow[lx0:lx1], prevRow[lx0:lx1])
 		return
 	}
-	dstSpan := dstRow[lx0:lx1]
-	prevSpan := prevRow[lx0:lx1]
-	c32 := uint32(cov)
-	for i := range dstSpan {
-		dstSpan[i] = uint8(div255(c32 * uint32(prevSpan[i])))
-	}
+	simdWriteAlphaMaskMul(dstRow[lx0:lx1], prevRow[lx0:lx1], cov)
 }
 
 // sweepToAlphaMask 零闭包直写解析光栅器覆盖率至Alpha8掩码缓冲并返回实际非零相对包围盒
@@ -2506,7 +2858,7 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 	}
 }
 
-// sortAACells 对单行单元格按X坐标执行低开销插入或希尔排序
+// sortAACells 对单行单元格按X坐标执行低开销插入排序或Ciura步长希尔排序
 // 入参: cells 待排序单元格切片
 func sortAACells(cells []aaCell) {
 	n := len(cells)
@@ -2525,7 +2877,10 @@ func sortAACells(cells []aaCell) {
 		}
 		return
 	}
-	for gap := n / 2; gap > 0; gap /= 2 {
+	for _, gap := range ciuraGaps {
+		if gap >= n {
+			continue
+		}
 		for i := gap; i < n; i++ {
 			v := cells[i]
 			j := i

@@ -16,6 +16,7 @@ package gfxgo
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 )
 
@@ -1202,6 +1203,157 @@ func simdFillLinearGradSpanOpaqueGeneric(dst []byte, lut *[1024]uint32, tf, dtf 
 			idx = 0
 		} else if idx > 1023 {
 			idx = 1023
+		}
+		binary.LittleEndian.PutUint32(dst[off:], lut[idx])
+		off += 4
+	}
+}
+
+// simdResampleHorizGray8BilinearU16Generic 以纯Go执行Gray8双线性14位定点水平卷积并输出16位定点RGBA行
+// 入参: sRow 8位灰度源行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8BilinearU16Generic(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	_ = taps[outN-1]
+	_ = hRow[outN-1]
+	for xi := range outN {
+		t := taps[xi]
+		v := uint16((uint32(sRow[t.i0])*uint32(t.w0) + uint32(sRow[t.i1])*uint32(t.w1) + fixedHorizHalf) >> fixedHorizShift)
+		hRow[xi] = [4]uint16{v, v, v, 255 << 8}
+	}
+}
+
+// simdResampleHorizGray8MultiU16Generic 以纯Go执行Gray8多tap非负14位定点水平卷积并输出16位定点RGBA行
+// 入参: sRow 8位灰度源行, taps 权重数组, tapOff 偏移数组, tapLen 长度数组, hRow 输出uint16行, outN 输出像素数
+func simdResampleHorizGray8MultiU16Generic(sRow []byte, taps []axisTap, tapOff, tapLen []int, hRow [][4]uint16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	_ = tapOff[outN-1]
+	_ = tapLen[outN-1]
+	_ = hRow[outN-1]
+	for xi := range outN {
+		off := tapOff[xi]
+		n := tapLen[xi]
+		var acc uint32
+		for _, tap := range taps[off : off+n] {
+			acc += uint32(sRow[tap.idx]) * uint32(tap.wi)
+		}
+		v := uint16((acc + fixedHorizHalf) >> fixedHorizShift)
+		hRow[xi] = [4]uint16{v, v, v, 255 << 8}
+	}
+}
+
+// simdResampleHorizCubicI16Generic 以纯Go执行RGBA8双三次4-tap有符号14位定点水平卷积并输出6位小数有符号int16行
+// 入参: sRow 源RGBA8行, taps 24B紧凑双三次采样权重数组, hRow 输出有符号int16行, outN 输出像素数
+func simdResampleHorizCubicI16Generic(sRow []byte, taps []horizCubicTap, hRow [][4]int16, outN int) {
+	if outN <= 0 {
+		return
+	}
+	_ = taps[outN-1]
+	_ = hRow[outN-1]
+	for xi := range outN {
+		t := taps[xi]
+		o0, o1, o2, o3 := t.i0*4, t.i1*4, t.i2*4, t.i3*4
+		w0, w1, w2, w3 := int32(t.w0), int32(t.w1), int32(t.w2), int32(t.w3)
+		r := (int32(sRow[o0])*w0 + int32(sRow[o1])*w1 + int32(sRow[o2])*w2 + int32(sRow[o3])*w3 + 128) >> 8
+		g := (int32(sRow[o0+1])*w0 + int32(sRow[o1+1])*w1 + int32(sRow[o2+1])*w2 + int32(sRow[o3+1])*w3 + 128) >> 8
+		b := (int32(sRow[o0+2])*w0 + int32(sRow[o1+2])*w1 + int32(sRow[o2+2])*w2 + int32(sRow[o3+2])*w3 + 128) >> 8
+		a := (int32(sRow[o0+3])*w0 + int32(sRow[o1+3])*w1 + int32(sRow[o2+3])*w2 + int32(sRow[o3+3])*w3 + 128) >> 8
+		hRow[xi] = [4]int16{int16(r), int16(g), int16(b), int16(a)}
+	}
+}
+
+// simdWriteVertCubicI16RowGeneric 以纯Go执行双三次4-tap有符号定点垂直卷积、钳位预乘合法化并输出RGBA8行
+// 入参: dRow 目标RGBA8行, tapRows 4行有符号int16采样行, tapW 4个14位定点垂直权重, outW 输出宽度, forceOpaque 是否强制不透明
+func simdWriteVertCubicI16RowGeneric(dRow []byte, tapRows [4][][4]int16, tapW [4]int32, outW int, forceOpaque bool) {
+	if outW <= 0 {
+		return
+	}
+	_ = dRow[outW*4-1]
+	r0, r1, r2, r3 := tapRows[0][:outW], tapRows[1][:outW], tapRows[2][:outW], tapRows[3][:outW]
+	w0, w1, w2, w3 := tapW[0], tapW[1], tapW[2], tapW[3]
+	for xi := range outW {
+		p0, p1, p2, p3 := r0[xi], r1[xi], r2[xi], r3[xi]
+		rv := (int32(p0[0])*w0 + int32(p1[0])*w1 + int32(p2[0])*w2 + int32(p3[0])*w3 + (1 << 19)) >> 20
+		gv := (int32(p0[1])*w0 + int32(p1[1])*w1 + int32(p2[1])*w2 + int32(p3[1])*w3 + (1 << 19)) >> 20
+		bv := (int32(p0[2])*w0 + int32(p1[2])*w1 + int32(p2[2])*w2 + int32(p3[2])*w3 + (1 << 19)) >> 20
+		var av int32
+		if forceOpaque {
+			av = 255
+		} else {
+			av = (int32(p0[3])*w0 + int32(p1[3])*w1 + int32(p2[3])*w2 + int32(p3[3])*w3 + (1 << 19)) >> 20
+			if av < 0 {
+				av = 0
+			} else if av > 255 {
+				av = 255
+			}
+		}
+		if rv < 0 {
+			rv = 0
+		} else if rv > av {
+			rv = av
+		}
+		if gv < 0 {
+			gv = 0
+		} else if gv > av {
+			gv = av
+		}
+		if bv < 0 {
+			bv = 0
+		} else if bv > av {
+			bv = av
+		}
+		do := xi * 4
+		dRow[do] = uint8(rv)
+		dRow[do+1] = uint8(gv)
+		dRow[do+2] = uint8(bv)
+		dRow[do+3] = uint8(av)
+	}
+}
+
+// simdWriteAlphaMaskFillGeneric 以纯Go向Alpha8掩码跨度填充固定覆盖率值
+// 入参: dst 目标掩码跨度切片, cov 覆盖率
+func simdWriteAlphaMaskFillGeneric(dst []byte, cov uint8) {
+	for i := range dst {
+		dst[i] = cov
+	}
+}
+
+// simdWriteAlphaMaskMulGeneric 以纯Go将前序Alpha8掩码跨度按精确div255乘以cov写入目标跨度
+// 入参: dst 目标掩码跨度, prev 前序掩码跨度, cov 覆盖率
+func simdWriteAlphaMaskMulGeneric(dst, prev []byte, cov uint8) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = prev[n-1]
+	c32 := uint32(cov)
+	for i := range dst {
+		p := c32*uint32(prev[i]) + 128
+		dst[i] = uint8((p + (p >> 8)) >> 8)
+	}
+}
+
+// simdFillRadialGradSpanOpaqueGeneric 以纯Go双精度平方根查表填充同心圆径向渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对中心坐标, m0/m3 X步进增量, scale LUT缩放系数, r1Sq 半径平方, count 像素数
+func simdFillRadialGradSpanOpaqueGeneric(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, scale, r1Sq float64, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	off := 0
+	for range count {
+		d2 := rx*rx + ry*ry
+		rx += m0
+		ry += m3
+		idx := 1023
+		if d2 < r1Sq {
+			v := math.Sqrt(d2)*scale + 0.5
+			if v < 1023.0 {
+				idx = int(v)
+			}
 		}
 		binary.LittleEndian.PutUint32(dst[off:], lut[idx])
 		off += 4
