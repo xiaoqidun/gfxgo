@@ -469,12 +469,12 @@ func blendRowRGBA8Mode(dst, src []byte, count int, opByte uint32, mode BlendMode
 		copy(dst[:n], src[:n])
 		return
 	}
-	if opByte == 255 {
-		switch mode {
-		case BlendMultiply, BlendScreen, BlendDarken, BlendLighten:
-			simdBlendRowMode(dst, src, count, mode)
-			return
-		}
+	switch mode {
+	case BlendMultiply, BlendScreen, BlendDarken, BlendLighten,
+		BlendOverlay, BlendHardLight, BlendDifference, BlendExclusion,
+		BlendDstOver, BlendSrcIn, BlendDstIn, BlendSrcAtop:
+		simdBlendRowMode(dst, src, count, opByte, mode)
+		return
 	}
 	for i := 0; i < n; i += 4 {
 		sa := uint32(src[i+3])

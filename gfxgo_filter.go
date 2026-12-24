@@ -18,14 +18,17 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"runtime"
 	"sync"
 )
 
-// 滤镜临时缓冲上限、跨平台安全边距上限与单趟盒式模糊最大窗口宽度常量
+// 滤镜临时缓冲上限、跨平台安全边距上限、单趟盒式模糊最大窗口宽度与并发阈值常量
 const (
-	filterScratchMaxBytes = 36 << 20
-	filterMaxMargin       = math.MaxInt32 / 8
-	blurMaxBoxWidth       = 1 << 23
+	filterScratchMaxBytes      = 36 << 20
+	filterMaxMargin            = math.MaxInt32 / 8
+	blurMaxBoxWidth            = 1 << 23
+	filterParallelMinPixels    = 65536
+	filterColorMatrixMinPixels = 32768
 )
 
 // filterScratchPool与filterInvAlphaLUT复用滤镜临时工作缓冲并缓存256级Alpha倒数表
@@ -77,6 +80,11 @@ type ColorMatrixFilter struct {
 	Matrix [20]float64
 }
 
+// pooledFilter 定义支持直接输出池化表面的内置滤镜内部接口
+type pooledFilter interface {
+	applyPooled(ctx context.Context, src *Surface) (*Surface, error)
+}
+
 // blurBoxPass 描述单趟一维盒式模糊的左右半宽
 type blurBoxPass struct {
 	left  int
@@ -88,7 +96,7 @@ type filterScratch struct {
 	buf0   []byte
 	buf1   []byte
 	acc    []uint32
-	distSq []int32
+	distSq []int64
 	edtV   []int
 	edtZ   []float64
 	edtF   []float64
@@ -110,7 +118,7 @@ func acquireFilterScratch() *filterScratch {
 // releaseFilterScratch 归还滤镜临时工作缓冲并释放超过预算上限的超大底层切片
 // 入参: sc 临时工作缓冲
 func releaseFilterScratch(sc *filterScratch) {
-	total := int64(cap(sc.buf0)) + int64(cap(sc.buf1)) + int64(cap(sc.acc))*4 + int64(cap(sc.distSq))*4 + int64(cap(sc.edtV))*8 + int64(cap(sc.edtZ))*8 + int64(cap(sc.edtF))*8
+	total := int64(cap(sc.buf0)) + int64(cap(sc.buf1)) + int64(cap(sc.acc))*4 + int64(cap(sc.distSq))*8 + int64(cap(sc.edtV))*8 + int64(cap(sc.edtZ))*8 + int64(cap(sc.edtF))*8
 	if total > filterScratchMaxBytes {
 		*sc = filterScratch{}
 	}
@@ -327,6 +335,109 @@ func boxDivMul(win int) uint64 {
 	return 0
 }
 
+// boxDivMul32 计算32位SIMD无误差定点除法乘子，仅在2<=win<=4095区间启用
+// 入参: win 窗口宽度
+// 返回: uint32 32位定点倒数乘子
+func boxDivMul32(win int) uint32 {
+	if win >= 2 && win <= 4095 {
+		return uint32(((uint64(1) << 32) + uint64(win) - 1) / uint64(win))
+	}
+	return 0
+}
+
+// filterParallelStripes 将一维区间按align对齐均匀切分并在多核Goroutine上并发执行
+// 入参: ctx 取消Context, total 总长度, align 切分对齐粒度, minChunk 单核最小任务量, fn 区间处理回调
+// 返回: error 首个执行或取消错误
+func filterParallelStripes(ctx context.Context, total, align, minChunk int, fn func(start, end int) error) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	workers := min(runtime.GOMAXPROCS(0), total/minChunk)
+	if workers <= 1 {
+		return fn(0, total)
+	}
+	units := (total + align - 1) / align
+	step := ((units + workers - 1) / workers) * align
+	firstEnd := min(step, total)
+	if firstEnd >= total {
+		return fn(0, total)
+	}
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	for s := firstEnd; s < total; s += step {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				recordErr(err)
+				break
+			}
+		}
+		start := s
+		end := min(start+step, total)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+			if err := fn(start, end); err != nil {
+				recordErr(err)
+			}
+		}()
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			recordErr(err)
+		} else if err := fn(0, firstEnd); err != nil {
+			recordErr(err)
+		}
+	} else if err := fn(0, firstEnd); err != nil {
+		recordErr(err)
+	}
+	wg.Wait()
+	return firstErr
+}
+
+// buildColorMatrixKernel 预打包ColorMatrixFilter的列向量矩阵与透明像素常量
+// 入参: m 5x4行主序色彩矩阵
+// 返回: colorMatrixKernel SIMD列向量矩阵核
+func buildColorMatrixKernel(m [20]float64) colorMatrixKernel {
+	const inv255 = 1.0 / 255.0
+	var km colorMatrixKernel
+	km.col0 = [4]float64{m[0], m[5], m[10], m[15]}
+	km.col1 = [4]float64{m[1], m[6], m[11], m[16]}
+	km.col2 = [4]float64{m[2], m[7], m[12], m[17]}
+	km.col3 = [4]float64{m[3], m[8], m[13], m[18]}
+	km.col4 = [4]float64{m[4], m[9], m[14], m[19]}
+	km.col0s = [4]float64{m[0] * inv255, m[5] * inv255, m[10] * inv255, m[15] * inv255}
+	km.col1s = [4]float64{m[1] * inv255, m[6] * inv255, m[11] * inv255, m[16] * inv255}
+	km.col2s = [4]float64{m[2] * inv255, m[7] * inv255, m[12] * inv255, m[17] * inv255}
+	km.off1 = [4]float64{m[3] + m[4], m[8] + m[9], m[13] + m[14], m[18] + m[19]}
+	if m[19] > 0 {
+		za := clampUnit64(m[19])
+		zr := clampUnit64(m[4]) * za
+		zg := clampUnit64(m[9]) * za
+		zb := clampUnit64(m[14]) * za
+		km.zeroPx = uint32(uint8(zr*255.0+0.5)) | uint32(uint8(zg*255.0+0.5))<<8 | uint32(uint8(zb*255.0+0.5))<<16 | uint32(uint8(za*255.0+0.5))<<24
+	}
+	return km
+}
+
 // boxBlurHRGBA 对预乘RGBA8缓冲执行单趟水平一维滑动窗口盒式模糊（越界边缘复制）
 // 入参: ctx 取消Context, src 源字节切片, srcStride 源行跨度, dst 目标字节切片, dstStride 目标行跨度, w 宽度, h 高度, p 盒滤参数
 // 返回: error 取消错误
@@ -334,6 +445,7 @@ func boxBlurHRGBA(ctx context.Context, src []byte, srcStride int, dst []byte, ds
 	left, right := p.left, p.right
 	win := uint32(left + right + 1)
 	half := win >> 1
+	mul32 := boxDivMul32(int(win))
 	mul := boxDivMul(int(win))
 	lastX := w - 1
 	lastOff := lastX * 4
@@ -341,141 +453,163 @@ func boxBlurHRGBA(ctx context.Context, src []byte, srcStride int, dst []byte, ds
 	midEnd := w - 1 - right
 	limit := min(right, lastX)
 	extra := uint32(right - limit)
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	runRows := func(y0, y1 int) error {
+		m32 := uint64(mul32)
+		for y := y0; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
-		}
-		sRow := src[y*srcStride : y*srcStride+w*4]
-		dRow := dst[y*dstStride : y*dstStride+w*4]
-		r0, g0, b0, a0 := uint32(sRow[0]), uint32(sRow[1]), uint32(sRow[2]), uint32(sRow[3])
-		sr := r0 * uint32(left+1)
-		sg := g0 * uint32(left+1)
-		sb := b0 * uint32(left+1)
-		sa := a0 * uint32(left+1)
-		for k := 1; k <= limit; k++ {
-			ix := k * 4
-			sr += uint32(sRow[ix])
-			sg += uint32(sRow[ix+1])
-			sb += uint32(sRow[ix+2])
-			sa += uint32(sRow[ix+3])
-		}
-		if extra > 0 {
-			sr += uint32(sRow[lastOff]) * extra
-			sg += uint32(sRow[lastOff+1]) * extra
-			sb += uint32(sRow[lastOff+2]) * extra
-			sa += uint32(sRow[lastOff+3]) * extra
-		}
-		if fastSpan {
-			rL, gL, bL, aL := uint32(sRow[lastOff]), uint32(sRow[lastOff+1]), uint32(sRow[lastOff+2]), uint32(sRow[lastOff+3])
-			dstLeft := dRow[:left*4]
-			addLeft := sRow[(right+1)*4 : (left+right+1)*4]
-			dstMid := dRow[left*4 : midEnd*4]
-			addMid := sRow[(left+right+1)*4 : w*4]
-			subMid := sRow[:len(dstMid)]
-			dstRight := dRow[midEnd*4 : lastOff]
-			subRight := sRow[(midEnd-left)*4 : (lastX-left)*4]
+			sRow := src[y*srcStride : y*srcStride+w*4]
+			dRow := dst[y*dstStride : y*dstStride+w*4]
+			r0, g0, b0, a0 := uint32(sRow[0]), uint32(sRow[1]), uint32(sRow[2]), uint32(sRow[3])
+			sr := r0 * uint32(left+1)
+			sg := g0 * uint32(left+1)
+			sb := b0 * uint32(left+1)
+			sa := a0 * uint32(left+1)
+			for k := 1; k <= limit; k++ {
+				ix := k * 4
+				sr += uint32(sRow[ix])
+				sg += uint32(sRow[ix+1])
+				sb += uint32(sRow[ix+2])
+				sa += uint32(sRow[ix+3])
+			}
+			if extra > 0 {
+				sr += uint32(sRow[lastOff]) * extra
+				sg += uint32(sRow[lastOff+1]) * extra
+				sb += uint32(sRow[lastOff+2]) * extra
+				sa += uint32(sRow[lastOff+3]) * extra
+			}
+			if fastSpan {
+				if mul32 != 0 {
+					acc := [4]uint32{sr, sg, sb, sa}
+					if left > 0 {
+						simdBoxBlurHRGBASpan(dRow[:left*4], sRow[(right+1)*4:], sRow[:4], &acc, left, 4, 0, half, mul32)
+					}
+					if midCount := midEnd - left; midCount > 0 {
+						simdBoxBlurHRGBASpan(dRow[left*4:], sRow[(left+right+1)*4:], sRow, &acc, midCount, 4, 4, half, mul32)
+					}
+					if rightCount := lastX - midEnd; rightCount > 0 {
+						simdBoxBlurHRGBASpan(dRow[midEnd*4:], sRow[lastOff:], sRow[(midEnd-left)*4:], &acc, rightCount, 0, 4, half, mul32)
+					}
+					px := uint32((uint64(acc[0]+half)*m32)>>32) | uint32((uint64(acc[1]+half)*m32)>>32)<<8 | uint32((uint64(acc[2]+half)*m32)>>32)<<16 | uint32((uint64(acc[3]+half)*m32)>>32)<<24
+					binary.LittleEndian.PutUint32(dRow[lastOff:], px)
+					continue
+				}
+				rL, gL, bL, aL := uint32(sRow[lastOff]), uint32(sRow[lastOff+1]), uint32(sRow[lastOff+2]), uint32(sRow[lastOff+3])
+				dstLeft := dRow[:left*4]
+				addLeft := sRow[(right+1)*4 : (left+right+1)*4]
+				dstMid := dRow[left*4 : midEnd*4]
+				addMid := sRow[(left+right+1)*4 : w*4]
+				subMid := sRow[:len(dstMid)]
+				dstRight := dRow[midEnd*4 : lastOff]
+				subRight := sRow[(midEnd-left)*4 : (lastX-left)*4]
+				if mul != 0 {
+					for len(dstLeft) >= 4 && len(addLeft) >= 4 {
+						px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
+						binary.LittleEndian.PutUint32(dstLeft, px)
+						sr += uint32(addLeft[0]) - r0
+						sg += uint32(addLeft[1]) - g0
+						sb += uint32(addLeft[2]) - b0
+						sa += uint32(addLeft[3]) - a0
+						dstLeft = dstLeft[4:]
+						addLeft = addLeft[4:]
+					}
+					for len(dstMid) >= 4 && len(addMid) >= 4 && len(subMid) >= 4 {
+						px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
+						binary.LittleEndian.PutUint32(dstMid, px)
+						sr += uint32(addMid[0]) - uint32(subMid[0])
+						sg += uint32(addMid[1]) - uint32(subMid[1])
+						sb += uint32(addMid[2]) - uint32(subMid[2])
+						sa += uint32(addMid[3]) - uint32(subMid[3])
+						dstMid = dstMid[4:]
+						addMid = addMid[4:]
+						subMid = subMid[4:]
+					}
+					for len(dstRight) >= 4 && len(subRight) >= 4 {
+						px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
+						binary.LittleEndian.PutUint32(dstRight, px)
+						sr += rL - uint32(subRight[0])
+						sg += gL - uint32(subRight[1])
+						sb += bL - uint32(subRight[2])
+						sa += aL - uint32(subRight[3])
+						dstRight = dstRight[4:]
+						subRight = subRight[4:]
+					}
+					px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
+					binary.LittleEndian.PutUint32(dRow[lastOff:], px)
+				} else {
+					for len(dstLeft) >= 4 && len(addLeft) >= 4 {
+						px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
+						binary.LittleEndian.PutUint32(dstLeft, px)
+						sr += uint32(addLeft[0]) - r0
+						sg += uint32(addLeft[1]) - g0
+						sb += uint32(addLeft[2]) - b0
+						sa += uint32(addLeft[3]) - a0
+						dstLeft = dstLeft[4:]
+						addLeft = addLeft[4:]
+					}
+					for len(dstMid) >= 4 && len(addMid) >= 4 && len(subMid) >= 4 {
+						px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
+						binary.LittleEndian.PutUint32(dstMid, px)
+						sr += uint32(addMid[0]) - uint32(subMid[0])
+						sg += uint32(addMid[1]) - uint32(subMid[1])
+						sb += uint32(addMid[2]) - uint32(subMid[2])
+						sa += uint32(addMid[3]) - uint32(subMid[3])
+						dstMid = dstMid[4:]
+						addMid = addMid[4:]
+						subMid = subMid[4:]
+					}
+					for len(dstRight) >= 4 && len(subRight) >= 4 {
+						px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
+						binary.LittleEndian.PutUint32(dstRight, px)
+						sr += rL - uint32(subRight[0])
+						sg += gL - uint32(subRight[1])
+						sb += bL - uint32(subRight[2])
+						sa += aL - uint32(subRight[3])
+						dstRight = dstRight[4:]
+						subRight = subRight[4:]
+					}
+					px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
+					binary.LittleEndian.PutUint32(dRow[lastOff:], px)
+				}
+				continue
+			}
 			if mul != 0 {
-				for len(dstLeft) >= 4 && len(addLeft) >= 4 {
+				for x := range w {
 					px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
-					binary.LittleEndian.PutUint32(dstLeft, px)
-					sr += uint32(addLeft[0]) - r0
-					sg += uint32(addLeft[1]) - g0
-					sb += uint32(addLeft[2]) - b0
-					sa += uint32(addLeft[3]) - a0
-					dstLeft = dstLeft[4:]
-					addLeft = addLeft[4:]
+					binary.LittleEndian.PutUint32(dRow[x*4:], px)
+					if x < lastX {
+						so := min(max(x-left, 0), lastX) * 4
+						ao := min(max(x+right+1, 0), lastX) * 4
+						sr += uint32(sRow[ao]) - uint32(sRow[so])
+						sg += uint32(sRow[ao+1]) - uint32(sRow[so+1])
+						sb += uint32(sRow[ao+2]) - uint32(sRow[so+2])
+						sa += uint32(sRow[ao+3]) - uint32(sRow[so+3])
+					}
 				}
-				for len(dstMid) >= 4 && len(addMid) >= 4 && len(subMid) >= 4 {
-					px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
-					binary.LittleEndian.PutUint32(dstMid, px)
-					sr += uint32(addMid[0]) - uint32(subMid[0])
-					sg += uint32(addMid[1]) - uint32(subMid[1])
-					sb += uint32(addMid[2]) - uint32(subMid[2])
-					sa += uint32(addMid[3]) - uint32(subMid[3])
-					dstMid = dstMid[4:]
-					addMid = addMid[4:]
-					subMid = subMid[4:]
-				}
-				for len(dstRight) >= 4 && len(subRight) >= 4 {
-					px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
-					binary.LittleEndian.PutUint32(dstRight, px)
-					sr += rL - uint32(subRight[0])
-					sg += gL - uint32(subRight[1])
-					sb += bL - uint32(subRight[2])
-					sa += aL - uint32(subRight[3])
-					dstRight = dstRight[4:]
-					subRight = subRight[4:]
-				}
-				px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
-				binary.LittleEndian.PutUint32(dRow[lastOff:], px)
 			} else {
-				for len(dstLeft) >= 4 && len(addLeft) >= 4 {
+				for x := range w {
 					px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
-					binary.LittleEndian.PutUint32(dstLeft, px)
-					sr += uint32(addLeft[0]) - r0
-					sg += uint32(addLeft[1]) - g0
-					sb += uint32(addLeft[2]) - b0
-					sa += uint32(addLeft[3]) - a0
-					dstLeft = dstLeft[4:]
-					addLeft = addLeft[4:]
-				}
-				for len(dstMid) >= 4 && len(addMid) >= 4 && len(subMid) >= 4 {
-					px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
-					binary.LittleEndian.PutUint32(dstMid, px)
-					sr += uint32(addMid[0]) - uint32(subMid[0])
-					sg += uint32(addMid[1]) - uint32(subMid[1])
-					sb += uint32(addMid[2]) - uint32(subMid[2])
-					sa += uint32(addMid[3]) - uint32(subMid[3])
-					dstMid = dstMid[4:]
-					addMid = addMid[4:]
-					subMid = subMid[4:]
-				}
-				for len(dstRight) >= 4 && len(subRight) >= 4 {
-					px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
-					binary.LittleEndian.PutUint32(dstRight, px)
-					sr += rL - uint32(subRight[0])
-					sg += gL - uint32(subRight[1])
-					sb += bL - uint32(subRight[2])
-					sa += aL - uint32(subRight[3])
-					dstRight = dstRight[4:]
-					subRight = subRight[4:]
-				}
-				px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
-				binary.LittleEndian.PutUint32(dRow[lastOff:], px)
-			}
-			continue
-		}
-		if mul != 0 {
-			for x := range w {
-				px := uint32((uint64(sr+half)*mul)>>40) | uint32((uint64(sg+half)*mul)>>40)<<8 | uint32((uint64(sb+half)*mul)>>40)<<16 | uint32((uint64(sa+half)*mul)>>40)<<24
-				binary.LittleEndian.PutUint32(dRow[x*4:], px)
-				if x < lastX {
-					so := min(max(x-left, 0), lastX) * 4
-					ao := min(max(x+right+1, 0), lastX) * 4
-					sr += uint32(sRow[ao]) - uint32(sRow[so])
-					sg += uint32(sRow[ao+1]) - uint32(sRow[so+1])
-					sb += uint32(sRow[ao+2]) - uint32(sRow[so+2])
-					sa += uint32(sRow[ao+3]) - uint32(sRow[so+3])
-				}
-			}
-		} else {
-			for x := range w {
-				px := ((sr + half) / win) | ((sg+half)/win)<<8 | ((sb+half)/win)<<16 | ((sa+half)/win)<<24
-				binary.LittleEndian.PutUint32(dRow[x*4:], px)
-				if x < lastX {
-					so := min(max(x-left, 0), lastX) * 4
-					ao := min(max(x+right+1, 0), lastX) * 4
-					sr += uint32(sRow[ao]) - uint32(sRow[so])
-					sg += uint32(sRow[ao+1]) - uint32(sRow[so+1])
-					sb += uint32(sRow[ao+2]) - uint32(sRow[so+2])
-					sa += uint32(sRow[ao+3]) - uint32(sRow[so+3])
+					binary.LittleEndian.PutUint32(dRow[x*4:], px)
+					if x < lastX {
+						so := min(max(x-left, 0), lastX) * 4
+						ao := min(max(x+right+1, 0), lastX) * 4
+						sr += uint32(sRow[ao]) - uint32(sRow[so])
+						sg += uint32(sRow[ao+1]) - uint32(sRow[so+1])
+						sb += uint32(sRow[ao+2]) - uint32(sRow[so+2])
+						sa += uint32(sRow[ao+3]) - uint32(sRow[so+3])
+					}
 				}
 			}
 		}
+		return nil
 	}
-	return nil
+	if w*h >= filterParallelMinPixels && h >= 32 {
+		return filterParallelStripes(ctx, h, 1, 16, runRows)
+	}
+	return runRows(0, h)
 }
 
 // boxBlurVRGBA 使用行连续扫描与可复用累加器对预乘RGBA8缓冲执行单趟垂直盒式模糊（越界边缘复制）
@@ -485,59 +619,88 @@ func boxBlurVRGBA(ctx context.Context, src []byte, srcStride int, dst []byte, ds
 	left, right := p.left, p.right
 	win := uint32(left + right + 1)
 	half := win >> 1
+	mul32 := boxDivMul32(int(win))
 	mul := boxDivMul(int(win))
 	rowBytes := w * 4
 	acc = acc[:rowBytes]
 	lastY := h - 1
-	s0 := src[:rowBytes]
 	factor := uint32(left + 1)
-	for i := range rowBytes {
-		acc[i] = uint32(s0[i]) * factor
-	}
 	limit := min(right, lastY)
-	for k := 1; k <= limit; k++ {
-		sk := src[k*srcStride : k*srcStride+rowBytes]
-		for i := range rowBytes {
-			acc[i] += uint32(sk[i])
+	extra := right - limit
+	runCols := func(c0, c1 int) error {
+		subAcc := acc[c0:c1]
+		n := c1 - c0
+		s0 := src[c0:c1]
+		for i := range n {
+			subAcc[i] = uint32(s0[i]) * factor
 		}
+		for k := 1; k <= limit; k++ {
+			simdBoxBlurVAccAdd(subAcc, src[k*srcStride+c0:k*srcStride+c1])
+		}
+		if extra > 0 {
+			sLast := src[lastY*srcStride+c0 : lastY*srcStride+c1]
+			ex := uint32(extra)
+			for i := range n {
+				subAcc[i] += uint32(sLast[i]) * ex
+			}
+		}
+		if mul32 != 0 {
+			for y := range h {
+				if y&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				dRow := dst[y*dstStride+c0 : y*dstStride+c1]
+				if y == lastY {
+					simdBoxBlurVWrite(dRow, subAcc, half, mul32)
+					break
+				}
+				sy := min(max(y-left, 0), lastY)
+				ay := min(max(y+right+1, 0), lastY)
+				if sy != ay {
+					simdBoxBlurVStep(dRow, src[ay*srcStride+c0:ay*srcStride+c1], src[sy*srcStride+c0:sy*srcStride+c1], subAcc, half, mul32)
+				} else {
+					simdBoxBlurVWrite(dRow, subAcc, half, mul32)
+				}
+			}
+			return nil
+		}
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			dRow := dst[y*dstStride+c0 : y*dstStride+c1]
+			if mul != 0 {
+				for i := range n {
+					dRow[i] = uint8((uint64(subAcc[i]+half) * mul) >> 40)
+				}
+			} else {
+				for i := range n {
+					dRow[i] = uint8((subAcc[i] + half) / win)
+				}
+			}
+			if y == lastY {
+				break
+			}
+			sy := min(max(y-left, 0), lastY)
+			ay := min(max(y+right+1, 0), lastY)
+			if sy != ay {
+				sSub := src[sy*srcStride+c0 : sy*srcStride+c1]
+				sAdd := src[ay*srcStride+c0 : ay*srcStride+c1]
+				for i := range n {
+					subAcc[i] += uint32(sAdd[i]) - uint32(sSub[i])
+				}
+			}
+		}
+		return nil
 	}
-	if extra := right - limit; extra > 0 {
-		sLast := src[lastY*srcStride : lastY*srcStride+rowBytes]
-		ex := uint32(extra)
-		for i := range rowBytes {
-			acc[i] += uint32(sLast[i]) * ex
-		}
+	if w*h >= filterParallelMinPixels && rowBytes >= 256 {
+		return filterParallelStripes(ctx, rowBytes, 64, 128, runCols)
 	}
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		dRow := dst[y*dstStride : y*dstStride+rowBytes]
-		if mul != 0 {
-			for i := range rowBytes {
-				dRow[i] = uint8((uint64(acc[i]+half) * mul) >> 40)
-			}
-		} else {
-			for i := range rowBytes {
-				dRow[i] = uint8((acc[i] + half) / win)
-			}
-		}
-		if y == lastY {
-			break
-		}
-		sy := min(max(y-left, 0), lastY)
-		ay := min(max(y+right+1, 0), lastY)
-		if sy != ay {
-			sSub := src[sy*srcStride : sy*srcStride+rowBytes]
-			sAdd := src[ay*srcStride : ay*srcStride+rowBytes]
-			for i := range rowBytes {
-				acc[i] += uint32(sAdd[i]) - uint32(sSub[i])
-			}
-		}
-	}
-	return nil
+	return runCols(0, rowBytes)
 }
 
 // boxBlur3PassRGBA 利用可复用临时缓冲对预乘RGBA8平面执行三趟可分离盒式高斯近似模糊（越界边缘复制）
@@ -589,103 +752,149 @@ func boxBlurHAlpha(ctx context.Context, src, dst []byte, w, h int, p blurBoxPass
 	left, right := p.left, p.right
 	win := uint32(left + right + 1)
 	half := win >> 1
+	mul32 := boxDivMul32(int(win))
 	mul := boxDivMul(int(win))
 	lastX := w - 1
 	fastSpan := w > left+right+1
 	midEnd := w - 1 - right
 	limit := min(right, lastX)
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	runRows := func(y0, y1 int) error {
+		m32 := uint64(mul32)
+		y := y0
+		if fastSpan && mul32 != 0 {
+			for ; y+4 <= y1; y += 4 {
+				if (y-y0)&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				s0 := src[y*w : (y+1)*w]
+				s1 := src[(y+1)*w : (y+2)*w]
+				s2 := src[(y+2)*w : (y+3)*w]
+				s3 := src[(y+3)*w : (y+4)*w]
+				d0 := dst[y*w : (y+1)*w]
+				d1 := dst[(y+1)*w : (y+2)*w]
+				d2 := dst[(y+2)*w : (y+3)*w]
+				d3 := dst[(y+3)*w : (y+4)*w]
+				var sums [4]uint32
+				for k := 0; k <= limit; k++ {
+					sums[0] += uint32(s0[k])
+					sums[1] += uint32(s1[k])
+					sums[2] += uint32(s2[k])
+					sums[3] += uint32(s3[k])
+				}
+				if left > 0 {
+					simdBoxBlurHAlpha4Rows(d0, d1, d2, d3, s0[right+1:], s1[right+1:], s2[right+1:], s3[right+1:], nil, nil, nil, nil, &sums, left, 1, 0, half, mul32)
+				}
+				if midCount := midEnd - left; midCount > 0 {
+					simdBoxBlurHAlpha4Rows(d0[left:], d1[left:], d2[left:], d3[left:], s0[left+right+1:], s1[left+right+1:], s2[left+right+1:], s3[left+right+1:], s0, s1, s2, s3, &sums, midCount, 1, 1, half, mul32)
+				}
+				if rightCount := lastX - midEnd; rightCount > 0 {
+					simdBoxBlurHAlpha4Rows(d0[midEnd:], d1[midEnd:], d2[midEnd:], d3[midEnd:], nil, nil, nil, nil, s0[midEnd-left:], s1[midEnd-left:], s2[midEnd-left:], s3[midEnd-left:], &sums, rightCount, 0, 1, half, mul32)
+				}
+				d0[lastX] = uint8((uint64(sums[0]+half) * m32) >> 32)
+				d1[lastX] = uint8((uint64(sums[1]+half) * m32) >> 32)
+				d2[lastX] = uint8((uint64(sums[2]+half) * m32) >> 32)
+				d3[lastX] = uint8((uint64(sums[3]+half) * m32) >> 32)
 			}
 		}
-		sRow := src[y*w : y*w+w]
-		dRow := dst[y*w : y*w+w]
-		var sum uint32
-		for k := 0; k <= limit; k++ {
-			sum += uint32(sRow[k])
-		}
-		if fastSpan {
-			dstLeft := dRow[:left]
-			addLeft := sRow[right+1 : left+right+1]
-			dstMid := dRow[left:midEnd]
-			addMid := sRow[left+right+1 : w]
-			subMid := sRow[:len(dstMid)]
-			dstRight := dRow[midEnd:lastX]
-			subRight := sRow[midEnd-left : lastX-left]
+		for ; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sRow := src[y*w : y*w+w]
+			dRow := dst[y*w : y*w+w]
+			var sum uint32
+			for k := 0; k <= limit; k++ {
+				sum += uint32(sRow[k])
+			}
+			if fastSpan {
+				dstLeft := dRow[:left]
+				addLeft := sRow[right+1 : left+right+1]
+				dstMid := dRow[left:midEnd]
+				addMid := sRow[left+right+1 : w]
+				subMid := sRow[:len(dstMid)]
+				dstRight := dRow[midEnd:lastX]
+				subRight := sRow[midEnd-left : lastX-left]
+				if mul != 0 {
+					for len(dstLeft) > 0 && len(addLeft) > 0 {
+						dstLeft[0] = uint8((uint64(sum+half) * mul) >> 40)
+						sum += uint32(addLeft[0])
+						dstLeft = dstLeft[1:]
+						addLeft = addLeft[1:]
+					}
+					for len(dstMid) > 0 && len(addMid) > 0 && len(subMid) > 0 {
+						dstMid[0] = uint8((uint64(sum+half) * mul) >> 40)
+						sum += uint32(addMid[0]) - uint32(subMid[0])
+						dstMid = dstMid[1:]
+						addMid = addMid[1:]
+						subMid = subMid[1:]
+					}
+					for len(dstRight) > 0 && len(subRight) > 0 {
+						dstRight[0] = uint8((uint64(sum+half) * mul) >> 40)
+						sum -= uint32(subRight[0])
+						dstRight = dstRight[1:]
+						subRight = subRight[1:]
+					}
+					dRow[lastX] = uint8((uint64(sum+half) * mul) >> 40)
+				} else {
+					for len(dstLeft) > 0 && len(addLeft) > 0 {
+						dstLeft[0] = uint8((sum + half) / win)
+						sum += uint32(addLeft[0])
+						dstLeft = dstLeft[1:]
+						addLeft = addLeft[1:]
+					}
+					for len(dstMid) > 0 && len(addMid) > 0 && len(subMid) > 0 {
+						dstMid[0] = uint8((sum + half) / win)
+						sum += uint32(addMid[0]) - uint32(subMid[0])
+						dstMid = dstMid[1:]
+						addMid = addMid[1:]
+						subMid = subMid[1:]
+					}
+					for len(dstRight) > 0 && len(subRight) > 0 {
+						dstRight[0] = uint8((sum + half) / win)
+						sum -= uint32(subRight[0])
+						dstRight = dstRight[1:]
+						subRight = subRight[1:]
+					}
+					dRow[lastX] = uint8((sum + half) / win)
+				}
+				continue
+			}
 			if mul != 0 {
-				for len(dstLeft) > 0 && len(addLeft) > 0 {
-					dstLeft[0] = uint8((uint64(sum+half) * mul) >> 40)
-					sum += uint32(addLeft[0])
-					dstLeft = dstLeft[1:]
-					addLeft = addLeft[1:]
+				for x := range w {
+					dRow[x] = uint8((uint64(sum+half) * mul) >> 40)
+					if x < lastX {
+						if addX := x + right + 1; addX < w {
+							sum += uint32(sRow[addX])
+						}
+						if subX := x - left; subX >= 0 {
+							sum -= uint32(sRow[subX])
+						}
+					}
 				}
-				for len(dstMid) > 0 && len(addMid) > 0 && len(subMid) > 0 {
-					dstMid[0] = uint8((uint64(sum+half) * mul) >> 40)
-					sum += uint32(addMid[0]) - uint32(subMid[0])
-					dstMid = dstMid[1:]
-					addMid = addMid[1:]
-					subMid = subMid[1:]
-				}
-				for len(dstRight) > 0 && len(subRight) > 0 {
-					dstRight[0] = uint8((uint64(sum+half) * mul) >> 40)
-					sum -= uint32(subRight[0])
-					dstRight = dstRight[1:]
-					subRight = subRight[1:]
-				}
-				dRow[lastX] = uint8((uint64(sum+half) * mul) >> 40)
 			} else {
-				for len(dstLeft) > 0 && len(addLeft) > 0 {
-					dstLeft[0] = uint8((sum + half) / win)
-					sum += uint32(addLeft[0])
-					dstLeft = dstLeft[1:]
-					addLeft = addLeft[1:]
-				}
-				for len(dstMid) > 0 && len(addMid) > 0 && len(subMid) > 0 {
-					dstMid[0] = uint8((sum + half) / win)
-					sum += uint32(addMid[0]) - uint32(subMid[0])
-					dstMid = dstMid[1:]
-					addMid = addMid[1:]
-					subMid = subMid[1:]
-				}
-				for len(dstRight) > 0 && len(subRight) > 0 {
-					dstRight[0] = uint8((sum + half) / win)
-					sum -= uint32(subRight[0])
-					dstRight = dstRight[1:]
-					subRight = subRight[1:]
-				}
-				dRow[lastX] = uint8((sum + half) / win)
-			}
-			continue
-		}
-		if mul != 0 {
-			for x := range w {
-				dRow[x] = uint8((uint64(sum+half) * mul) >> 40)
-				if x < lastX {
-					if addX := x + right + 1; addX < w {
-						sum += uint32(sRow[addX])
-					}
-					if subX := x - left; subX >= 0 {
-						sum -= uint32(sRow[subX])
-					}
-				}
-			}
-		} else {
-			for x := range w {
-				dRow[x] = uint8((sum + half) / win)
-				if x < lastX {
-					if addX := x + right + 1; addX < w {
-						sum += uint32(sRow[addX])
-					}
-					if subX := x - left; subX >= 0 {
-						sum -= uint32(sRow[subX])
+				for x := range w {
+					dRow[x] = uint8((sum + half) / win)
+					if x < lastX {
+						if addX := x + right + 1; addX < w {
+							sum += uint32(sRow[addX])
+						}
+						if subX := x - left; subX >= 0 {
+							sum -= uint32(sRow[subX])
+						}
 					}
 				}
 			}
 		}
+		return nil
 	}
-	return nil
+	if w*h >= filterParallelMinPixels && h >= 32 {
+		return filterParallelStripes(ctx, h, 4, 16, runRows)
+	}
+	return runRows(0, h)
 }
 
 // boxBlurVAlpha 使用行连续扫描与可复用累加器对单通道Alpha8缓冲执行单趟垂直盒式模糊（越界补零）
@@ -695,59 +904,94 @@ func boxBlurVAlpha(ctx context.Context, src, dst []byte, w, h int, p blurBoxPass
 	left, right := p.left, p.right
 	win := uint32(left + right + 1)
 	half := win >> 1
+	mul32 := boxDivMul32(int(win))
 	mul := boxDivMul(int(win))
 	acc = acc[:w]
 	lastY := h - 1
-	clear(acc)
 	limit := min(right, lastY)
-	for k := 0; k <= limit; k++ {
-		sk := src[k*w : k*w+w]
-		for i := range w {
-			acc[i] += uint32(sk[i])
+	runCols := func(c0, c1 int) error {
+		subAcc := acc[c0:c1]
+		n := c1 - c0
+		clear(subAcc)
+		for k := 0; k <= limit; k++ {
+			simdBoxBlurVAccAdd(subAcc, src[k*w+c0:k*w+c1])
 		}
+		if mul32 != 0 {
+			for y := range h {
+				if y&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				dRow := dst[y*w+c0 : y*w+c1]
+				if y == lastY {
+					simdBoxBlurVWrite(dRow, subAcc, half, mul32)
+					break
+				}
+				subY := y - left
+				addY := y + right + 1
+				hasSub := subY >= 0
+				hasAdd := addY < h
+				if hasSub && hasAdd {
+					simdBoxBlurVStep(dRow, src[addY*w+c0:addY*w+c1], src[subY*w+c0:subY*w+c1], subAcc, half, mul32)
+				} else {
+					simdBoxBlurVWrite(dRow, subAcc, half, mul32)
+					if hasAdd {
+						simdBoxBlurVAccAdd(subAcc, src[addY*w+c0:addY*w+c1])
+					} else if hasSub {
+						simdBoxBlurVAccSub(subAcc, src[subY*w+c0:subY*w+c1])
+					}
+				}
+			}
+			return nil
+		}
+		for y := range h {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			dRow := dst[y*w+c0 : y*w+c1]
+			if mul != 0 {
+				for i := range n {
+					dRow[i] = uint8((uint64(subAcc[i]+half) * mul) >> 40)
+				}
+			} else {
+				for i := range n {
+					dRow[i] = uint8((subAcc[i] + half) / win)
+				}
+			}
+			if y == lastY {
+				break
+			}
+			subY := y - left
+			addY := y + right + 1
+			hasSub := subY >= 0
+			hasAdd := addY < h
+			if hasSub && hasAdd {
+				sSub := src[subY*w+c0 : subY*w+c1]
+				sAdd := src[addY*w+c0 : addY*w+c1]
+				for i := range n {
+					subAcc[i] += uint32(sAdd[i]) - uint32(sSub[i])
+				}
+			} else if hasAdd {
+				sAdd := src[addY*w+c0 : addY*w+c1]
+				for i := range n {
+					subAcc[i] += uint32(sAdd[i])
+				}
+			} else if hasSub {
+				sSub := src[subY*w+c0 : subY*w+c1]
+				for i := range n {
+					subAcc[i] -= uint32(sSub[i])
+				}
+			}
+		}
+		return nil
 	}
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		dRow := dst[y*w : y*w+w]
-		if mul != 0 {
-			for i := range w {
-				dRow[i] = uint8((uint64(acc[i]+half) * mul) >> 40)
-			}
-		} else {
-			for i := range w {
-				dRow[i] = uint8((acc[i] + half) / win)
-			}
-		}
-		if y == lastY {
-			break
-		}
-		subY := y - left
-		addY := y + right + 1
-		hasSub := subY >= 0
-		hasAdd := addY < h
-		if hasSub && hasAdd {
-			sSub := src[subY*w : subY*w+w]
-			sAdd := src[addY*w : addY*w+w]
-			for i := range w {
-				acc[i] += uint32(sAdd[i]) - uint32(sSub[i])
-			}
-		} else if hasAdd {
-			sAdd := src[addY*w : addY*w+w]
-			for i := range w {
-				acc[i] += uint32(sAdd[i])
-			}
-		} else if hasSub {
-			sSub := src[subY*w : subY*w+w]
-			for i := range w {
-				acc[i] -= uint32(sSub[i])
-			}
-		}
+	if w*h >= filterParallelMinPixels && w >= 256 {
+		return filterParallelStripes(ctx, w, 64, 128, runCols)
 	}
-	return nil
+	return runCols(0, w)
 }
 
 // boxBlur3PassAlpha 利用2块可复用字节缓冲乒乓复用对单通道Alpha8执行三趟盒式高斯近似模糊（越界补零）
@@ -788,48 +1032,54 @@ func extractShiftedAlphaRGBA8(ctx context.Context, src []byte, srcStride int, ds
 		return nil
 	}
 	if dx == 0 && dy == 0 {
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
+		runRows := func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if (y-y0)&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
+				simdExtractAlphaRGBA8(dst[y*w:y*w+w], src[y*srcStride:y*srcStride+w*4], w)
 			}
-			sRow := src[y*srcStride:]
-			dRow := dst[y*w : y*w+w]
-			for x := range w {
-				dRow[x] = sRow[x*4+3]
-			}
+			return nil
 		}
-		return nil
+		if w*h >= filterParallelMinPixels && h >= 32 {
+			return filterParallelStripes(ctx, h, 1, 16, runRows)
+		}
+		return runRows(0, h)
 	}
 	if dx == math.Trunc(dx) && dy == math.Trunc(dy) {
 		ix, iy := int(dx), int(dy)
 		xStart := max(0, ix)
 		xEnd := min(w, w+ix)
-		for y := range h {
-			if y&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return err
+		runRows := func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if (y-y0)&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
+				dRow := dst[y*w : y*w+w]
+				sy := y - iy
+				if sy < 0 || sy >= h || xStart >= xEnd {
+					clear(dRow)
+					continue
+				}
+				if xStart > 0 {
+					clear(dRow[:xStart])
+				}
+				if xEnd < w {
+					clear(dRow[xEnd:])
+				}
+				sRow := src[sy*srcStride : sy*srcStride+w*4]
+				simdExtractAlphaRGBA8(dRow[xStart:xEnd], sRow[(xStart-ix)*4:(xEnd-ix)*4], xEnd-xStart)
 			}
-			dRow := dst[y*w : y*w+w]
-			sy := y - iy
-			if sy < 0 || sy >= h || xStart >= xEnd {
-				clear(dRow)
-				continue
-			}
-			if xStart > 0 {
-				clear(dRow[:xStart])
-			}
-			if xEnd < w {
-				clear(dRow[xEnd:])
-			}
-			sRow := src[sy*srcStride:]
-			for x := xStart; x < xEnd; x++ {
-				dRow[x] = sRow[(x-ix)*4+3]
-			}
+			return nil
 		}
-		return nil
+		if w*h >= filterParallelMinPixels && h >= 32 {
+			return filterParallelStripes(ctx, h, 1, 16, runRows)
+		}
+		return runRows(0, h)
 	}
 	ox := int(math.Floor(-dx))
 	oy := int(math.Floor(-dy))
@@ -855,176 +1105,170 @@ func extractShiftedAlphaRGBA8(ctx context.Context, src []byte, srcStride int, ds
 	safeStart := max(0, -ox)
 	safeEnd := min(w, rightEdge)
 	lastAlphaOff := (w-1)*4 + 3
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		dRow := dst[y*w : y*w+w]
-		y0 := y + oy
-		y1 := y0 + 1
-		var r0, r1 []byte
-		if y0 >= 0 && y0 < h {
-			r0 = src[y0*srcStride : y0*srcStride+w*4]
-		}
-		if y1 >= 0 && y1 < h {
-			r1 = src[y1*srcStride : y1*srcStride+w*4]
-		}
-		if r0 == nil && r1 == nil {
-			clear(dRow)
-			continue
-		}
-		if zeroLeftEnd > 0 {
-			clear(dRow[:zeroLeftEnd])
-		}
-		if zeroRightStart < w {
-			clear(dRow[zeroRightStart:])
-		}
-		if leftEdge >= 0 && leftEdge < w {
-			sum := uint32(32768)
-			if r0 != nil {
-				sum += uint32(r0[3]) * w10
-			}
-			if r1 != nil {
-				sum += uint32(r1[3]) * w11
-			}
-			dRow[leftEdge] = uint8(sum >> 16)
-		}
-		if safeStart < safeEnd {
-			dMid := dRow[safeStart:safeEnd]
-			sStart := (safeStart + ox) * 4
-			sEnd := (safeEnd + ox + 1) * 4
-			if r0 != nil && r1 != nil {
-				r0Cur := r0[sStart:sEnd]
-				r1Cur := r1[sStart:sEnd]
-				for len(dMid) > 0 && len(r0Cur) >= 8 && len(r1Cur) >= 8 {
-					dMid[0] = uint8((uint32(r0Cur[3])*w00 + uint32(r0Cur[7])*w10 + uint32(r1Cur[3])*w01 + uint32(r1Cur[7])*w11 + 32768) >> 16)
-					dMid = dMid[1:]
-					r0Cur = r0Cur[4:]
-					r1Cur = r1Cur[4:]
-				}
-			} else if r0 != nil {
-				r0Cur := r0[sStart:sEnd]
-				for len(dMid) > 0 && len(r0Cur) >= 8 {
-					dMid[0] = uint8((uint32(r0Cur[3])*w00 + uint32(r0Cur[7])*w10 + 32768) >> 16)
-					dMid = dMid[1:]
-					r0Cur = r0Cur[4:]
-				}
-			} else {
-				r1Cur := r1[sStart:sEnd]
-				for len(dMid) > 0 && len(r1Cur) >= 8 {
-					dMid[0] = uint8((uint32(r1Cur[3])*w01 + uint32(r1Cur[7])*w11 + 32768) >> 16)
-					dMid = dMid[1:]
-					r1Cur = r1Cur[4:]
+	runRows := func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
 			}
-		}
-		if rightEdge >= 0 && rightEdge < w {
-			sum := uint32(32768)
-			if r0 != nil {
-				sum += uint32(r0[lastAlphaOff]) * w00
+			dRow := dst[y*w : y*w+w]
+			sy0 := y + oy
+			sy1 := sy0 + 1
+			var r0, r1 []byte
+			if sy0 >= 0 && sy0 < h {
+				r0 = src[sy0*srcStride : sy0*srcStride+w*4]
 			}
-			if r1 != nil {
-				sum += uint32(r1[lastAlphaOff]) * w01
+			if sy1 >= 0 && sy1 < h {
+				r1 = src[sy1*srcStride : sy1*srcStride+w*4]
 			}
-			dRow[rightEdge] = uint8(sum >> 16)
+			if r0 == nil && r1 == nil {
+				clear(dRow)
+				continue
+			}
+			if zeroLeftEnd > 0 {
+				clear(dRow[:zeroLeftEnd])
+			}
+			if zeroRightStart < w {
+				clear(dRow[zeroRightStart:])
+			}
+			if leftEdge >= 0 && leftEdge < w {
+				sum := uint32(32768)
+				if r0 != nil {
+					sum += uint32(r0[3]) * w10
+				}
+				if r1 != nil {
+					sum += uint32(r1[3]) * w11
+				}
+				dRow[leftEdge] = uint8(sum >> 16)
+			}
+			if safeStart < safeEnd {
+				dMid := dRow[safeStart:safeEnd]
+				sStart := (safeStart + ox) * 4
+				sEnd := (safeEnd + ox + 1) * 4
+				if r0 != nil && r1 != nil {
+					simdExtractBilinearAlphaRGBA8(dMid, r0[sStart:sEnd], r1[sStart:sEnd], safeEnd-safeStart, w00, w10, w01, w11)
+				} else if r0 != nil {
+					r0Cur := r0[sStart:sEnd]
+					for len(dMid) > 0 && len(r0Cur) >= 8 {
+						dMid[0] = uint8((uint32(r0Cur[3])*w00 + uint32(r0Cur[7])*w10 + 32768) >> 16)
+						dMid = dMid[1:]
+						r0Cur = r0Cur[4:]
+					}
+				} else {
+					r1Cur := r1[sStart:sEnd]
+					for len(dMid) > 0 && len(r1Cur) >= 8 {
+						dMid[0] = uint8((uint32(r1Cur[3])*w01 + uint32(r1Cur[7])*w11 + 32768) >> 16)
+						dMid = dMid[1:]
+						r1Cur = r1Cur[4:]
+					}
+				}
+			}
+			if rightEdge >= 0 && rightEdge < w {
+				sum := uint32(32768)
+				if r0 != nil {
+					sum += uint32(r0[lastAlphaOff]) * w00
+				}
+				if r1 != nil {
+					sum += uint32(r1[lastAlphaOff]) * w01
+				}
+				dRow[rightEdge] = uint8(sum >> 16)
+			}
 		}
+		return nil
 	}
-	return nil
+	if w*h >= filterParallelMinPixels && h >= 32 {
+		return filterParallelStripes(ctx, h, 1, 16, runRows)
+	}
+	return runRows(0, h)
 }
 
 // composeShadowOverRGBA8 将着色后的投影或外发光层与源预乘RGBA8按SrcOver合成（或仅输出阴影/光晕）
 // 入参: ctx 取消Context, src 源RGBA8字节切片, srcStride 源行跨度, maskAlpha 模糊后的单通道Alpha切片, dst 目标RGBA8字节切片, dstStride 目标行跨度, w 宽度, h 高度, lut 256级打包预乘查找表, effectOnly 是否仅输出阴影或光晕
 // 返回: error 取消错误
 func composeShadowOverRGBA8(ctx context.Context, src []byte, srcStride int, maskAlpha, dst []byte, dstStride, w, h int, lut *[256]uint32, effectOnly bool) error {
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	runRows := func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 			}
-		}
-		mRow := maskAlpha[y*w : y*w+w]
-		dRow := dst[y*dstStride : y*dstStride+w*4]
-		if effectOnly {
-			for x := range w {
-				binary.LittleEndian.PutUint32(dRow[x*4:], lut[mRow[x]])
-			}
-			continue
-		}
-		sRow := src[y*srcStride : y*srcStride+w*4]
-		for x := range w {
-			o := x * 4
-			sPx := binary.LittleEndian.Uint32(sRow[o:])
-			sa := sPx >> 24
-			if sa == 255 {
-				binary.LittleEndian.PutUint32(dRow[o:], sPx)
+			mRow := maskAlpha[y*w : y*w+w]
+			dRow := dst[y*dstStride : y*dstStride+w*4]
+			if effectOnly {
+				x := 0
+				for ; x+4 <= w; x += 4 {
+					o := x * 4
+					binary.LittleEndian.PutUint32(dRow[o:], lut[mRow[x]])
+					binary.LittleEndian.PutUint32(dRow[o+4:], lut[mRow[x+1]])
+					binary.LittleEndian.PutUint32(dRow[o+8:], lut[mRow[x+2]])
+					binary.LittleEndian.PutUint32(dRow[o+12:], lut[mRow[x+3]])
+				}
+				for ; x < w; x++ {
+					binary.LittleEndian.PutUint32(dRow[x*4:], lut[mRow[x]])
+				}
 				continue
 			}
-			shPx := lut[mRow[x]]
-			if sa == 0 {
-				binary.LittleEndian.PutUint32(dRow[o:], shPx)
-				continue
-			}
-			if shPx>>24 == 0 {
-				binary.LittleEndian.PutUint32(dRow[o:], sPx)
-				continue
-			}
-			inv := 255 - sa
-			sr, sg, sb := sPx&0xFF, (sPx>>8)&0xFF, (sPx>>16)&0xFF
-			hr, hg, hb, ha := shPx&0xFF, (shPx>>8)&0xFF, (shPx>>16)&0xFF, shPx>>24
-			outR := min(255, sr+div255(hr*inv))
-			outG := min(255, sg+div255(hg*inv))
-			outB := min(255, sb+div255(hb*inv))
-			outA := min(255, sa+div255(ha*inv))
-			binary.LittleEndian.PutUint32(dRow[o:], outR|outG<<8|outB<<16|outA<<24)
+			sRow := src[y*srcStride : y*srcStride+w*4]
+			simdComposeShadowOverRGBA8(dRow, sRow, mRow, lut, w)
 		}
+		return nil
 	}
-	return nil
+	if w*h >= filterParallelMinPixels && h >= 32 {
+		return filterParallelStripes(ctx, h, 1, 16, runRows)
+	}
+	return runRows(0, h)
 }
 
 // composeInnerShadowRGBA8 将反相模糊后的内阴影按SrcAtop精确合成到源预乘RGBA8像素内部
 // 入参: ctx 取消Context, src 源RGBA8字节切片, srcStride 源行跨度, blurAlpha 偏移模糊后的源Alpha切片, dst 目标RGBA8字节切片, dstStride 目标行跨度, w 宽度, h 高度, lut 256级打包预乘查找表
 // 返回: error 取消错误
 func composeInnerShadowRGBA8(ctx context.Context, src []byte, srcStride int, blurAlpha, dst []byte, dstStride, w, h int, lut *[256]uint32) error {
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	runRows := func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sRow := src[y*srcStride : y*srcStride+w*4]
+			bRow := blurAlpha[y*w : y*w+w]
+			dRow := dst[y*dstStride : y*dstStride+w*4]
+			for x := range w {
+				o := x * 4
+				sPx := binary.LittleEndian.Uint32(sRow[o:])
+				sa := sPx >> 24
+				if sa == 0 {
+					binary.LittleEndian.PutUint32(dRow[o:], 0)
+					continue
+				}
+				shMask := 255 - bRow[x]
+				if shMask == 0 {
+					binary.LittleEndian.PutUint32(dRow[o:], sPx)
+					continue
+				}
+				shPx := lut[shMask]
+				ha := shPx >> 24
+				if ha == 0 {
+					binary.LittleEndian.PutUint32(dRow[o:], sPx)
+					continue
+				}
+				invH := 255 - ha
+				sr, sg, sb := sPx&0xFF, (sPx>>8)&0xFF, (sPx>>16)&0xFF
+				hr, hg, hb := shPx&0xFF, (shPx>>8)&0xFF, (shPx>>16)&0xFF
+				outR := min(sa, div255(hr*sa+sr*invH))
+				outG := min(sa, div255(hg*sa+sg*invH))
+				outB := min(sa, div255(hb*sa+sb*invH))
+				binary.LittleEndian.PutUint32(dRow[o:], outR|outG<<8|outB<<16|sa<<24)
 			}
 		}
-		sRow := src[y*srcStride : y*srcStride+w*4]
-		bRow := blurAlpha[y*w : y*w+w]
-		dRow := dst[y*dstStride : y*dstStride+w*4]
-		for x := range w {
-			o := x * 4
-			sPx := binary.LittleEndian.Uint32(sRow[o:])
-			sa := sPx >> 24
-			if sa == 0 {
-				binary.LittleEndian.PutUint32(dRow[o:], 0)
-				continue
-			}
-			shMask := 255 - bRow[x]
-			if shMask == 0 {
-				binary.LittleEndian.PutUint32(dRow[o:], sPx)
-				continue
-			}
-			shPx := lut[shMask]
-			ha := shPx >> 24
-			if ha == 0 {
-				binary.LittleEndian.PutUint32(dRow[o:], sPx)
-				continue
-			}
-			invH := 255 - ha
-			sr, sg, sb := sPx&0xFF, (sPx>>8)&0xFF, (sPx>>16)&0xFF
-			hr, hg, hb := shPx&0xFF, (shPx>>8)&0xFF, (shPx>>16)&0xFF
-			outR := min(sa, div255(hr*sa+sr*invH))
-			outG := min(sa, div255(hg*sa+sg*invH))
-			outB := min(sa, div255(hb*sa+sb*invH))
-			binary.LittleEndian.PutUint32(dRow[o:], outR|outG<<8|outB<<16|sa<<24)
-		}
+		return nil
 	}
-	return nil
+	if w*h >= filterParallelMinPixels && h >= 32 {
+		return filterParallelStripes(ctx, h, 1, 16, runRows)
+	}
+	return runRows(0, h)
 }
 
 // applySoftEdgeRGBA8 通过全行主序Felzenszwalb-Huttenlocher精确二维欧氏距离变换对预乘RGBA8执行Alpha边缘腐蚀羽化
@@ -1036,8 +1280,13 @@ func applySoftEdgeRGBA8(ctx context.Context, src []byte, srcStride int, dst []by
 	if c := math.Ceil(radius) + 2; c < float64(maxDim) {
 		limit = int(c)
 	}
-	limit32 := int32(limit)
-	limitSq := int32(min(int64(limit)*int64(limit), int64(math.MaxInt32/2)))
+	limit64 := int64(limit)
+	limitSq := int64(math.MaxInt64 / 2)
+	if limit64 <= 0 {
+		limitSq = 0
+	} else if limit64 <= math.MaxInt64/limit64 {
+		limitSq = limit64 * limit64
+	}
 	distSq := ensureSlice(&sc.distSq, w*h)
 	sRow0 := src[:w*4]
 	dRow0 := distSq[:w]
@@ -1063,7 +1312,7 @@ func applySoftEdgeRGBA8(ctx context.Context, src []byte, srcStride int, dst []by
 				continue
 			}
 			d := prevRow[x]
-			if d < limit32 {
+			if d < limit64 {
 				d++
 			}
 			dRow[x] = d
@@ -1090,14 +1339,16 @@ func applySoftEdgeRGBA8(ctx context.Context, src []byte, srcStride int, dst []by
 				d++
 			}
 			colDist[x] = d
-			cur := int(dRow[x])
-			if d < cur {
-				cur = d
+			cur := dRow[x]
+			if int64(d) < cur {
+				cur = int64(d)
 			}
-			if cur >= limit {
+			if cur >= limit64 {
+				dRow[x] = limitSq
+			} else if cur > 0 && cur > math.MaxInt64/cur {
 				dRow[x] = limitSq
 			} else {
-				dRow[x] = int32(cur * cur)
+				dRow[x] = cur * cur
 			}
 		}
 	}
@@ -1182,9 +1433,9 @@ func applySoftEdgeRGBA8(ctx context.Context, src []byte, srcStride int, dst []by
 }
 
 // applyRGBA8FilterBridge 统一包装RGBA8快路径与任意非RGBA8像素格式的通用滤镜桥接
-// 入参: ctx 取消Context, src 源像素表面, fn 核心RGBA8滤镜处理回调
+// 入参: ctx 取消Context, src 源像素表面, pooled 是否从分档池分配输出表面, fn 核心RGBA8滤镜处理回调
 // 返回: *Surface 滤镜结果表面, error 参数或取消错误
-func applyRGBA8FilterBridge(ctx context.Context, src *Surface, fn func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error) (*Surface, error) {
+func applyRGBA8FilterBridge(ctx context.Context, src *Surface, pooled bool, fn func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error) (*Surface, error) {
 	if !src.valid() {
 		return nil, ErrInvalid
 	}
@@ -1192,7 +1443,15 @@ func applyRGBA8FilterBridge(ctx context.Context, src *Surface, fn func(ctx conte
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dst, err := NewSurface(src.Width, src.Height, src.Format, src.Space)
+	var (
+		dst *Surface
+		err error
+	)
+	if pooled {
+		dst, err = acquireSurfaceRaw(src.Width, src.Height, src.Format, src.Space)
+	} else {
+		dst, err = NewSurface(src.Width, src.Height, src.Format, src.Space)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1200,20 +1459,117 @@ func applyRGBA8FilterBridge(ctx context.Context, src *Surface, fn func(ctx conte
 	defer releaseFilterScratch(sc)
 	if src.Format == PixelRGBA8Premul {
 		if err := fn(ctx, src.Data, src.Stride, dst.Data, dst.Stride, src.Width, src.Height, sc); err != nil {
+			if pooled {
+				dst.Release()
+			}
 			return nil, err
 		}
 		return dst, nil
 	}
 	srcRGBA, err := unpackSurfaceRGBA8(ctx, src)
 	if err != nil {
+		if pooled {
+			dst.Release()
+		}
 		return nil, err
 	}
 	dstRGBA := make([]byte, src.Width*src.Height*4)
 	if err := fn(ctx, srcRGBA, src.Width*4, dstRGBA, src.Width*4, src.Width, src.Height, sc); err != nil {
+		if pooled {
+			dst.Release()
+		}
 		return nil, err
 	}
 	if err := packRGBA8ToSurface(ctx, dst, dstRGBA); err != nil {
+		if pooled {
+			dst.Release()
+		}
 		return nil, err
+	}
+	return dst, nil
+}
+
+// applyColorMatrixInternal 统一执行ColorMatrixFilter的池化或独立表面色彩矩阵变换
+// 入参: ctx 取消Context, src 输入像素表面, m 5x4色彩矩阵, pooled 是否从分档池分配输出表面
+// 返回: *Surface 色彩变换结果表面, error 参数或取消错误
+func applyColorMatrixInternal(ctx context.Context, src *Surface, m [20]float64, pooled bool) (*Surface, error) {
+	if !src.valid() {
+		return nil, ErrInvalid
+	}
+	ctx = filterContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var (
+		dst *Surface
+		err error
+	)
+	if pooled {
+		dst, err = acquireSurfaceRaw(src.Width, src.Height, src.Format, src.Space)
+	} else {
+		dst, err = NewSurface(src.Width, src.Height, src.Format, src.Space)
+	}
+	if err != nil {
+		return nil, err
+	}
+	w, h := src.Width, src.Height
+	if src.Format == PixelRGBA8Premul {
+		km := buildColorMatrixKernel(m)
+		runRows := func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if (y-y0)&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				sRow := src.Data[y*src.Stride : y*src.Stride+w*4]
+				dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
+				simdColorMatrixRGBA8Row(dRow, sRow, w, &km, &filterInvAlphaLUT)
+			}
+			return nil
+		}
+		if w*h >= filterColorMatrixMinPixels && h >= 16 {
+			err = filterParallelStripes(ctx, h, 1, 8, runRows)
+		} else {
+			err = runRows(0, h)
+		}
+		if err != nil {
+			if pooled {
+				dst.Release()
+			}
+			return nil, err
+		}
+		return dst, nil
+	}
+	for y := range h {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				if pooled {
+					dst.Release()
+				}
+				return nil, err
+			}
+		}
+		for x := range w {
+			pm := src.PixelPremulAt(x, y)
+			var sr, sg, sb, a float64
+			if pm.A > 0 {
+				a = float64(clampUnit32(pm.A))
+				invA := 1.0 / float64(pm.A)
+				sr = min(max(float64(pm.R)*invA, 0), 1)
+				sg = min(max(float64(pm.G)*invA, 0), 1)
+				sb = min(max(float64(pm.B)*invA, 0), 1)
+			}
+			nr := m[0]*sr + m[1]*sg + m[2]*sb + m[3]*a + m[4]
+			ng := m[5]*sr + m[6]*sg + m[7]*sb + m[8]*a + m[9]
+			nb := m[10]*sr + m[11]*sg + m[12]*sb + m[13]*a + m[14]
+			na := m[15]*sr + m[16]*sg + m[17]*sb + m[18]*a + m[19]
+			na = clampUnit64(na)
+			nr = clampUnit64(nr) * na
+			ng = clampUnit64(ng) * na
+			nb = clampUnit64(nb) * na
+			dst.setPixelPremulRaw(x, y, Color{R: float32(nr), G: float32(ng), B: float32(nb), A: float32(na)})
+		}
 	}
 	return dst, nil
 }
@@ -1230,7 +1586,17 @@ func (f BlurFilter) FilterMargin() int {
 // 返回: *Surface 模糊结果表面, error 参数或取消错误
 func (f BlurFilter) Apply(ctx context.Context, src *Surface) (*Surface, error) {
 	passes, _ := blurBoxPasses(f.Radius)
-	return applyRGBA8FilterBridge(ctx, src, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+	return applyRGBA8FilterBridge(ctx, src, false, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+		return boxBlur3PassRGBA(ctx, srcRGBA, srcStride, dstRGBA, dstStride, w, h, passes, sc)
+	})
+}
+
+// applyPooled 对输入表面执行三趟盒式高斯模糊并返回可归还池化表面
+// 入参: ctx 取消Context, src 输入像素表面
+// 返回: *Surface 池化模糊结果表面, error 参数或取消错误
+func (f BlurFilter) applyPooled(ctx context.Context, src *Surface) (*Surface, error) {
+	passes, _ := blurBoxPasses(f.Radius)
+	return applyRGBA8FilterBridge(ctx, src, true, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
 		return boxBlur3PassRGBA(ctx, srcRGBA, srcStride, dstRGBA, dstStride, w, h, passes, sc)
 	})
 }
@@ -1250,7 +1616,27 @@ func (f DropShadowFilter) Apply(ctx context.Context, src *Surface) (*Surface, er
 	passes, _ := blurBoxPasses(f.Radius)
 	dx, dy := sanitizeFiniteFloat(f.DX), sanitizeFiniteFloat(f.DY)
 	lut := buildTintPremulLUT(f.Color)
-	return applyRGBA8FilterBridge(ctx, src, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+	return applyRGBA8FilterBridge(ctx, src, false, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+		alphaSrc := ensureSlice(&sc.buf0, w*h)
+		if err := extractShiftedAlphaRGBA8(ctx, srcRGBA, srcStride, alphaSrc, w, h, dx, dy); err != nil {
+			return err
+		}
+		blurred, err := boxBlur3PassAlpha(ctx, alphaSrc, w, h, passes, sc)
+		if err != nil {
+			return err
+		}
+		return composeShadowOverRGBA8(ctx, srcRGBA, srcStride, blurred, dstRGBA, dstStride, w, h, &lut, f.ShadowOnly)
+	})
+}
+
+// applyPooled 对输入表面生成投影滤镜结果并返回可归还池化表面
+// 入参: ctx 取消Context, src 输入像素表面
+// 返回: *Surface 池化投影结果表面, error 参数或取消错误
+func (f DropShadowFilter) applyPooled(ctx context.Context, src *Surface) (*Surface, error) {
+	passes, _ := blurBoxPasses(f.Radius)
+	dx, dy := sanitizeFiniteFloat(f.DX), sanitizeFiniteFloat(f.DY)
+	lut := buildTintPremulLUT(f.Color)
+	return applyRGBA8FilterBridge(ctx, src, true, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
 		alphaSrc := ensureSlice(&sc.buf0, w*h)
 		if err := extractShiftedAlphaRGBA8(ctx, srcRGBA, srcStride, alphaSrc, w, h, dx, dy); err != nil {
 			return err
@@ -1278,7 +1664,27 @@ func (f InnerShadowFilter) Apply(ctx context.Context, src *Surface) (*Surface, e
 	passes, _ := blurBoxPasses(f.Radius)
 	dx, dy := sanitizeFiniteFloat(f.DX), sanitizeFiniteFloat(f.DY)
 	lut := buildTintPremulLUT(f.Color)
-	return applyRGBA8FilterBridge(ctx, src, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+	return applyRGBA8FilterBridge(ctx, src, false, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+		alphaSrc := ensureSlice(&sc.buf0, w*h)
+		if err := extractShiftedAlphaRGBA8(ctx, srcRGBA, srcStride, alphaSrc, w, h, dx, dy); err != nil {
+			return err
+		}
+		blurred, err := boxBlur3PassAlpha(ctx, alphaSrc, w, h, passes, sc)
+		if err != nil {
+			return err
+		}
+		return composeInnerShadowRGBA8(ctx, srcRGBA, srcStride, blurred, dstRGBA, dstStride, w, h, &lut)
+	})
+}
+
+// applyPooled 对输入表面计算内阴影滤镜结果并返回可归还池化表面
+// 入参: ctx 取消Context, src 输入像素表面
+// 返回: *Surface 池化内阴影结果表面, error 参数或取消错误
+func (f InnerShadowFilter) applyPooled(ctx context.Context, src *Surface) (*Surface, error) {
+	passes, _ := blurBoxPasses(f.Radius)
+	dx, dy := sanitizeFiniteFloat(f.DX), sanitizeFiniteFloat(f.DY)
+	lut := buildTintPremulLUT(f.Color)
+	return applyRGBA8FilterBridge(ctx, src, true, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
 		alphaSrc := ensureSlice(&sc.buf0, w*h)
 		if err := extractShiftedAlphaRGBA8(ctx, srcRGBA, srcStride, alphaSrc, w, h, dx, dy); err != nil {
 			return err
@@ -1304,7 +1710,26 @@ func (f GlowFilter) FilterMargin() int {
 func (f GlowFilter) Apply(ctx context.Context, src *Surface) (*Surface, error) {
 	passes, _ := blurBoxPasses(f.Radius)
 	lut := buildTintPremulLUT(f.Color)
-	return applyRGBA8FilterBridge(ctx, src, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+	return applyRGBA8FilterBridge(ctx, src, false, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+		alphaSrc := ensureSlice(&sc.buf0, w*h)
+		if err := extractShiftedAlphaRGBA8(ctx, srcRGBA, srcStride, alphaSrc, w, h, 0, 0); err != nil {
+			return err
+		}
+		blurred, err := boxBlur3PassAlpha(ctx, alphaSrc, w, h, passes, sc)
+		if err != nil {
+			return err
+		}
+		return composeShadowOverRGBA8(ctx, srcRGBA, srcStride, blurred, dstRGBA, dstStride, w, h, &lut, f.GlowOnly)
+	})
+}
+
+// applyPooled 对输入表面生成外发光滤镜结果并返回可归还池化表面
+// 入参: ctx 取消Context, src 输入像素表面
+// 返回: *Surface 池化外发光结果表面, error 参数或取消错误
+func (f GlowFilter) applyPooled(ctx context.Context, src *Surface) (*Surface, error) {
+	passes, _ := blurBoxPasses(f.Radius)
+	lut := buildTintPremulLUT(f.Color)
+	return applyRGBA8FilterBridge(ctx, src, true, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
 		alphaSrc := ensureSlice(&sc.buf0, w*h)
 		if err := extractShiftedAlphaRGBA8(ctx, srcRGBA, srcStride, alphaSrc, w, h, 0, 0); err != nil {
 			return err
@@ -1330,7 +1755,20 @@ func (f SoftEdgeFilter) FilterMargin() int {
 // 入参: ctx 取消Context, src 输入像素表面
 // 返回: *Surface 柔边结果表面, error 参数或取消错误
 func (f SoftEdgeFilter) Apply(ctx context.Context, src *Surface) (*Surface, error) {
-	return applyRGBA8FilterBridge(ctx, src, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+	return applyRGBA8FilterBridge(ctx, src, false, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
+		if !(f.Radius > 0) || f.Radius-f.Radius != 0 {
+			copyRGBA8Rows(dstRGBA, dstStride, srcRGBA, srcStride, w, h)
+			return nil
+		}
+		return applySoftEdgeRGBA8(ctx, srcRGBA, srcStride, dstRGBA, dstStride, w, h, f.Radius, sc)
+	})
+}
+
+// applyPooled 对输入表面执行柔边羽化并返回可归还池化表面
+// 入参: ctx 取消Context, src 输入像素表面
+// 返回: *Surface 池化柔边结果表面, error 参数或取消错误
+func (f SoftEdgeFilter) applyPooled(ctx context.Context, src *Surface) (*Surface, error) {
+	return applyRGBA8FilterBridge(ctx, src, true, func(ctx context.Context, srcRGBA []byte, srcStride int, dstRGBA []byte, dstStride, w, h int, sc *filterScratch) error {
 		if !(f.Radius > 0) || f.Radius-f.Radius != 0 {
 			copyRGBA8Rows(dstRGBA, dstStride, srcRGBA, srcStride, w, h)
 			return nil
@@ -1349,113 +1787,12 @@ func (f ColorMatrixFilter) FilterMargin() int {
 // 入参: ctx 取消Context, src 输入像素表面
 // 返回: *Surface 色彩变换结果表面, error 参数或取消错误
 func (f ColorMatrixFilter) Apply(ctx context.Context, src *Surface) (*Surface, error) {
-	if !src.valid() {
-		return nil, ErrInvalid
-	}
-	ctx = filterContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dst, err := NewSurface(src.Width, src.Height, src.Format, src.Space)
-	if err != nil {
-		return nil, err
-	}
-	m := f.Matrix
-	w, h := src.Width, src.Height
-	if src.Format == PixelRGBA8Premul {
-		const inv255 = 1.0 / 255.0
-		var zeroPx uint32
-		if m[19] > 0 {
-			za := clampUnit64(m[19])
-			zr := clampUnit64(m[4]) * za
-			zg := clampUnit64(m[9]) * za
-			zb := clampUnit64(m[14]) * za
-			zeroPx = uint32(uint8(zr*255.0+0.5)) | uint32(uint8(zg*255.0+0.5))<<8 | uint32(uint8(zb*255.0+0.5))<<16 | uint32(uint8(za*255.0+0.5))<<24
-		}
-		m0s, m1s, m2s := m[0]*inv255, m[1]*inv255, m[2]*inv255
-		m5s, m6s, m7s := m[5]*inv255, m[6]*inv255, m[7]*inv255
-		m10s, m11s, m12s := m[10]*inv255, m[11]*inv255, m[12]*inv255
-		m15s, m16s, m17s := m[15]*inv255, m[16]*inv255, m[17]*inv255
-		rOff1, gOff1, bOff1, aOff1 := m[3]+m[4], m[8]+m[9], m[13]+m[14], m[18]+m[19]
-		for y := range h {
-			if y&31 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			sRow := src.Data[y*src.Stride : y*src.Stride+w*4]
-			dRow := dst.Data[y*dst.Stride : y*dst.Stride+w*4]
-			for x := range w {
-				o := x * 4
-				sa := sRow[o+3]
-				if sa == 0 {
-					if zeroPx != 0 {
-						binary.LittleEndian.PutUint32(dRow[o:], zeroPx)
-					}
-					continue
-				}
-				var nr, ng, nb, na float64
-				if sa == 255 {
-					sr, sg, sb := float64(sRow[o]), float64(sRow[o+1]), float64(sRow[o+2])
-					nr = m0s*sr + m1s*sg + m2s*sb + rOff1
-					ng = m5s*sr + m6s*sg + m7s*sb + gOff1
-					nb = m10s*sr + m11s*sg + m12s*sb + bOff1
-					na = m15s*sr + m16s*sg + m17s*sb + aOff1
-				} else {
-					invA := filterInvAlphaLUT[sa]
-					sr := min(float64(sRow[o])*invA, 1)
-					sg := min(float64(sRow[o+1])*invA, 1)
-					sb := min(float64(sRow[o+2])*invA, 1)
-					a := float64(sa) * inv255
-					nr = m[0]*sr + m[1]*sg + m[2]*sb + m[3]*a + m[4]
-					ng = m[5]*sr + m[6]*sg + m[7]*sb + m[8]*a + m[9]
-					nb = m[10]*sr + m[11]*sg + m[12]*sb + m[13]*a + m[14]
-					na = m[15]*sr + m[16]*sg + m[17]*sb + m[18]*a + m[19]
-				}
-				if !(na > 0) {
-					continue
-				}
-				if na > 1 {
-					na = 1
-				}
-				nr = clampUnit64(nr) * na
-				ng = clampUnit64(ng) * na
-				nb = clampUnit64(nb) * na
-				outR := uint32(uint8(nr*255.0 + 0.5))
-				outG := uint32(uint8(ng*255.0 + 0.5))
-				outB := uint32(uint8(nb*255.0 + 0.5))
-				outA := uint32(uint8(na*255.0 + 0.5))
-				binary.LittleEndian.PutUint32(dRow[o:], outR|outG<<8|outB<<16|outA<<24)
-			}
-		}
-		return dst, nil
-	}
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		for x := range w {
-			pm := src.PixelPremulAt(x, y)
-			var sr, sg, sb, a float64
-			if pm.A > 0 {
-				a = float64(clampUnit32(pm.A))
-				invA := 1.0 / float64(pm.A)
-				sr = min(max(float64(pm.R)*invA, 0), 1)
-				sg = min(max(float64(pm.G)*invA, 0), 1)
-				sb = min(max(float64(pm.B)*invA, 0), 1)
-			}
-			nr := m[0]*sr + m[1]*sg + m[2]*sb + m[3]*a + m[4]
-			ng := m[5]*sr + m[6]*sg + m[7]*sb + m[8]*a + m[9]
-			nb := m[10]*sr + m[11]*sg + m[12]*sb + m[13]*a + m[14]
-			na := m[15]*sr + m[16]*sg + m[17]*sb + m[18]*a + m[19]
-			na = clampUnit64(na)
-			nr = clampUnit64(nr) * na
-			ng = clampUnit64(ng) * na
-			nb = clampUnit64(nb) * na
-			dst.setPixelPremulRaw(x, y, Color{R: float32(nr), G: float32(ng), B: float32(nb), A: float32(na)})
-		}
-	}
-	return dst, nil
+	return applyColorMatrixInternal(ctx, src, f.Matrix, false)
+}
+
+// applyPooled 对输入表面应用5x4色彩矩阵并返回可归还池化表面
+// 入参: ctx 取消Context, src 输入像素表面
+// 返回: *Surface 池化色彩变换结果表面, error 参数或取消错误
+func (f ColorMatrixFilter) applyPooled(ctx context.Context, src *Surface) (*Surface, error) {
+	return applyColorMatrixInternal(ctx, src, f.Matrix, true)
 }

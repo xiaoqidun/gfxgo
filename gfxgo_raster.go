@@ -23,12 +23,13 @@ import (
 	"sync"
 )
 
-// 解析面积抗锯齿亚像素定点常量与128x128稠密光栅化像素阈值
+// 解析面积抗锯齿亚像素定点常量、128x128稠密光栅化像素阈值与2D分桶最大瓦片数
 const (
-	aaShift        = 8
-	aaScale        = 1 << aaShift
-	aaMask         = aaScale - 1
-	denseMaxPixels = 16384
+	aaShift           = 8
+	aaScale           = 1 << aaShift
+	aaMask            = aaScale - 1
+	denseMaxPixels    = 16384
+	flatPath2DMaxTile = 16384
 )
 
 // rasterizerPool与flatPathPool复用解析光栅器与帧级展平边表，ciuraGaps为希尔排序最优步长表
@@ -74,6 +75,14 @@ type flatEdge struct {
 	x1, y1 float64
 }
 
+// flatEdgeRowSpan 保存2D分桶首遍裁剪产生的单边单行水平桶范围，消除次遍重复浮点裁剪
+type flatEdgeRowSpan struct {
+	edgeIdx int32
+	rowBase int32
+	c0      int32
+	c1      int32
+}
+
 // compiledFlatPath 保存按128px瓦片行或2D瓦片网格分桶的紧凑Arena边表及左侧绕数前缀和，消除跨多瓦片路径重复展平与冗余边扫描
 type compiledFlatPath struct {
 	regionMinX  int
@@ -89,6 +98,8 @@ type compiledFlatPath struct {
 	edgeIdx     []int32
 	leftWinding []int32
 	hasLeft     []bool
+	spanBuf     []flatEdgeRowSpan
+	writePos    []int32
 }
 
 // analyticRasterizer 实现基于256级解析面积覆盖、128x128位图活跃跨度稠密数组与24.8定点DDA的单遍零分配光栅化器
@@ -165,7 +176,7 @@ func releaseFlatPath(fp *compiledFlatPath) {
 	} else {
 		fp.edgeRanges = fp.edgeRanges[:0]
 	}
-	if cap(fp.rowOff) > 8192 {
+	if cap(fp.rowOff) > 32768 {
 		fp.rowOff = nil
 	} else {
 		fp.rowOff = fp.rowOff[:0]
@@ -175,15 +186,25 @@ func releaseFlatPath(fp *compiledFlatPath) {
 	} else {
 		fp.edgeIdx = fp.edgeIdx[:0]
 	}
-	if cap(fp.leftWinding) > 65536 {
+	if cap(fp.leftWinding) > 262144 {
 		fp.leftWinding = nil
 	} else {
 		fp.leftWinding = fp.leftWinding[:0]
 	}
-	if cap(fp.hasLeft) > 512 {
+	if cap(fp.hasLeft) > 32768 {
 		fp.hasLeft = nil
 	} else {
 		fp.hasLeft = fp.hasLeft[:0]
+	}
+	if cap(fp.spanBuf) > 131072 {
+		fp.spanBuf = nil
+	} else {
+		fp.spanBuf = fp.spanBuf[:0]
+	}
+	if cap(fp.writePos) > 32768 {
+		fp.writePos = nil
+	} else {
+		fp.writePos = fp.writePos[:0]
 	}
 	fp.useTileX = false
 	flatPathPool.Put(fp)
@@ -536,7 +557,7 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		maxCol = totalCols - 1
 	}
 	colCount := maxCol - minCol + 1
-	if totalCols > 2 && colCount > 2 && len(edges) >= 32 && rowCount*colCount <= 256 {
+	if totalCols > 2 && colCount > 2 && len(edges) >= 32 && rowCount*colCount <= flatPath2DMaxTile {
 		fp.minTileCol = minCol
 		fp.colCount = colCount
 		fp.useTileX = true
@@ -561,6 +582,10 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		} else {
 			fp.hasLeft = fp.hasLeft[:nTiles]
 			clear(fp.hasLeft)
+		}
+		spans := fp.spanBuf[:0]
+		if cap(spans) < len(edges) {
+			spans = make([]flatEdgeRowSpan, 0, len(edges))
 		}
 		var totalRefs int32
 		for idx, e := range edges {
@@ -607,9 +632,19 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 				}
 				relRow := row - minRow
 				rowBase := relRow * colCount
-				for c := c0; c <= c1; c++ {
-					rowOff[rowBase+(c-minCol)+1]++
-					totalRefs++
+				if c0 <= c1 {
+					rc0 := c0 - minCol
+					rc1 := c1 - minCol
+					spans = append(spans, flatEdgeRowSpan{
+						edgeIdx: int32(idx),
+						rowBase: int32(rowBase),
+						c0:      int32(rc0),
+						c1:      int32(rc1),
+					})
+					for rc := rc0; rc <= rc1; rc++ {
+						rowOff[rowBase+rc+1]++
+					}
+					totalRefs += int32(rc1 - rc0 + 1)
 				}
 				if firstLeftCol <= maxCol {
 					startRelCol := firstLeftCol - minCol
@@ -645,6 +680,7 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 				}
 			}
 		}
+		fp.spanBuf = spans
 		for relRow := range rowCount {
 			rowBase := relRow * colCount
 			for relCol := range colCount {
@@ -681,54 +717,21 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		}
 		edgeIdx := fp.edgeIdx
 		var stackPos [256]int32
-		writePos := stackPos[:nTiles]
-		copy(writePos, rowOff[:nTiles])
-		for idx, e := range edges {
-			er := edgeRanges[idx]
-			r0, r1 := int(er[0]), int(er[1])
-			x0, y0, x1, y1 := e.x0, e.y0, e.x1, e.y1
-			if y0 > y1 {
-				x0, y0, x1, y1 = x1, y1, x0, y0
+		var writePos []int32
+		if nTiles <= len(stackPos) {
+			writePos = stackPos[:nTiles]
+		} else {
+			if cap(fp.writePos) < nTiles {
+				fp.writePos = make([]int32, nTiles)
 			}
-			dxdy := (x1 - x0) / (y1 - y0)
-			for row := r0; row <= r1; row++ {
-				rowY0 := minYf + float64(row*tileSize)
-				rowY1 := min(maxYf, rowY0+float64(tileSize))
-				sy0, sx0 := y0, x0
-				sy1, sx1 := y1, x1
-				if sy0 < rowY0 {
-					sx0 += (rowY0 - sy0) * dxdy
-					sy0 = rowY0
-				}
-				if sy1 > rowY1 {
-					sx1 -= (sy1 - rowY1) * dxdy
-					sy1 = rowY1
-				}
-				if sy1 <= sy0 {
-					continue
-				}
-				exMin, exMax := sx0, sx1
-				if exMin > exMax {
-					exMin, exMax = exMax, exMin
-				}
-				firstLeftCol := int(math.Ceil((exMax - minXf) * invTileSize))
-				if firstLeftCol < 0 {
-					firstLeftCol = 0
-				}
-				c0 := int(math.Floor((exMin - minXf) * invTileSize))
-				c1 := firstLeftCol - 1
-				if c0 < minCol {
-					c0 = minCol
-				}
-				if c1 > maxCol {
-					c1 = maxCol
-				}
-				rowBase := (row - minRow) * colCount
-				for c := c0; c <= c1; c++ {
-					bucket := rowBase + (c - minCol)
-					edgeIdx[writePos[bucket]] = int32(idx)
-					writePos[bucket]++
-				}
+			writePos = fp.writePos[:nTiles]
+		}
+		copy(writePos, rowOff[:nTiles])
+		for _, sp := range spans {
+			for rc := sp.c0; rc <= sp.c1; rc++ {
+				bucket := sp.rowBase + rc
+				edgeIdx[writePos[bucket]] = sp.edgeIdx
+				writePos[bucket]++
 			}
 		}
 		return fp

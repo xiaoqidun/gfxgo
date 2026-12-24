@@ -102,6 +102,43 @@ func isPointFilter(f Filter) bool {
 	return ok && lf.FilterMargin() == 0
 }
 
+// filterLocalMargin 判断滤镜是否实现LocalFilter并返回非负邻域边距
+// 入参: f 滤镜对象
+// 返回: int 邻域边距像素数, bool 是否为局部滤镜
+func filterLocalMargin(f Filter) (int, bool) {
+	if f == nil {
+		return 0, true
+	}
+	lf, ok := f.(LocalFilter)
+	if !ok {
+		return 0, false
+	}
+	m := lf.FilterMargin()
+	if m < 0 {
+		return 0, false
+	}
+	return m, true
+}
+
+// isZeroPreservingLocalFilter 判断滤镜是否为全透明输入恒输出全透明的内置局部滤镜
+// 入参: f 滤镜对象
+// 返回: bool 是否保持全透明不变
+func isZeroPreservingLocalFilter(f Filter) bool {
+	switch flt := f.(type) {
+	case BlurFilter, *BlurFilter,
+		DropShadowFilter, *DropShadowFilter,
+		InnerShadowFilter, *InnerShadowFilter,
+		GlowFilter, *GlowFilter,
+		SoftEdgeFilter, *SoftEdgeFilter:
+		return true
+	case ColorMatrixFilter:
+		return !(flt.Matrix[19] > 0)
+	case *ColorMatrixFilter:
+		return flt == nil || !(flt.Matrix[19] > 0)
+	}
+	return false
+}
+
 // recordAlpha 按并集概率规则累加单个像素在非隔离透明组内的有效不透明度
 // 入参: x 设备X, y 设备Y, alpha 本次绘制的有效不透明度[0,1]
 func (g *nonIsolatedGroup) recordAlpha(x, y int, alpha float32) {
@@ -409,7 +446,15 @@ func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image
 	}
 	defer backdrop.Release()
 	copySurfaceRegion(backdrop, dst, offRect, dstOrigin)
-	filtered, err := filter.Apply(b.ctx, backdrop)
+	var filtered *Surface
+	if pf, ok := filter.(pooledFilter); ok {
+		filtered, err = pf.applyPooled(b.ctx, backdrop)
+		if err == nil && filtered != nil {
+			defer filtered.Release()
+		}
+	} else {
+		filtered, err = filter.Apply(b.ctx, backdrop)
+	}
 	if err != nil || filtered == nil {
 		return err
 	}

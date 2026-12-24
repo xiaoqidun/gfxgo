@@ -20,13 +20,22 @@ import (
 	"encoding/binary"
 	"image"
 	"image/jpeg"
+	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
 )
 
-// JPEG标记、10位Huffman快查表与ITU-T T.81 IEEE 1180定点IDCT常量
+// JPEG标记、色彩变换模式、10位Huffman快查表与ITU-T T.81 IEEE 1180定点IDCT常量
 const (
+	JPEGColorTransformAuto JPEGColorTransform = iota
+	JPEGColorTransformNone
+	JPEGColorTransformYCbCr
+	jpegModeGray    = 0
+	jpegModeYCbCr   = 1
+	jpegModeRGB     = 2
+	jpegModeCMYK    = 3
+	jpegModeYCCK    = 4
 	jpegMarkerSOI   = 0xD8
 	jpegMarkerEOI   = 0xD9
 	jpegMarkerSOF0  = 0xC0
@@ -70,9 +79,23 @@ var (
 	}
 )
 
-// JPEGDecodeOptions 定义纯Go高性能JPEG解码选项，Workers非正时在含DRI复位标记的图像上自动多核并行解码
+// JPEGColorTransform 定义JPEG色彩变换覆盖策略，零值按文件头JFIF与Adobe APP14规范自动判定
+type JPEGColorTransform uint8
+
+// JPEGDecodeOptions 定义纯Go高性能JPEG解码选项，Workers非正时在含DRI复位标记的图像上自动多核并行解码，ColorTransform零值按文件头自动判定
 type JPEGDecodeOptions struct {
-	Workers int
+	Workers        int
+	ColorTransform JPEGColorTransform
+}
+
+// CMYKImage 保存4通道8-bit CMYK像素缓冲，Data为已完成Adobe反相、与标准库image.CMYK一致的正向8位CMYK像素数据（0表示无油墨、255表示满油墨），池化分配后使用完毕须调用Release归还底层缓冲
+type CMYKImage struct {
+	Width   int
+	Height  int
+	Stride  int
+	Data    []byte
+	pooled  *pooledBuf
+	poolGen uint64
 }
 
 // jpegDecHuff 保存10位快速查表与11..16位规范慢查表以实现单次查表命中99.5%+符号
@@ -98,7 +121,8 @@ type jpegDecFrame struct {
 	width          int
 	height         int
 	nComp          int
-	comps          [3]jpegDecComp
+	colorMode      uint8
+	comps          [4]jpegDecComp
 	qtValid        [4]bool
 	qt             [4][64]int32
 	dcHuff         [4]jpegDecHuff
@@ -117,6 +141,7 @@ type jpegDecMCUWork struct {
 	yBlk  [4][64]uint8
 	cbBlk [64]uint8
 	crBlk [64]uint8
+	kBlk  [4][64]uint8
 }
 
 // jpegBitReader 实现面向内存切片的64位MSB-first无分支位流与SWAR 0xFF批读取器
@@ -136,14 +161,39 @@ type jpegRSTSpan struct {
 	end   int
 }
 
-// DecodeJPEG 高速解码JPEG字节流为*image.RGBA、*image.Gray或标准库image.Image
+// Release 幂等归还由池借用的CMYK像素底层缓冲，普通CMYKImage调用为空操作
+func (c *CMYKImage) Release() {
+	if c == nil || c.pooled == nil {
+		return
+	}
+	h := c.pooled
+	gen := c.poolGen
+	c.pooled = nil
+	c.poolGen = 0
+	c.Data = nil
+	c.Width = 0
+	c.Height = 0
+	c.Stride = 0
+	globalSurfacePool.put(h, gen)
+}
+
+// AsCMYK 零拷贝返回标准库*image.CMYK视图
+// 返回: *image.CMYK 共享像素视图
+func (c *CMYKImage) AsCMYK() *image.CMYK {
+	if c == nil || c.Width <= 0 || c.Height <= 0 || c.Stride < c.Width*4 || len(c.Data) < (c.Height-1)*c.Stride+c.Width*4 {
+		return nil
+	}
+	return &image.CMYK{Pix: c.Data, Stride: c.Stride, Rect: image.Rect(0, 0, c.Width, c.Height)}
+}
+
+// DecodeJPEG 高速解码JPEG字节流为*image.RGBA、*image.Gray、*image.CMYK或标准库image.Image
 // 入参: data JPEG原始字节切片, opts 解码选项
 // 返回: image.Image 解码结果图像, error 解码错误
 func DecodeJPEG(data []byte, opts JPEGDecodeOptions) (image.Image, error) {
 	return DecodeJPEGContext(context.Background(), data, opts)
 }
 
-// DecodeJPEGContext 高速解码JPEG字节流并响应Context取消，常见8-bit Baseline DCT直出*image.RGBA或*image.Gray，其余平滑回退标准库
+// DecodeJPEGContext 高速解码JPEG字节流并响应Context取消，常见8-bit Baseline DCT Gray/YCbCr/RGB/CMYK/YCCK直出SIMD结果，其余平滑回退标准库
 // 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项
 // 返回: image.Image 解码结果图像, error 解码或取消错误
 func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions) (image.Image, error) {
@@ -157,12 +207,13 @@ func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions)
 		return nil, ErrInvalid
 	}
 	frame := acquireJPEGDecFrame()
-	ok := parseJPEGBaselineHeader(data, frame)
+	ok := parseJPEGBaselineHeader(data, frame, opts.ColorTransform)
 	if ok {
 		var img image.Image
 		var decOK bool
 		var cerr error
-		if frame.nComp == 1 {
+		switch frame.colorMode {
+		case jpegModeGray:
 			gray := image.NewGray(image.Rect(0, 0, frame.width, frame.height))
 			decOK, cerr = decodeJPEGBaselinePixels(ctx, data, frame, gray.Pix, gray.Stride, true, opts.Workers)
 			if cerr != nil {
@@ -172,7 +223,17 @@ func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions)
 			if decOK {
 				img = gray
 			}
-		} else {
+		case jpegModeCMYK, jpegModeYCCK:
+			cmyk := image.NewCMYK(image.Rect(0, 0, frame.width, frame.height))
+			decOK, cerr = decodeJPEGBaselinePixels(ctx, data, frame, cmyk.Pix, cmyk.Stride, false, opts.Workers)
+			if cerr != nil {
+				releaseJPEGDecFrame(frame)
+				return nil, cerr
+			}
+			if decOK {
+				img = cmyk
+			}
+		default:
 			rgba := image.NewRGBA(image.Rect(0, 0, frame.width, frame.height))
 			decOK, cerr = decodeJPEGBaselinePixels(ctx, data, frame, rgba.Pix, rgba.Stride, false, opts.Workers)
 			if cerr != nil {
@@ -193,7 +254,238 @@ func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	return decodeJPEGStdlibFallback(data, opts.ColorTransform)
+}
+
+// DecodeJPEGCMYK 高速解码4通道CMYK或YCCK JPEG字节流为CMYKImage
+// 入参: data JPEG原始字节切片, opts 解码选项
+// 返回: *CMYKImage CMYK图像, error 解码错误
+func DecodeJPEGCMYK(data []byte, opts JPEGDecodeOptions) (*CMYKImage, error) {
+	return DecodeJPEGCMYKContext(context.Background(), data, opts)
+}
+
+// DecodeJPEGCMYKContext 高速解码4通道CMYK或YCCK JPEG字节流为CMYKImage并响应Context取消
+// 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项
+// 返回: *CMYKImage CMYK图像, error 解码或取消错误
+func DecodeJPEGCMYKContext(ctx context.Context, data []byte, opts JPEGDecodeOptions) (*CMYKImage, error) {
+	return decodeJPEGCMYKInternal(ctx, data, opts, false)
+}
+
+// DecodeJPEGCMYKPooled 高速解码4通道CMYK或YCCK JPEG字节流为可归还池化的CMYKImage
+// 入参: data JPEG原始字节切片, opts 解码选项
+// 返回: *CMYKImage 池化CMYK图像, error 解码错误
+func DecodeJPEGCMYKPooled(data []byte, opts JPEGDecodeOptions) (*CMYKImage, error) {
+	return DecodeJPEGCMYKPooledContext(context.Background(), data, opts)
+}
+
+// DecodeJPEGCMYKPooledContext 高速解码4通道CMYK或YCCK JPEG字节流并直接输出可归还池化的CMYKImage，使用完毕可调用Release归还
+// 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项
+// 返回: *CMYKImage 池化CMYK图像, error 解码或取消错误
+func DecodeJPEGCMYKPooledContext(ctx context.Context, data []byte, opts JPEGDecodeOptions) (*CMYKImage, error) {
+	return decodeJPEGCMYKInternal(ctx, data, opts, true)
+}
+
+// decodeJPEGCMYKInternal 执行4通道CMYK/YCCK JPEG直解至普通或池化CMYKImage的公共实现
+// 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项, pooled 是否从分档缓冲池分配
+// 返回: *CMYKImage 解码结果, error 解码或取消错误
+func decodeJPEGCMYKInternal(ctx context.Context, data []byte, opts JPEGDecodeOptions, pooled bool) (*CMYKImage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(data) < 4 {
+		return nil, ErrInvalid
+	}
+	frame := acquireJPEGDecFrame()
+	if parseJPEGBaselineHeader(data, frame, opts.ColorTransform) && (frame.colorMode == jpegModeCMYK || frame.colorMode == jpegModeYCCK) {
+		stride, total, err := surfaceByteLayout(frame.width, frame.height, PixelRGBA8Premul)
+		if err != nil {
+			releaseJPEGDecFrame(frame)
+			return nil, err
+		}
+		var out *CMYKImage
+		if pooled {
+			buf, pb, gen := globalSurfacePool.get(total)
+			out = &CMYKImage{Width: frame.width, Height: frame.height, Stride: stride, Data: buf, pooled: pb, poolGen: gen}
+		} else {
+			out = &CMYKImage{Width: frame.width, Height: frame.height, Stride: stride, Data: make([]byte, total)}
+		}
+		decOK, cerr := decodeJPEGBaselinePixels(ctx, data, frame, out.Data, out.Stride, false, opts.Workers)
+		releaseJPEGDecFrame(frame)
+		if cerr != nil {
+			out.Release()
+			return nil, cerr
+		}
+		if decOK {
+			return out, nil
+		}
+		out.Release()
+	} else {
+		releaseJPEGDecFrame(frame)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	img, err := decodeJPEGStdlibFallback(data, opts.ColorTransform)
+	if err != nil {
+		return nil, err
+	}
+	cmyk, ok := img.(*image.CMYK)
+	if !ok {
+		return nil, ErrInvalid
+	}
+	b := cmyk.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if !pooled && b.Min == (image.Point{}) && cmyk.Stride == w*4 && len(cmyk.Pix) >= w*h*4 {
+		return &CMYKImage{Width: w, Height: h, Stride: cmyk.Stride, Data: cmyk.Pix[:w*h*4]}, nil
+	}
+	stride, total, err := surfaceByteLayout(w, h, PixelRGBA8Premul)
+	if err != nil {
+		return nil, err
+	}
+	var out *CMYKImage
+	if pooled {
+		buf, pb, gen := globalSurfacePool.get(total)
+		out = &CMYKImage{Width: w, Height: h, Stride: stride, Data: buf, pooled: pb, poolGen: gen}
+	} else {
+		out = &CMYKImage{Width: w, Height: h, Stride: stride, Data: make([]byte, total)}
+	}
+	for y := range h {
+		srcOff := cmyk.PixOffset(b.Min.X, b.Min.Y+y)
+		copy(out.Data[y*out.Stride:y*out.Stride+w*4], cmyk.Pix[srcOff:srcOff+w*4])
+	}
+	return out, nil
+}
+
+// decodeJPEGStdlibFallback 回退Go标准库image/jpeg.Decode并按显式ColorTransform精确修正段头或原始3平面解译
+// 入参: data JPEG字节流, transform 色彩变换覆盖选项
+// 返回: image.Image 解码结果图像, error 解码错误
+func decodeJPEGStdlibFallback(data []byte, transform JPEGColorTransform) (image.Image, error) {
+	if transform == JPEGColorTransformAuto || len(data) < 2 || data[0] != 0xFF || data[1] != jpegMarkerSOI {
+		return jpeg.Decode(bytes.NewReader(data))
+	}
+	nc, hasJFIF, adobeOffs, headerEnd := scanJPEGHeaderMeta(data)
+	if nc == 4 {
+		var code byte
+		if transform == JPEGColorTransformYCbCr {
+			code = 2
+		}
+		if len(adobeOffs) == 0 {
+			marker := [16]byte{0xFF, jpegMarkerAPP14, 0x00, 0x0E, 'A', 'd', 'o', 'b', 'e', 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, code}
+			return jpeg.Decode(io.MultiReader(bytes.NewReader(data[:2]), bytes.NewReader(marker[:]), bytes.NewReader(data[2:])))
+		}
+		hdr := make([]byte, headerEnd)
+		copy(hdr, data[:headerEnd])
+		for _, off := range adobeOffs {
+			hdr[off] = code
+		}
+		return jpeg.Decode(io.MultiReader(bytes.NewReader(hdr), bytes.NewReader(data[headerEnd:])))
+	}
+	if nc == 3 {
+		var r io.Reader
+		if !hasJFIF {
+			jfif := [18]byte{0xFF, jpegMarkerAPP0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00}
+			r = io.MultiReader(bytes.NewReader(data[:2]), bytes.NewReader(jfif[:]), bytes.NewReader(data[2:]))
+		} else {
+			r = bytes.NewReader(data)
+		}
+		img, err := jpeg.Decode(r)
+		if err != nil {
+			return nil, err
+		}
+		if transform == JPEGColorTransformNone {
+			if ycbcr, ok := img.(*image.YCbCr); ok {
+				return ycbcrToRawRGBA(ycbcr), nil
+			}
+		}
+		return img, nil
+	}
 	return jpeg.Decode(bytes.NewReader(data))
+}
+
+// scanJPEGHeaderMeta 轻量扫描JPEG段头获取分量数、JFIF标记、Adobe APP14变换字节偏移与首个扫描段位置
+// 入参: data JPEG字节流
+// 返回: int 分量数, bool 是否存在JFIF APP0, []int Adobe APP14变换字节绝对偏移列表, int 段头结束偏移
+func scanJPEGHeaderMeta(data []byte) (int, bool, []int, int) {
+	n := len(data)
+	pos := 2
+	hasJFIF := false
+	var adobeOffs []int
+	nComp := 0
+	for pos+2 <= n {
+		if data[pos] != 0xFF {
+			break
+		}
+		for pos < n && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		m := data[pos]
+		pos++
+		if m == 0x00 || m == jpegMarkerTEM || (m >= jpegMarkerRST0 && m <= jpegMarkerRST7) {
+			continue
+		}
+		if m == jpegMarkerEOI || m == jpegMarkerSOS || pos+2 > n {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos:]))
+		if segLen < 2 || pos+segLen > n {
+			break
+		}
+		segStart := pos + 2
+		seg := data[segStart : pos+segLen]
+		pos += segLen
+		if m == jpegMarkerAPP0 && len(seg) >= 5 && seg[0] == 'J' && seg[1] == 'F' && seg[2] == 'I' && seg[3] == 'F' && seg[4] == 0 {
+			hasJFIF = true
+		} else if m == jpegMarkerAPP14 && len(seg) >= 12 && seg[0] == 'A' && seg[1] == 'd' && seg[2] == 'o' && seg[3] == 'b' && seg[4] == 'e' {
+			adobeOffs = append(adobeOffs, segStart+11)
+		} else if (m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) || (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF) {
+			if len(seg) >= 6 {
+				nComp = int(seg[5])
+			}
+		}
+	}
+	return nComp, hasJFIF, adobeOffs, pos
+}
+
+// ycbcrToRawRGBA 将标准库解出的未变换3平面image.YCbCr按其子采样比直接映射为不透明RGB字节输出
+// 入参: src 标准库YCbCr图像
+// 返回: *image.RGBA 原始RGB图像
+func ycbcrToRawRGBA(src *image.YCbCr) *image.RGBA {
+	b := src.Rect
+	out := image.NewRGBA(b)
+	w, h := b.Dx(), b.Dy()
+	for y := range h {
+		sy := b.Min.Y + y
+		yRow := src.Y[src.YOffset(b.Min.X, sy):]
+		dRow := out.Pix[out.PixOffset(b.Min.X, sy):]
+		if src.SubsampleRatio == image.YCbCrSubsampleRatio444 {
+			cOff := src.COffset(b.Min.X, sy)
+			cbRow := src.Cb[cOff:]
+			crRow := src.Cr[cOff:]
+			for x := range w {
+				o := x * 4
+				dRow[o] = yRow[x]
+				dRow[o+1] = cbRow[x]
+				dRow[o+2] = crRow[x]
+				dRow[o+3] = 255
+			}
+			continue
+		}
+		for x := range w {
+			co := src.COffset(b.Min.X+x, sy)
+			o := x * 4
+			dRow[o] = yRow[x]
+			dRow[o+1] = src.Cb[co]
+			dRow[o+2] = src.Cr[co]
+			dRow[o+3] = 255
+		}
+	}
+	return out
 }
 
 // DecodeJPEGToSurface 高速解码JPEG字节流并直接输出不透明PixelRGBA8Premul像素表面
@@ -238,8 +530,8 @@ func decodeJPEGToSurfaceInternal(ctx context.Context, data []byte, opts JPEGDeco
 		return nil, ErrInvalid
 	}
 	frame := acquireJPEGDecFrame()
-	if parseJPEGBaselineHeader(data, frame) {
-		outGray := frame.nComp == 1
+	if parseJPEGBaselineHeader(data, frame, opts.ColorTransform) && (frame.colorMode == jpegModeGray || frame.colorMode == jpegModeYCbCr || frame.colorMode == jpegModeRGB) {
+		outGray := frame.colorMode == jpegModeGray
 		fmt := PixelRGBA8Premul
 		if outGray {
 			fmt = PixelGray8
@@ -272,7 +564,7 @@ func decodeJPEGToSurfaceInternal(ctx context.Context, data []byte, opts JPEGDeco
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	img, err := jpeg.Decode(bytes.NewReader(data))
+	img, err := decodeJPEGStdlibFallback(data, opts.ColorTransform)
 	if err != nil {
 		return nil, err
 	}
@@ -296,6 +588,7 @@ func acquireJPEGDecFrame() *jpegDecFrame {
 	f.width = 0
 	f.height = 0
 	f.nComp = 0
+	f.colorMode = 0
 	f.ri = 0
 	f.hasJFIF = false
 	f.hasAdobe = false
@@ -317,10 +610,10 @@ func releaseJPEGDecFrame(f *jpegDecFrame) {
 	}
 }
 
-// parseJPEGBaselineHeader 解析JPEG段头并判断是否满足8-bit Baseline DCT Gray/YCbCr快路径条件
-// 入参: data JPEG原始字节切片, f 输出帧头结构
+// parseJPEGBaselineHeader 解析JPEG段头并判断是否满足8-bit Baseline DCT Gray/YCbCr/RGB/CMYK/YCCK快路径条件
+// 入参: data JPEG原始字节切片, f 输出帧头结构, transform 色彩变换覆盖选项
 // 返回: bool 是否可使用快速Baseline解码路径
-func parseJPEGBaselineHeader(data []byte, f *jpegDecFrame) bool {
+func parseJPEGBaselineHeader(data []byte, f *jpegDecFrame, transform JPEGColorTransform) bool {
 	n := len(data)
 	if n < 4 || data[0] != 0xFF || data[1] != jpegMarkerSOI {
 		return false
@@ -390,7 +683,7 @@ func parseJPEGBaselineHeader(data []byte, f *jpegDecFrame) bool {
 			h := int(binary.BigEndian.Uint16(seg[1:3]))
 			w := int(binary.BigEndian.Uint16(seg[3:5]))
 			nc := int(seg[5])
-			if w <= 0 || h <= 0 || (nc != 1 && nc != 3) || len(seg) != 6+nc*3 {
+			if w <= 0 || h <= 0 || (nc != 1 && nc != 3 && nc != 4) || len(seg) != 6+nc*3 {
 				return false
 			}
 			f.width = w
@@ -408,9 +701,17 @@ func parseJPEGBaselineHeader(data []byte, f *jpegDecFrame) bool {
 			}
 			if nc == 1 {
 				f.comps[0].h, f.comps[0].v = 1, 1
-			} else {
+			} else if nc == 3 {
 				h0, v0 := f.comps[0].h, f.comps[0].v
 				if f.comps[1].h != 1 || f.comps[1].v != 1 || f.comps[2].h != 1 || f.comps[2].v != 1 {
+					return false
+				}
+				if !((h0 == 1 && v0 == 1) || (h0 == 2 && v0 == 1) || (h0 == 1 && v0 == 2) || (h0 == 2 && v0 == 2)) {
+					return false
+				}
+			} else {
+				h0, v0 := f.comps[0].h, f.comps[0].v
+				if f.comps[1].h != 1 || f.comps[1].v != 1 || f.comps[2].h != 1 || f.comps[2].v != 1 || f.comps[3].h != h0 || f.comps[3].v != v0 {
 					return false
 				}
 				if !((h0 == 1 && v0 == 1) || (h0 == 2 && v0 == 1) || (h0 == 1 && v0 == 2) || (h0 == 2 && v0 == 2)) {
@@ -422,14 +723,40 @@ func parseJPEGBaselineHeader(data []byte, f *jpegDecFrame) bool {
 			if !hasSOF0 || len(seg) < 4 {
 				return false
 			}
-			if f.nComp == 3 {
-				if f.hasAdobe {
-					if f.adobeTransform != 1 {
+			switch f.nComp {
+			case 1:
+				f.colorMode = jpegModeGray
+			case 3:
+				switch transform {
+				case JPEGColorTransformNone:
+					f.colorMode = jpegModeRGB
+				case JPEGColorTransformYCbCr:
+					f.colorMode = jpegModeYCbCr
+				default:
+					if !f.hasJFIF && ((f.hasAdobe && f.adobeTransform == 0) || (f.comps[0].id == 'R' && f.comps[1].id == 'G' && f.comps[2].id == 'B')) {
+						f.colorMode = jpegModeRGB
+					} else {
+						f.colorMode = jpegModeYCbCr
+					}
+				}
+			case 4:
+				switch transform {
+				case JPEGColorTransformNone:
+					f.colorMode = jpegModeCMYK
+				case JPEGColorTransformYCbCr:
+					f.colorMode = jpegModeYCCK
+				default:
+					if !f.hasAdobe {
 						return false
 					}
-				} else if !f.hasJFIF && f.comps[0].id == 'R' && f.comps[1].id == 'G' && f.comps[2].id == 'B' {
-					return false
+					if f.adobeTransform == 0 {
+						f.colorMode = jpegModeCMYK
+					} else {
+						f.colorMode = jpegModeYCCK
+					}
 				}
+			default:
+				return false
 			}
 			ns := int(seg[0])
 			if ns != f.nComp || len(seg) != 4+ns*2 {
@@ -1112,7 +1439,7 @@ func decodeJPEGBaselinePixels(ctx context.Context, data []byte, f *jpegDecFrame,
 	work := jpegDecWorkPool.Get().(*jpegDecMCUWork)
 	defer jpegDecWorkPool.Put(work)
 	br := jpegBitReader{data: data, pos: f.scanStart, end: len(data)}
-	var prevDC [3]int32
+	var prevDC [4]int32
 	rstCount := 0
 	rstIdx := 0
 	for mcuIdx := range totalMCUs {
@@ -1125,7 +1452,7 @@ func decodeJPEGBaselinePixels(ctx context.Context, data []byte, f *jpegDecFrame,
 			if !br.syncRestart(byte(jpegMarkerRST0 + (rstIdx & 7))) {
 				return false, nil
 			}
-			prevDC = [3]int32{}
+			prevDC = [4]int32{}
 			rstCount = 0
 			rstIdx++
 		}
@@ -1173,7 +1500,7 @@ func decodeJPEGRSTParallel(ctx context.Context, data []byte, f *jpegDecFrame, sp
 				}
 				sp := spans[iv]
 				br := jpegBitReader{data: data, pos: sp.start, end: sp.end}
-				var prevDC [3]int32
+				var prevDC [4]int32
 				mStart := iv * f.ri
 				mEnd := min(mStart+f.ri, totalMCUs)
 				for mcuIdx := mStart; mcuIdx < mEnd; mcuIdx++ {
@@ -1194,10 +1521,10 @@ func decodeJPEGRSTParallel(ctx context.Context, data []byte, f *jpegDecFrame, sp
 	return !failed.Load(), nil
 }
 
-// decodeAndWriteMCU 解码单个MCU（含DC-only快通与IDCT）并按子采样格式直写Gray8或RGBA8目标区域
+// decodeAndWriteMCU 解码单个MCU（含DC-only快通与IDCT）并按色彩空间与子采样格式直写Gray8、RGBA8或CMYK目标区域
 // 入参: br 位流读取器, f 帧配置, work 复用工作块, prevDC 分量DC预测状态, dst 目标像素缓冲, stride 行跨度, mx/my MCU左上像素坐标, outGray 是否输出单字节Gray8
 // 返回: bool 是否解码无误
-func decodeAndWriteMCU(br *jpegBitReader, f *jpegDecFrame, work *jpegDecMCUWork, prevDC *[3]int32, dst []byte, stride, mx, my int, outGray bool) bool {
+func decodeAndWriteMCU(br *jpegBitReader, f *jpegDecFrame, work *jpegDecMCUWork, prevDC *[4]int32, dst []byte, stride, mx, my int, outGray bool) bool {
 	if f.nComp == 1 {
 		c0 := &f.comps[0]
 		dc, rowNZ, dcOnly, dcVal := decodeJPEGBlock(br, &f.dcHuff[c0.dcTab], &f.acHuff[c0.acTab], &f.qt[c0.qtIdx], prevDC[0], &work.coeff)
@@ -1247,6 +1574,56 @@ func decodeAndWriteMCU(br *jpegBitReader, f *jpegDecFrame, work *jpegDecMCUWork,
 	if !crDCOnly {
 		jpegIDCTLLM(&work.coeff, &work.ws, crRowNZ, &work.crBlk)
 	}
+	if f.nComp == 4 {
+		c3 := &f.comps[3]
+		allKDC := true
+		var kDCVal [4]uint8
+		for bi := range nY {
+			dc, rowNZ, dcOnly, dcVal := decodeJPEGBlock(br, &f.dcHuff[c3.dcTab], &f.acHuff[c3.acTab], &f.qt[c3.qtIdx], prevDC[3], &work.coeff)
+			if br.err {
+				return false
+			}
+			prevDC[3] = dc
+			if dcOnly {
+				kDCVal[bi] = dcVal
+				fillBlockU8(&work.kBlk[bi], dcVal)
+			} else {
+				allKDC = false
+				jpegIDCTLLM(&work.coeff, &work.ws, rowNZ, &work.kBlk[bi])
+			}
+		}
+		if allYDC && cbDCOnly && crDCOnly && allKDC {
+			same := true
+			for bi := 1; bi < nY; bi++ {
+				if yDCVal[bi] != yDCVal[0] || kDCVal[bi] != kDCVal[0] {
+					same = false
+					break
+				}
+			}
+			if same {
+				var px uint32
+				if f.colorMode == jpegModeCMYK {
+					px = uint32(255-yDCVal[0]) | uint32(255-cbVal)<<8 | uint32(255-crVal)<<16 | uint32(255-kDCVal[0])<<24
+				} else {
+					px = (ycbcrPixelPack(yDCVal[0], ycbcrCrToR[crVal], ycbcrCbToG[cbVal]+ycbcrCrToG[crVal], ycbcrCbToB[cbVal]) & 0x00FFFFFF) | uint32(255-kDCVal[0])<<24
+				}
+				writeUniformColorMCU(dst, stride, f.width, f.height, mx, my, c0.h*8, c0.v*8, px)
+				return true
+			}
+		}
+		if cbDCOnly {
+			fillBlockU8(&work.cbBlk, cbVal)
+		}
+		if crDCOnly {
+			fillBlockU8(&work.crBlk, crVal)
+		}
+		if f.colorMode == jpegModeCMYK {
+			writeCMYKMCUToBytes(dst, stride, f.width, f.height, mx, my, c0.h, c0.v, &work.yBlk, &work.cbBlk, &work.crBlk, &work.kBlk)
+			return true
+		}
+		writeYCCKMCUToCMYK(dst, stride, f.width, f.height, mx, my, c0.h, c0.v, &work.yBlk, &work.cbBlk, &work.crBlk, &work.kBlk)
+		return true
+	}
 	if allYDC && cbDCOnly && crDCOnly {
 		sameY := true
 		for bi := 1; bi < nY; bi++ {
@@ -1256,7 +1633,12 @@ func decodeAndWriteMCU(br *jpegBitReader, f *jpegDecFrame, work *jpegDecMCUWork,
 			}
 		}
 		if sameY {
-			px := ycbcrPixelPack(yDCVal[0], ycbcrCrToR[crVal], ycbcrCbToG[cbVal]+ycbcrCrToG[crVal], ycbcrCbToB[cbVal])
+			var px uint32
+			if f.colorMode == jpegModeRGB {
+				px = uint32(yDCVal[0]) | uint32(cbVal)<<8 | uint32(crVal)<<16 | 0xFF000000
+			} else {
+				px = ycbcrPixelPack(yDCVal[0], ycbcrCrToR[crVal], ycbcrCbToG[cbVal]+ycbcrCrToG[crVal], ycbcrCbToB[cbVal])
+			}
 			writeUniformColorMCU(dst, stride, f.width, f.height, mx, my, c0.h*8, c0.v*8, px)
 			return true
 		}
@@ -1266,6 +1648,10 @@ func decodeAndWriteMCU(br *jpegBitReader, f *jpegDecFrame, work *jpegDecMCUWork,
 	}
 	if crDCOnly {
 		fillBlockU8(&work.crBlk, crVal)
+	}
+	if f.colorMode == jpegModeRGB {
+		writeRGBMCUToRGBA8(dst, stride, f.width, f.height, mx, my, c0.h, c0.v, &work.yBlk, &work.cbBlk, &work.crBlk)
+		return true
 	}
 	switch {
 	case c0.h == 2 && c0.v == 2:
@@ -1594,6 +1980,155 @@ func writeMCU444ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk, cbBlk, crBlk
 		for x := range maxX {
 			cb, cr := cbBlk[off+x], crBlk[off+x]
 			binary.LittleEndian.PutUint32(dRow[x*4:], ycbcrPixelPack(yBlk[off+x], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]))
+		}
+	}
+}
+
+// writeRGBMCUToRGBA8 将3通道RGB Baseline MCU按采样因子直接打包输出不透明RGBA8像素
+// 入参: dst 目标RGBA8缓冲, stride 行跨度, w/h 图像宽高, mx/my MCU坐标, h0/v0 首分量采样因子, rBlk 红通道块组, gBlk/bBlk 绿蓝通道块
+func writeRGBMCUToRGBA8(dst []byte, stride, w, h, mx, my, h0, v0 int, rBlk *[4][64]uint8, gBlk, bBlk *[64]uint8) {
+	mcuW, mcuH := h0*8, v0*8
+	if h0 == 1 && v0 == 1 && mx+8 <= w && my+8 <= h {
+		for y := range 8 {
+			off := y * 8
+			rr, gr, br := rBlk[0][off:off+8], gBlk[off:off+8], bBlk[off:off+8]
+			dRow := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+8)*4]
+			for x := 0; x < 8; x += 2 {
+				p0 := uint32(rr[x]) | uint32(gr[x])<<8 | uint32(br[x])<<16 | 0xFF000000
+				p1 := uint32(rr[x+1]) | uint32(gr[x+1])<<8 | uint32(br[x+1])<<16 | 0xFF000000
+				binary.LittleEndian.PutUint64(dRow[x*4:], uint64(p0)|uint64(p1)<<32)
+			}
+		}
+		return
+	}
+	maxY := min(mcuH, h-my)
+	maxX := min(mcuW, w-mx)
+	sxShift := uint(h0 - 1)
+	syShift := uint(v0 - 1)
+	for y := range maxY {
+		biRow := (y >> 3) * h0
+		yOff := (y & 7) * 8
+		cRow := (y >> syShift) * 8
+		dRow := dst[(my+y)*stride+mx*4:]
+		for x := range maxX {
+			bi := biRow + (x >> 3)
+			ci := cRow + (x >> sxShift)
+			px := uint32(rBlk[bi][yOff+(x&7)]) | uint32(gBlk[ci])<<8 | uint32(bBlk[ci])<<16 | 0xFF000000
+			binary.LittleEndian.PutUint32(dRow[x*4:], px)
+		}
+	}
+}
+
+// writeCMYKMCUToBytes 将Adobe transform=0的4通道CMYK MCU按标准反相语义直出CMYK字节流
+// 入参: dst 目标CMYK缓冲, stride 行跨度, w/h 图像宽高, mx/my MCU坐标, h0/v0 首末分量采样因子, cBlk/mBlk/yBlk/kBlk 分量块
+func writeCMYKMCUToBytes(dst []byte, stride, w, h, mx, my, h0, v0 int, cBlk *[4][64]uint8, mBlk, yBlk *[64]uint8, kBlk *[4][64]uint8) {
+	mcuW, mcuH := h0*8, v0*8
+	if h0 == 1 && v0 == 1 && mx+8 <= w && my+8 <= h {
+		for y := range 8 {
+			off := y * 8
+			cr, mr, yr, kr := cBlk[0][off:off+8], mBlk[off:off+8], yBlk[off:off+8], kBlk[0][off:off+8]
+			dRow := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+8)*4]
+			for x := 0; x < 8; x += 2 {
+				p0 := ^(uint32(cr[x]) | uint32(mr[x])<<8 | uint32(yr[x])<<16 | uint32(kr[x])<<24)
+				p1 := ^(uint32(cr[x+1]) | uint32(mr[x+1])<<8 | uint32(yr[x+1])<<16 | uint32(kr[x+1])<<24)
+				binary.LittleEndian.PutUint64(dRow[x*4:], uint64(p0)|uint64(p1)<<32)
+			}
+		}
+		return
+	}
+	if h0 == 2 && v0 == 2 && mx+16 <= w && my+16 <= h {
+		for cy := range 8 {
+			sub := (cy >> 2) * 2
+			rOff := (cy & 3) * 16
+			cl0, cl1 := cBlk[sub][rOff:rOff+8], cBlk[sub][rOff+8:rOff+16]
+			cr0, cr1 := cBlk[sub+1][rOff:rOff+8], cBlk[sub+1][rOff+8:rOff+16]
+			kl0, kl1 := kBlk[sub][rOff:rOff+8], kBlk[sub][rOff+8:rOff+16]
+			kr0, kr1 := kBlk[sub+1][rOff:rOff+8], kBlk[sub+1][rOff+8:rOff+16]
+			mRow, yRow := mBlk[cy*8:cy*8+8], yBlk[cy*8:cy*8+8]
+			d0 := dst[(my+cy*2)*stride+mx*4 : (my+cy*2)*stride+(mx+16)*4]
+			d1 := dst[(my+cy*2+1)*stride+mx*4 : (my+cy*2+1)*stride+(mx+16)*4]
+			for cx := range 4 {
+				myPart := uint32(mRow[cx])<<8 | uint32(yRow[cx])<<16
+				lx, do := cx*2, cx*8
+				p00 := ^(uint32(cl0[lx]) | myPart | uint32(kl0[lx])<<24)
+				p01 := ^(uint32(cl0[lx+1]) | myPart | uint32(kl0[lx+1])<<24)
+				p10 := ^(uint32(cl1[lx]) | myPart | uint32(kl1[lx])<<24)
+				p11 := ^(uint32(cl1[lx+1]) | myPart | uint32(kl1[lx+1])<<24)
+				binary.LittleEndian.PutUint64(d0[do:], uint64(p00)|uint64(p01)<<32)
+				binary.LittleEndian.PutUint64(d1[do:], uint64(p10)|uint64(p11)<<32)
+			}
+			for cx := range 4 {
+				myPart := uint32(mRow[cx+4])<<8 | uint32(yRow[cx+4])<<16
+				lx, do := cx*2, 32+cx*8
+				p00 := ^(uint32(cr0[lx]) | myPart | uint32(kr0[lx])<<24)
+				p01 := ^(uint32(cr0[lx+1]) | myPart | uint32(kr0[lx+1])<<24)
+				p10 := ^(uint32(cr1[lx]) | myPart | uint32(kr1[lx])<<24)
+				p11 := ^(uint32(cr1[lx+1]) | myPart | uint32(kr1[lx+1])<<24)
+				binary.LittleEndian.PutUint64(d0[do:], uint64(p00)|uint64(p01)<<32)
+				binary.LittleEndian.PutUint64(d1[do:], uint64(p10)|uint64(p11)<<32)
+			}
+		}
+		return
+	}
+	maxY := min(mcuH, h-my)
+	maxX := min(mcuW, w-mx)
+	sxShift := uint(h0 - 1)
+	syShift := uint(v0 - 1)
+	for y := range maxY {
+		biRow := (y >> 3) * h0
+		yOff := (y & 7) * 8
+		cRow := (y >> syShift) * 8
+		dRow := dst[(my+y)*stride+mx*4:]
+		for x := range maxX {
+			bi := biRow + (x >> 3)
+			ci := cRow + (x >> sxShift)
+			px := ^(uint32(cBlk[bi][yOff+(x&7)]) | uint32(mBlk[ci])<<8 | uint32(yBlk[ci])<<16 | uint32(kBlk[bi][yOff+(x&7)])<<24)
+			binary.LittleEndian.PutUint32(dRow[x*4:], px)
+		}
+	}
+}
+
+// writeYCCKMCUToCMYK 将Adobe YCCK MCU经SIMD或查表精确转换为标准CMYK字节流
+// 入参: dst 目标CMYK缓冲, stride 行跨度, w/h 图像宽高, mx/my MCU坐标, h0/v0 亮度与黑版采样因子, yBlk/cbBlk/crBlk/kBlk 分量块
+func writeYCCKMCUToCMYK(dst []byte, stride, w, h, mx, my, h0, v0 int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8, kBlk *[4][64]uint8) {
+	if h0 == 2 && v0 == 2 && mx+16 <= w && my+16 <= h {
+		simdJPEGMCU420YCCKToCMYK(dst[my*stride+mx*4:], stride, yBlk, cbBlk, crBlk, kBlk)
+		return
+	}
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	if h0 == 1 && v0 == 1 && mx+8 <= w && my+8 <= h {
+		for y := range 8 {
+			off := y * 8
+			yr, cbr, crr, kr := yBlk[0][off:off+8], cbBlk[off:off+8], crBlk[off:off+8], kBlk[0][off:off+8]
+			dRow := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+8)*4]
+			for x := 0; x < 8; x += 2 {
+				cb0, cr0 := cbr[x], crr[x]
+				cb1, cr1 := cbr[x+1], crr[x+1]
+				p0 := (ycbcrPixelPack(yr[x], crRTab[cr0], cbGTab[cb0]+crGTab[cr0], cbBTab[cb0]) & 0x00FFFFFF) | uint32(255-kr[x])<<24
+				p1 := (ycbcrPixelPack(yr[x+1], crRTab[cr1], cbGTab[cb1]+crGTab[cr1], cbBTab[cb1]) & 0x00FFFFFF) | uint32(255-kr[x+1])<<24
+				binary.LittleEndian.PutUint64(dRow[x*4:], uint64(p0)|uint64(p1)<<32)
+			}
+		}
+		return
+	}
+	maxY := min(v0*8, h-my)
+	maxX := min(h0*8, w-mx)
+	sxShift := uint(h0 - 1)
+	syShift := uint(v0 - 1)
+	for y := range maxY {
+		biRow := (y >> 3) * h0
+		yOff := (y & 7) * 8
+		cRow := (y >> syShift) * 8
+		dRow := dst[(my+y)*stride+mx*4:]
+		for x := range maxX {
+			bi := biRow + (x >> 3)
+			ci := cRow + (x >> sxShift)
+			cb, cr := cbBlk[ci], crBlk[ci]
+			px := (ycbcrPixelPack(yBlk[bi][yOff+(x&7)], crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]) & 0x00FFFFFF) | uint32(255-kBlk[bi][yOff+(x&7)])<<24
+			binary.LittleEndian.PutUint32(dRow[x*4:], px)
 		}
 	}
 }

@@ -83,15 +83,14 @@ func NewFlateWriter(w io.Writer, level int) (*FlateWriter, error) {
 	return newPNGFlateWriter(w, level), nil
 }
 
-// AcquireFlateWriter 从无锁复用池借出并初始化高速DEFLATE流式压缩器
+// AcquireFlateWriter 从有界强热槽或溢流复用池借出并初始化高速DEFLATE流式压缩器
 // 入参: w 目标输出流, level 压缩级别(-1默认, 0..9)
 // 返回: *FlateWriter 压缩器实例
 func AcquireFlateWriter(w io.Writer, level int) *FlateWriter {
 	if w == nil {
 		w = io.Discard
 	}
-	if v := flateGlobalWriterPool.Get(); v != nil {
-		fw := v.(*FlateWriter)
+	if fw := flateGlobalWriterPool.get(); fw != nil {
 		fw.setLevel(level)
 		fw.reset(w)
 		return fw
@@ -99,7 +98,7 @@ func AcquireFlateWriter(w io.Writer, level int) *FlateWriter {
 	return newPNGFlateWriter(w, level)
 }
 
-// ReleaseFlateWriter 解绑输出流并归还FlateWriter至无锁复用池
+// ReleaseFlateWriter 解绑输出流并归还FlateWriter至有界强热槽或溢流复用池
 // 入参: fw 压缩器实例
 func ReleaseFlateWriter(fw *FlateWriter) {
 	if fw == nil {
@@ -114,7 +113,7 @@ func ReleaseFlateWriter(fw *FlateWriter) {
 		fw.lits = fw.lits[:0]
 	}
 	fw.reset(io.Discard)
-	flateGlobalWriterPool.Put(fw)
+	flateGlobalWriterPool.put(fw)
 }
 
 // Write 压缩写入字节流至底层输出流

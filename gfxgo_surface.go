@@ -64,8 +64,8 @@ var (
 	}
 	surfacePoolTierCaps = [surfacePoolSmallTiers]int{
 		12, 12, 12, 12,
-		8, 8, 6, 4,
-		2, 2, 0, 0,
+		12, 12, 16, 10,
+		4, 3, 0, 0,
 		0, 0, 0, 0,
 	}
 	ycbcrCrToR        [256]int32

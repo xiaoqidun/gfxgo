@@ -300,6 +300,100 @@ func scaleSurfaceInternal(ctx context.Context, src *Surface, dstW, dstH int, fil
 		}
 		return dst, nil
 	}
+	if useSrc.Format == PixelGray8 && xPlan.nonNegative && yPlan.nonNegative {
+		workers := min(runtime.GOMAXPROCS(0), max(1, dstH/32))
+		runGrayStripe := func(y0, y1 int) error {
+			subY, ok := sliceAxisPlan(yPlan, y0, y1)
+			if !ok {
+				return nil
+			}
+			sc := imageTileScratchPool.Get().(*imageTileScratch)
+			defer releaseImageTileScratch(sc)
+			spanY := subY.maxSrc - subY.minSrc + 1
+			slots := nextPow2(min(spanY, subY.maxSrcSpan()))
+			slotMask := slots - 1
+			need := slots * dstW
+			if cap(sc.horizU16) < need {
+				sc.horizU16 = make([][4]uint16, need)
+			}
+			horiz := sc.horizU16[:need]
+			slotTag := sc.prepareRingSlots(slots)
+			var tapRowsBuf [64][][4]uint16
+			var tapWBuf [64]uint32
+			var dynRows [][][4]uint16
+			var dynW []uint32
+			for yi, y := range subY.dst {
+				if yi&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				yOff := subY.tapOff[yi]
+				nTaps := subY.tapLen[yi]
+				yEnd := yOff + nTaps
+				for ti := yOff; ti < yEnd; ti++ {
+					sy := subY.taps[ti].idx
+					slot := (sy - subY.minSrc) & slotMask
+					if slotTag[slot] != sy {
+						resampleRowGray8FixedU16(useSrc.Data[sy*useSrc.Stride:], xPlan, horiz[slot*dstW:(slot+1)*dstW])
+						slotTag[slot] = sy
+					}
+				}
+				var tRows [][][4]uint16
+				var tW []uint32
+				if nTaps <= len(tapRowsBuf) {
+					tRows = tapRowsBuf[:nTaps]
+					tW = tapWBuf[:nTaps]
+				} else {
+					if cap(dynRows) < nTaps {
+						dynRows = make([][][4]uint16, nTaps)
+						dynW = make([]uint32, nTaps)
+					}
+					tRows = dynRows[:nTaps]
+					tW = dynW[:nTaps]
+				}
+				for k := range nTaps {
+					tap := subY.taps[yOff+k]
+					slot := (tap.idx - subY.minSrc) & slotMask
+					tRows[k] = horiz[slot*dstW : (slot+1)*dstW]
+					tW[k] = uint32(tap.wi)
+				}
+				simdWriteVertFixedGray8Row(dst.Data[y*dst.Stride:y*dst.Stride+dstW], tRows, tW, nTaps, dstW)
+			}
+			return nil
+		}
+		if workers <= 1 {
+			if err := runGrayStripe(0, dstH); err != nil {
+				dst.Release()
+				return nil, err
+			}
+			return dst, nil
+		}
+		var wg sync.WaitGroup
+		var errMu sync.Mutex
+		var firstErr error
+		wg.Add(workers)
+		for wi := range workers {
+			y0 := wi * dstH / workers
+			y1 := (wi + 1) * dstH / workers
+			go func(startY, endY int) {
+				defer wg.Done()
+				if serr := runGrayStripe(startY, endY); serr != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = serr
+					}
+					errMu.Unlock()
+				}
+			}(y0, y1)
+		}
+		wg.Wait()
+		if firstErr != nil {
+			dst.Release()
+			return nil, firstErr
+		}
+		return dst, nil
+	}
 	if useSrc.Format == PixelRGBA8Premul && xPlan.cubic && yPlan.cubic {
 		workers := min(runtime.GOMAXPROCS(0), max(1, dstH/32))
 		runCubicStripe := func(y0, y1 int) error {

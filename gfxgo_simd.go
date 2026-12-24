@@ -45,6 +45,47 @@ type flateWriteSeqsState struct {
 	distPack      *[30]uint64
 }
 
+// boxBlurHAlpha4Args 封装4行并行Alpha8水平盒式模糊SIMD内核的行指针、累加器与步进参数
+type boxBlurHAlpha4Args struct {
+	dst     [4]*byte
+	add     [4]*byte
+	sub     [4]*byte
+	sums    [4]uint32
+	count   int
+	addStep int
+	subStep int
+	half    uint32
+	mul32   uint32
+}
+
+// colorMatrixKernel 保存按列预打包的5x4双精度色彩矩阵向量与透明零像素常量，供SIMD内核逐像素无损执行
+type colorMatrixKernel struct {
+	col0   [4]float64
+	col1   [4]float64
+	col2   [4]float64
+	col3   [4]float64
+	col4   [4]float64
+	col0s  [4]float64
+	col1s  [4]float64
+	col2s  [4]float64
+	off1   [4]float64
+	zeroPx uint32
+}
+
+// twoCircleRadialSpanParams 封装双圆径向渐变扫描行向量化所需的预计算二次方程与延展背景参数
+type twoCircleRadialSpanParams struct {
+	c0x, c0y float64
+	dx, dy   float64
+	r0, dr   float64
+	r0Sq     float64
+	a        float64
+	m0, m3   float64
+	extStart uint32
+	extEnd   uint32
+	hasBg    uint32
+	bgPx     uint32
+}
+
 // simdAdler32UpdateGeneric 以纯Go 8字节展开延迟取模增量更新Adler-32校验和
 // 入参: adler 当前校验和, p 待累加字节切片
 // 返回: uint32 更新后校验和
@@ -900,125 +941,32 @@ func simdBlendNRGBABg16x16Generic(dst, src []byte, stride int, bgRGB uint32, has
 	}
 }
 
-// simdBlendRowModeGeneric 以纯Go对RGBA8预乘行执行Multiply/Screen/Darken/Lighten合成
-// 入参: dst 目标行, src 源行, count 像素数, mode 混合模式
-func simdBlendRowModeGeneric(dst, src []byte, count int, mode BlendMode) {
-	if count <= 0 {
+// simdBlendRowModeGeneric 以纯Go对RGBA8预乘行执行支持opByte的12种高频混合模式合成
+// 入参: dst 目标行, src 源行, count 像素数, opByte 透明度缩放[1..255], mode 混合模式
+func simdBlendRowModeGeneric(dst, src []byte, count int, opByte uint32, mode BlendMode) {
+	if count <= 0 || opByte == 0 {
 		return
 	}
 	n := count * 4
 	_ = dst[n-1]
 	_ = src[n-1]
-	switch mode {
-	case BlendMultiply:
-		for i := 0; i < n; i += 4 {
-			sa := uint32(src[i+3])
-			if sa == 0 {
-				continue
-			}
-			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
-			da := uint32(dst[i+3])
-			if da == 0 {
-				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
-				continue
-			}
-			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
-			if sa == 255 && da == 255 {
-				dst[i] = uint8(div255(sr * dr))
-				dst[i+1] = uint8(div255(sg * dg))
-				dst[i+2] = uint8(div255(sb * db))
-				dst[i+3] = 255
-				continue
-			}
-			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
-				invS, invD := 255-sa, 255-da
-				dst[i] = uint8(div255(sr*invD + dr*invS + sr*dr))
-				dst[i+1] = uint8(div255(sg*invD + dg*invS + sg*dg))
-				dst[i+2] = uint8(div255(sb*invD + db*invS + sb*db))
-				dst[i+3] = uint8(sa + da - div255(sa*da))
-				continue
-			}
-			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+	skipZero := blendPreservesZeroSrc(mode)
+	for i := 0; i < n; i += 4 {
+		sa := uint32(src[i+3])
+		if skipZero && sa == 0 {
+			continue
 		}
-	case BlendScreen:
-		for i := 0; i < n; i += 4 {
-			sa := uint32(src[i+3])
-			if sa == 0 {
-				continue
-			}
-			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
-			da := uint32(dst[i+3])
-			if da == 0 {
-				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
-				continue
-			}
-			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
-			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
-				dst[i] = uint8(sr + dr - div255(sr*dr))
-				dst[i+1] = uint8(sg + dg - div255(sg*dg))
-				dst[i+2] = uint8(sb + db - div255(sb*db))
-				dst[i+3] = uint8(sa + da - div255(sa*da))
-				continue
-			}
-			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+		var cr, cg, cb, ca uint32
+		if opByte == 255 {
+			cr, cg, cb, ca = uint32(src[i]), uint32(src[i+1]), uint32(src[i+2]), sa
+		} else {
+			cr = div255(uint32(src[i]) * opByte)
+			cg = div255(uint32(src[i+1]) * opByte)
+			cb = div255(uint32(src[i+2]) * opByte)
+			ca = div255(sa * opByte)
 		}
-	case BlendDarken:
-		for i := 0; i < n; i += 4 {
-			sa := uint32(src[i+3])
-			if sa == 0 {
-				continue
-			}
-			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
-			da := uint32(dst[i+3])
-			if da == 0 {
-				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
-				continue
-			}
-			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
-			if sa == 255 && da == 255 {
-				dst[i] = uint8(min(sr, dr))
-				dst[i+1] = uint8(min(sg, dg))
-				dst[i+2] = uint8(min(sb, db))
-				dst[i+3] = 255
-				continue
-			}
-			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
-				dst[i] = uint8(sr + dr - div255(max(sr*da, dr*sa)))
-				dst[i+1] = uint8(sg + dg - div255(max(sg*da, dg*sa)))
-				dst[i+2] = uint8(sb + db - div255(max(sb*da, db*sa)))
-				dst[i+3] = uint8(sa + da - div255(sa*da))
-				continue
-			}
-			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
-		}
-	case BlendLighten:
-		for i := 0; i < n; i += 4 {
-			sa := uint32(src[i+3])
-			if sa == 0 {
-				continue
-			}
-			sr, sg, sb := uint32(src[i]), uint32(src[i+1]), uint32(src[i+2])
-			da := uint32(dst[i+3])
-			if da == 0 {
-				dst[i], dst[i+1], dst[i+2], dst[i+3] = uint8(sr), uint8(sg), uint8(sb), uint8(sa)
-				continue
-			}
-			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
-			if sa == 255 && da == 255 {
-				dst[i] = uint8(max(sr, dr))
-				dst[i+1] = uint8(max(sg, dg))
-				dst[i+2] = uint8(max(sb, db))
-				dst[i+3] = 255
-				continue
-			}
-			if sr <= sa && sg <= sa && sb <= sa && dr <= da && dg <= da && db <= da {
-				dst[i] = uint8(sr + dr - div255(min(sr*da, dr*sa)))
-				dst[i+1] = uint8(sg + dg - div255(min(sg*da, dg*sa)))
-				dst[i+2] = uint8(sb + db - div255(min(sb*da, db*sa)))
-				dst[i+3] = uint8(sa + da - div255(sa*da))
-				continue
-			}
-			blendPixelRGBA8(dst[i:], uint8(sr), uint8(sg), uint8(sb), uint8(sa), 255, mode)
+		if !blendPackedRGBA8Pure(dst[i:], cr, cg, cb, ca, mode) {
+			blendPixelRGBA8(dst[i:], src[i], src[i+1], src[i+2], src[i+3], uint8(opByte), mode)
 		}
 	}
 }
@@ -1356,6 +1304,488 @@ func simdFillRadialGradSpanOpaqueGeneric(dst []byte, lut *[1024]uint32, rx, ry, 
 			}
 		}
 		binary.LittleEndian.PutUint32(dst[off:], lut[idx])
+		off += 4
+	}
+}
+
+// simdJPEGMCU420YCCKToCMYKGeneric 以纯Go将16x16的4:2:0:4 YCCK MCU精确转换为标准CMYK像素块
+// 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块, kBlk 四个8x8黑版块
+func simdJPEGMCU420YCCKToCMYKGeneric(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8, kBlk *[4][64]uint8) {
+	_ = dst[15*stride+63]
+	crRTab := &ycbcrCrToR
+	cbGTab := &ycbcrCbToG
+	crGTab := &ycbcrCrToG
+	cbBTab := &ycbcrCbToB
+	for cy := range 8 {
+		ySub := (cy >> 2) * 2
+		yRowInBlk := (cy & 3) * 16
+		yl0 := yBlk[ySub][yRowInBlk : yRowInBlk+8]
+		yl1 := yBlk[ySub][yRowInBlk+8 : yRowInBlk+16]
+		yr0 := yBlk[ySub+1][yRowInBlk : yRowInBlk+8]
+		yr1 := yBlk[ySub+1][yRowInBlk+8 : yRowInBlk+16]
+		kl0 := kBlk[ySub][yRowInBlk : yRowInBlk+8]
+		kl1 := kBlk[ySub][yRowInBlk+8 : yRowInBlk+16]
+		kr0 := kBlk[ySub+1][yRowInBlk : yRowInBlk+8]
+		kr1 := kBlk[ySub+1][yRowInBlk+8 : yRowInBlk+16]
+		cbRow := cbBlk[cy*8 : cy*8+8]
+		crRow := crBlk[cy*8 : cy*8+8]
+		d0 := dst[(cy*2)*stride : (cy*2)*stride+64]
+		d1 := dst[(cy*2+1)*stride : (cy*2+1)*stride+64]
+		for cx := range 4 {
+			cb, cr := cbRow[cx], crRow[cx]
+			crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+			lx := cx * 2
+			do := cx * 8
+			p00 := (ycbcrPixelPack(yl0[lx], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kl0[lx])<<24
+			p01 := (ycbcrPixelPack(yl0[lx+1], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kl0[lx+1])<<24
+			p10 := (ycbcrPixelPack(yl1[lx], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kl1[lx])<<24
+			p11 := (ycbcrPixelPack(yl1[lx+1], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kl1[lx+1])<<24
+			binary.LittleEndian.PutUint64(d0[do:], uint64(p00)|uint64(p01)<<32)
+			binary.LittleEndian.PutUint64(d1[do:], uint64(p10)|uint64(p11)<<32)
+		}
+		for cx := range 4 {
+			cb, cr := cbRow[cx+4], crRow[cx+4]
+			crR, cbcrG, cbB := crRTab[cr], cbGTab[cb]+crGTab[cr], cbBTab[cb]
+			lx := cx * 2
+			do := 32 + cx*8
+			p00 := (ycbcrPixelPack(yr0[lx], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kr0[lx])<<24
+			p01 := (ycbcrPixelPack(yr0[lx+1], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kr0[lx+1])<<24
+			p10 := (ycbcrPixelPack(yr1[lx], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kr1[lx])<<24
+			p11 := (ycbcrPixelPack(yr1[lx+1], crR, cbcrG, cbB) & 0x00FFFFFF) | uint32(255-kr1[lx+1])<<24
+			binary.LittleEndian.PutUint64(d0[do:], uint64(p00)|uint64(p01)<<32)
+			binary.LittleEndian.PutUint64(d1[do:], uint64(p10)|uint64(p11)<<32)
+		}
+	}
+}
+
+// simdUnpackRGB24ToRGBA8Generic 以纯Go 4像素展开将RGB24扫描线转为不透明RGBA8行
+// 入参: dst 目标RGBA8切片, src 源RGB24切片, count 像素数
+func simdUnpackRGB24ToRGBA8Generic(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*3-1]
+	si, di := 0, 0
+	n := count * 3
+	for ; si+12 <= n; si += 12 {
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = src[si], src[si+1], src[si+2], 255
+		dst[di+4], dst[di+5], dst[di+6], dst[di+7] = src[si+3], src[si+4], src[si+5], 255
+		dst[di+8], dst[di+9], dst[di+10], dst[di+11] = src[si+6], src[si+7], src[si+8], 255
+		dst[di+12], dst[di+13], dst[di+14], dst[di+15] = src[si+9], src[si+10], src[si+11], 255
+		di += 16
+	}
+	for ; si < n; si += 3 {
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = src[si], src[si+1], src[si+2], 255
+		di += 4
+	}
+}
+
+// simdPremulNRGBA8RowGeneric 以纯Go精确div255将非预乘NRGBA8行预乘写入dst并返回是否全不透明
+// 入参: dst 目标预乘RGBA8行, src 源非预乘NRGBA8行, count 像素数
+// 返回: bool 本行是否全不透明
+func simdPremulNRGBA8RowGeneric(dst, src []byte, count int) bool {
+	if count <= 0 {
+		return true
+	}
+	n := count * 4
+	_ = dst[n-1]
+	_ = src[n-1]
+	allOpaque := true
+	for i := 0; i < n; i += 4 {
+		a := src[i+3]
+		if a == 255 {
+			dst[i], dst[i+1], dst[i+2], dst[i+3] = src[i], src[i+1], src[i+2], 255
+			continue
+		}
+		allOpaque = false
+		if a == 0 {
+			dst[i], dst[i+1], dst[i+2], dst[i+3] = 0, 0, 0, 0
+			continue
+		}
+		a32 := uint32(a)
+		dst[i] = uint8(div255(uint32(src[i]) * a32))
+		dst[i+1] = uint8(div255(uint32(src[i+1]) * a32))
+		dst[i+2] = uint8(div255(uint32(src[i+2]) * a32))
+		dst[i+3] = a
+	}
+	return allOpaque
+}
+
+// simdBoxBlurVStepGeneric 以纯Go执行单行垂直盒式模糊32-bit定点除写并融合更新行累加器
+// 入参: dst 输出行, addRow 入窗行, subRow 出窗行, acc 32-bit累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurVStepGeneric(dst, addRow, subRow []byte, acc []uint32, half, mul32 uint32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = addRow[n-1]
+	_ = subRow[n-1]
+	_ = acc[n-1]
+	m64 := uint64(mul32)
+	for i := range n {
+		a := acc[i]
+		dst[i] = uint8((uint64(a+half) * m64) >> 32)
+		acc[i] = a + uint32(addRow[i]) - uint32(subRow[i])
+	}
+}
+
+// simdBoxBlurVWriteGeneric 以纯Go执行单行垂直盒式模糊32-bit定点除写输出
+// 入参: dst 输出行, acc 32-bit累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurVWriteGeneric(dst []byte, acc []uint32, half, mul32 uint32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = acc[n-1]
+	m64 := uint64(mul32)
+	for i := range n {
+		dst[i] = uint8((uint64(acc[i]+half) * m64) >> 32)
+	}
+}
+
+// simdBoxBlurVAccAddGeneric 以纯Go将字节行累加至32-bit垂直盒滤累加器
+// 入参: acc 累加器切片, row 待累加字节行
+func simdBoxBlurVAccAddGeneric(acc []uint32, row []byte) {
+	n := len(row)
+	if n == 0 {
+		return
+	}
+	_ = acc[n-1]
+	for i := range n {
+		acc[i] += uint32(row[i])
+	}
+}
+
+// simdBoxBlurVAccSubGeneric 以纯Go从32-bit垂直盒滤累加器减去字节行
+// 入参: acc 累加器切片, row 待减字节行
+func simdBoxBlurVAccSubGeneric(acc []uint32, row []byte) {
+	n := len(row)
+	if n == 0 {
+		return
+	}
+	_ = acc[n-1]
+	for i := range n {
+		acc[i] -= uint32(row[i])
+	}
+}
+
+// simdBoxBlurHRGBASpanGeneric 以纯Go执行RGBA8单行水平盒式模糊左/中/右段滑动更新与写出
+// 入参: dst 输出像素切片, addSrc 入窗源切片, subSrc 出窗源切片, acc 四通道累加器, count 像素数, addStep 入窗字节步长(0或4), subStep 出窗字节步长(0或4), half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurHRGBASpanGeneric(dst, addSrc, subSrc []byte, acc *[4]uint32, count, addStep, subStep int, half, mul32 uint32) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	sr, sg, sb, sa := acc[0], acc[1], acc[2], acc[3]
+	m64 := uint64(mul32)
+	ao, so, do := 0, 0, 0
+	for range count {
+		px := uint32((uint64(sr+half)*m64)>>32) | uint32((uint64(sg+half)*m64)>>32)<<8 | uint32((uint64(sb+half)*m64)>>32)<<16 | uint32((uint64(sa+half)*m64)>>32)<<24
+		binary.LittleEndian.PutUint32(dst[do:], px)
+		sr += uint32(addSrc[ao]) - uint32(subSrc[so])
+		sg += uint32(addSrc[ao+1]) - uint32(subSrc[so+1])
+		sb += uint32(addSrc[ao+2]) - uint32(subSrc[so+2])
+		sa += uint32(addSrc[ao+3]) - uint32(subSrc[so+3])
+		do += 4
+		ao += addStep
+		so += subStep
+	}
+	acc[0], acc[1], acc[2], acc[3] = sr, sg, sb, sa
+}
+
+// simdBoxBlurHAlpha4RowsGeneric 以纯Go执行4行并行Alpha8水平盒式模糊段滑动更新与写出
+// 入参: d0..d3 输出4行, a0..a3 入窗4行, s0..s3 出窗4行, sums 4行累加器, count 像素数, addMode/subMode 是否加减(0或1), half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurHAlpha4RowsGeneric(d0, d1, d2, d3, a0, a1, a2, a3, s0, s1, s2, s3 []byte, sums *[4]uint32, count, addMode, subMode int, half, mul32 uint32) {
+	if count <= 0 {
+		return
+	}
+	v0, v1, v2, v3 := sums[0], sums[1], sums[2], sums[3]
+	m64 := uint64(mul32)
+	if addMode != 0 && subMode != 0 {
+		for x := range count {
+			d0[x] = uint8((uint64(v0+half) * m64) >> 32)
+			d1[x] = uint8((uint64(v1+half) * m64) >> 32)
+			d2[x] = uint8((uint64(v2+half) * m64) >> 32)
+			d3[x] = uint8((uint64(v3+half) * m64) >> 32)
+			v0 += uint32(a0[x]) - uint32(s0[x])
+			v1 += uint32(a1[x]) - uint32(s1[x])
+			v2 += uint32(a2[x]) - uint32(s2[x])
+			v3 += uint32(a3[x]) - uint32(s3[x])
+		}
+	} else if addMode != 0 {
+		for x := range count {
+			d0[x] = uint8((uint64(v0+half) * m64) >> 32)
+			d1[x] = uint8((uint64(v1+half) * m64) >> 32)
+			d2[x] = uint8((uint64(v2+half) * m64) >> 32)
+			d3[x] = uint8((uint64(v3+half) * m64) >> 32)
+			v0 += uint32(a0[x])
+			v1 += uint32(a1[x])
+			v2 += uint32(a2[x])
+			v3 += uint32(a3[x])
+		}
+	} else {
+		for x := range count {
+			d0[x] = uint8((uint64(v0+half) * m64) >> 32)
+			d1[x] = uint8((uint64(v1+half) * m64) >> 32)
+			d2[x] = uint8((uint64(v2+half) * m64) >> 32)
+			d3[x] = uint8((uint64(v3+half) * m64) >> 32)
+			v0 -= uint32(s0[x])
+			v1 -= uint32(s1[x])
+			v2 -= uint32(s2[x])
+			v3 -= uint32(s3[x])
+		}
+	}
+	sums[0], sums[1], sums[2], sums[3] = v0, v1, v2, v3
+}
+
+// simdExtractAlphaRGBA8Generic 以纯Go 4像素展开从RGBA8行提取单通道Alpha8字节行
+// 入参: dst 目标Alpha8行, src 源RGBA8行, count 像素数
+func simdExtractAlphaRGBA8Generic(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count-1]
+	_ = src[count*4-1]
+	x := 0
+	for ; x+4 <= count; x += 4 {
+		o := x * 4
+		dst[x] = src[o+3]
+		dst[x+1] = src[o+7]
+		dst[x+2] = src[o+11]
+		dst[x+3] = src[o+15]
+	}
+	for ; x < count; x++ {
+		dst[x] = src[x*4+3]
+	}
+}
+
+// simdExtractBilinearAlphaRGBA8Generic 以纯Go执行双行亚像素双线性Alpha提取
+// 入参: dst 目标Alpha8行, r0 上源RGBA8行, r1 下源RGBA8行, count 像素数, w00/w10/w01/w11 16-bit双线性权重
+func simdExtractBilinearAlphaRGBA8Generic(dst, r0, r1 []byte, count int, w00, w10, w01, w11 uint32) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count-1]
+	_ = r0[(count+1)*4-1]
+	_ = r1[(count+1)*4-1]
+	for x := range count {
+		o := x * 4
+		dst[x] = uint8((uint32(r0[o+3])*w00 + uint32(r0[o+7])*w10 + uint32(r1[o+3])*w01 + uint32(r1[o+7])*w11 + 32768) >> 16)
+	}
+}
+
+// simdComposeShadowOverRGBA8Generic 以纯Go将阴影LUT查表结果与源RGBA8行按SrcOver精确合成
+// 入参: dst 目标RGBA8行, src 源RGBA8行, mask 模糊Alpha8行, lut 256级打包预乘查找表, count 像素数
+func simdComposeShadowOverRGBA8Generic(dst, src, mask []byte, lut *[256]uint32, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	_ = mask[count-1]
+	for x := range count {
+		o := x * 4
+		sPx := binary.LittleEndian.Uint32(src[o:])
+		sa := sPx >> 24
+		if sa == 255 {
+			binary.LittleEndian.PutUint32(dst[o:], sPx)
+			continue
+		}
+		shPx := lut[mask[x]]
+		if sa == 0 {
+			binary.LittleEndian.PutUint32(dst[o:], shPx)
+			continue
+		}
+		if shPx>>24 == 0 {
+			binary.LittleEndian.PutUint32(dst[o:], sPx)
+			continue
+		}
+		inv := 255 - sa
+		sr, sg, sb := sPx&0xFF, (sPx>>8)&0xFF, (sPx>>16)&0xFF
+		hr, hg, hb, ha := shPx&0xFF, (shPx>>8)&0xFF, (shPx>>16)&0xFF, shPx>>24
+		outR := min(255, sr+div255(hr*inv))
+		outG := min(255, sg+div255(hg*inv))
+		outB := min(255, sb+div255(hb*inv))
+		outA := min(255, sa+div255(ha*inv))
+		binary.LittleEndian.PutUint32(dst[o:], outR|outG<<8|outB<<16|outA<<24)
+	}
+}
+
+// simdColorMatrixRGBA8RowGeneric 以纯Go双精度对整行预乘RGBA8像素应用5x4色彩矩阵并写出目标行
+// 入参: dst 目标RGBA8行, src 源RGBA8行, count 像素数, km 预打包列向量矩阵, invAlpha 256级Alpha倒数表
+func simdColorMatrixRGBA8RowGeneric(dst, src []byte, count int, km *colorMatrixKernel, invAlpha *[256]float64) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	const inv255 = 1.0 / 255.0
+	zeroPx := km.zeroPx
+	for x := range count {
+		o := x * 4
+		sa := src[o+3]
+		if sa == 0 {
+			binary.LittleEndian.PutUint32(dst[o:], zeroPx)
+			continue
+		}
+		var nr, ng, nb, na float64
+		if sa == 255 {
+			sr, sg, sb := float64(src[o]), float64(src[o+1]), float64(src[o+2])
+			nr = float64(float64(km.col0s[0]*sr)+float64(km.col1s[0]*sg)) + float64(float64(km.col2s[0]*sb)+km.off1[0])
+			ng = float64(float64(km.col0s[1]*sr)+float64(km.col1s[1]*sg)) + float64(float64(km.col2s[1]*sb)+km.off1[1])
+			nb = float64(float64(km.col0s[2]*sr)+float64(km.col1s[2]*sg)) + float64(float64(km.col2s[2]*sb)+km.off1[2])
+			na = float64(float64(km.col0s[3]*sr)+float64(km.col1s[3]*sg)) + float64(float64(km.col2s[3]*sb)+km.off1[3])
+		} else {
+			invA := invAlpha[sa]
+			sr := min(float64(src[o])*invA, 1)
+			sg := min(float64(src[o+1])*invA, 1)
+			sb := min(float64(src[o+2])*invA, 1)
+			a := float64(sa) * inv255
+			nr = float64(float64(km.col0[0]*sr)+float64(km.col1[0]*sg)) + float64(float64(km.col2[0]*sb)+float64(km.col3[0]*a)) + km.col4[0]
+			ng = float64(float64(km.col0[1]*sr)+float64(km.col1[1]*sg)) + float64(float64(km.col2[1]*sb)+float64(km.col3[1]*a)) + km.col4[1]
+			nb = float64(float64(km.col0[2]*sr)+float64(km.col1[2]*sg)) + float64(float64(km.col2[2]*sb)+float64(km.col3[2]*a)) + km.col4[2]
+			na = float64(float64(km.col0[3]*sr)+float64(km.col1[3]*sg)) + float64(float64(km.col2[3]*sb)+float64(km.col3[3]*a)) + km.col4[3]
+		}
+		if !(na > 0) {
+			binary.LittleEndian.PutUint32(dst[o:], 0)
+			continue
+		}
+		if na > 1 {
+			na = 1
+		}
+		nr = clampUnit64(nr) * na
+		ng = clampUnit64(ng) * na
+		nb = clampUnit64(nb) * na
+		outR := uint32(uint8(float64(nr*255.0) + 0.5))
+		outG := uint32(uint8(float64(ng*255.0) + 0.5))
+		outB := uint32(uint8(float64(nb*255.0) + 0.5))
+		outA := uint32(uint8(float64(na*255.0) + 0.5))
+		binary.LittleEndian.PutUint32(dst[o:], outR|outG<<8|outB<<16|outA<<24)
+	}
+}
+
+// simdWriteVertFixedGray8RowGeneric 以纯Go执行Gray8定点垂直卷积并输出单字节灰度行
+// 入参: dRow 目标Gray8行, tapRows 水平重采样后的16位定点行列表, tapW 14位定点垂直权重, nTaps 垂直tap数, outW 输出宽度
+func simdWriteVertFixedGray8RowGeneric(dRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps, outW int) {
+	if outW <= 0 || nTaps <= 0 {
+		return
+	}
+	_ = dRow[outW-1]
+	if nTaps == 1 {
+		r0 := tapRows[0][:outW]
+		w0 := tapW[0]
+		for xi := range outW {
+			dRow[xi] = uint8((uint32(r0[xi][0])*w0 + fixedVertHalf) >> fixedVertShift)
+		}
+		return
+	}
+	if nTaps == 2 {
+		r0 := tapRows[0][:outW]
+		r1 := tapRows[1][:outW]
+		w0, w1 := tapW[0], tapW[1]
+		for xi := range outW {
+			dRow[xi] = uint8((uint32(r0[xi][0])*w0 + uint32(r1[xi][0])*w1 + fixedVertHalf) >> fixedVertShift)
+		}
+		return
+	}
+	for xi := range outW {
+		acc := uint32(fixedVertHalf)
+		for k := range nTaps {
+			acc += uint32(tapRows[k][xi][0]) * tapW[k]
+		}
+		dRow[xi] = uint8(acc >> fixedVertShift)
+	}
+}
+
+// simdSampleAffineBilinearRGBA8Generic 以纯Go 16.16定点DDA执行旋转/斜切内区双线性RGBA8采样
+// 入参: dst 目标RGBA8起始切片, src 源像素字节切片, srcStride 源行跨度, uFix/vFix 初始16.16坐标, duFix/dvFix X步进增量, count 像素数, forceOpaque 是否强制不透明
+func simdSampleAffineBilinearRGBA8Generic(dst, src []byte, srcStride int, uFix, vFix, duFix, dvFix int64, count int, forceOpaque bool) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	do := 0
+	for range count {
+		ix0 := int(uFix >> 16)
+		iy0 := int(vFix >> 16)
+		tx := uint32((uFix >> 5) & 2047)
+		ty := uint32((vFix >> 5) & 2047)
+		uFix += duFix
+		vFix += dvFix
+		ux := 2048 - tx
+		uy := 2048 - ty
+		w00, w10, w01, w11 := ux*uy, tx*uy, ux*ty, tx*ty
+		r0 := src[iy0*srcStride+ix0*4:]
+		r1 := src[(iy0+1)*srcStride+ix0*4:]
+		r8 := (uint32(r0[0])*w00 + uint32(r0[4])*w10 + uint32(r1[0])*w01 + uint32(r1[4])*w11 + (1 << 21)) >> 22
+		g8 := (uint32(r0[1])*w00 + uint32(r0[5])*w10 + uint32(r1[1])*w01 + uint32(r1[5])*w11 + (1 << 21)) >> 22
+		b8 := (uint32(r0[2])*w00 + uint32(r0[6])*w10 + uint32(r1[2])*w01 + uint32(r1[6])*w11 + (1 << 21)) >> 22
+		a8 := uint32(255)
+		if !forceOpaque {
+			a8 = (uint32(r0[3])*w00 + uint32(r0[7])*w10 + uint32(r1[3])*w01 + uint32(r1[7])*w11 + (1 << 21)) >> 22
+		}
+		binary.LittleEndian.PutUint32(dst[do:], r8|g8<<8|b8<<16|a8<<24)
+		do += 4
+	}
+}
+
+// simdFillTwoCircleRadialGradSpanGeneric 以纯Go求解非同心双圆径向渐变SpreadPad扫描行并查表写出RGBA8像素
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 双圆渐变预计算参数, lx/ly 初始局部坐标, count 像素数
+func simdFillTwoCircleRadialGradSpanGeneric(dst []byte, lut *[1024]uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	px, py := lx-p.c0x, ly-p.c0y
+	dx, dy, r0, dr, r0Sq, a := p.dx, p.dy, p.r0, p.dr, p.r0Sq, p.a
+	r0dr := r0 * dr
+	fourA := 4 * a
+	twoA := 2 * a
+	m0, m3 := p.m0, p.m3
+	extStart := p.extStart != 0
+	extEnd := p.extEnd != 0
+	var missPx uint32
+	if p.hasBg != 0 {
+		missPx = p.bgPx
+	}
+	off := 0
+	for range count {
+		b := -2 * (px*dx + py*dy + r0dr)
+		c := px*px + py*py - r0Sq
+		px += m0
+		py += m3
+		disc := b*b - fourA*c
+		if disc < 0 {
+			binary.LittleEndian.PutUint32(dst[off:], missPx)
+			off += 4
+			continue
+		}
+		q := -0.5 * (b + math.Copysign(math.Sqrt(disc), b))
+		t0, t1 := math.NaN(), math.NaN()
+		if q == 0 {
+			t0 = -b / twoA
+		} else {
+			t0, t1 = q/a, c/q
+		}
+		best := math.Inf(-1)
+		if t0-t0 == 0 && r0+t0*dr >= -1e-9 && (t0 >= 0 || extStart) && (t0 <= 1 || extEnd) {
+			best = t0
+		}
+		if t1-t1 == 0 && r0+t1*dr >= -1e-9 && (t1 >= 0 || extStart) && (t1 <= 1 || extEnd) && t1 > best {
+			best = t1
+		}
+		if best > math.Inf(-1) {
+			idx := 0
+			if best >= 1 {
+				idx = 1023
+			} else if best > 0 {
+				idx = min(int(best*1023.0+0.5), 1023)
+			}
+			binary.LittleEndian.PutUint32(dst[off:], lut[idx])
+		} else {
+			binary.LittleEndian.PutUint32(dst[off:], missPx)
+		}
 		off += 4
 	}
 }

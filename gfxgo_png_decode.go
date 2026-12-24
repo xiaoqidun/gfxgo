@@ -19,28 +19,48 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"image"
 	"io"
 	"math"
+	"sync"
 )
 
-// RFC 2083 PNG色彩类型常量
+// RFC 2083 PNG色彩类型与行解码池上限常量
 const (
 	pngDecColorGray      = 0
 	pngDecColorRGB       = 2
 	pngDecColorIndexed   = 3
 	pngDecColorGrayAlpha = 4
 	pngDecColorRGBA      = 6
+	pngDecRowBufMaxCap   = 512 << 10
 )
 
-// PNG签名魔数、解码错误与Adam7交错参数表
+// PNG签名魔数、解码错误、行解码复用池与Adam7交错参数表
 var (
-	pngDecSignature = [8]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
-	errPNGCorrupt   = errors.New("gfxgo: invalid png data")
-	pngAdam7StartX  = [7]int{0, 4, 0, 2, 0, 1, 0}
-	pngAdam7StartY  = [7]int{0, 0, 4, 0, 2, 0, 1}
-	pngAdam7StepX   = [7]int{8, 8, 4, 4, 2, 2, 1}
-	pngAdam7StepY   = [7]int{8, 8, 8, 4, 4, 2, 2}
+	pngDecSignature  = [8]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
+	errPNGCorrupt    = errors.New("gfxgo: invalid png data")
+	pngAdam7StartX   = [7]int{0, 4, 0, 2, 0, 1, 0}
+	pngAdam7StartY   = [7]int{0, 0, 4, 0, 2, 0, 1}
+	pngAdam7StepX    = [7]int{8, 8, 4, 4, 2, 2, 1}
+	pngAdam7StepY    = [7]int{8, 8, 8, 4, 4, 2, 2}
+	pngDecRowBufPool sync.Pool
 )
+
+// NRGBAImage 保存非预乘8-bit NRGBA像素缓冲与不透明元数据，池化分配后须调用Release归还底层缓冲
+type NRGBAImage struct {
+	Width   int
+	Height  int
+	Stride  int
+	Opaque  bool
+	Data    []byte
+	pooled  *pooledBuf
+	poolGen uint64
+}
+
+// pngDecRowBuf 封装池化PNG行逆滤波双行工作切片，供sync.Pool零逃逸复用
+type pngDecRowBuf struct {
+	buf []byte
+}
 
 // pngDecChunkSpan 记录单个IDAT块载荷在输入切片中的起止区间
 type pngDecChunkSpan struct {
@@ -76,6 +96,87 @@ type pngDecHeader struct {
 	idatSpans  []pngDecChunkSpan
 	idatInline [8]pngDecChunkSpan
 	idatBytes  uint64
+}
+
+// Release 幂等归还由池借用的NRGBA像素底层缓冲，普通NRGBAImage调用为空操作
+func (n *NRGBAImage) Release() {
+	if n == nil || n.pooled == nil {
+		return
+	}
+	h := n.pooled
+	gen := n.poolGen
+	n.pooled = nil
+	n.poolGen = 0
+	n.Data = nil
+	n.Width = 0
+	n.Height = 0
+	n.Stride = 0
+	n.Opaque = false
+	globalSurfacePool.put(h, gen)
+}
+
+// AsNRGBA 零拷贝返回标准库*image.NRGBA视图
+// 返回: *image.NRGBA 共享像素视图
+func (n *NRGBAImage) AsNRGBA() *image.NRGBA {
+	if n == nil || n.Width <= 0 || n.Height <= 0 || n.Stride < n.Width*4 || len(n.Data) < (n.Height-1)*n.Stride+n.Width*4 {
+		return nil
+	}
+	return &image.NRGBA{Pix: n.Data, Stride: n.Stride, Rect: image.Rect(0, 0, n.Width, n.Height)}
+}
+
+// DecodePNGToNRGBA 高速解码RFC 2083 PNG字节流为非预乘*image.NRGBA（无损保留透明通道）
+// 入参: data PNG原始字节切片
+// 返回: *image.NRGBA 非预乘图像, error 解码错误
+func DecodePNGToNRGBA(data []byte) (*image.NRGBA, error) {
+	return DecodePNGToNRGBAContext(context.Background(), data)
+}
+
+// DecodePNGToNRGBAContext 高速解码RFC 2083 PNG字节流为非预乘*image.NRGBA并响应Context取消
+// 入参: ctx 取消Context, data PNG原始字节切片
+// 返回: *image.NRGBA 非预乘图像, error 解码或取消错误
+func DecodePNGToNRGBAContext(ctx context.Context, data []byte) (*image.NRGBA, error) {
+	img, err := decodePNGToNRGBAInternal(ctx, data, false)
+	if err != nil {
+		return nil, err
+	}
+	return img.AsNRGBA(), nil
+}
+
+// DecodePNGToNRGBAPooled 高速解码RFC 2083 PNG字节流并直出可归还池化的非预乘NRGBAImage
+// 入参: data PNG原始字节切片
+// 返回: *NRGBAImage 池化非预乘图像, error 解码错误
+func DecodePNGToNRGBAPooled(data []byte) (*NRGBAImage, error) {
+	return DecodePNGToNRGBAPooledContext(context.Background(), data)
+}
+
+// DecodePNGToNRGBAPooledContext 高速解码RFC 2083 PNG字节流并直出可归还池化的非预乘NRGBAImage，使用完毕须调用Release归还
+// 入参: ctx 取消Context, data PNG原始字节切片
+// 返回: *NRGBAImage 池化非预乘图像, error 解码或取消错误
+func DecodePNGToNRGBAPooledContext(ctx context.Context, data []byte) (*NRGBAImage, error) {
+	return decodePNGToNRGBAInternal(ctx, data, true)
+}
+
+// acquirePNGDecRowBuf 从对象池借用至少n字节的行逆滤波工作缓冲
+// 入参: n 所需字节数
+// 返回: *pngDecRowBuf 池化工作缓冲指针
+func acquirePNGDecRowBuf(n int) *pngDecRowBuf {
+	if v := pngDecRowBufPool.Get(); v != nil {
+		rb := v.(*pngDecRowBuf)
+		if cap(rb.buf) >= n {
+			rb.buf = rb.buf[:n]
+			return rb
+		}
+	}
+	return &pngDecRowBuf{buf: make([]byte, n)}
+}
+
+// releasePNGDecRowBuf 将常规容量的行逆滤波工作缓冲归还对象池
+// 入参: rb 待归还缓冲指针
+func releasePNGDecRowBuf(rb *pngDecRowBuf) {
+	if rb == nil || cap(rb.buf) == 0 || cap(rb.buf) > pngDecRowBufMaxCap {
+		return
+	}
+	pngDecRowBufPool.Put(rb)
 }
 
 // DecodePNGToSurface 高速解码RFC 2083 PNG字节流并直出对应像素格式Surface
@@ -174,7 +275,9 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 	opaque := true
 	if hdr.interlace == 0 {
 		rowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
-		buf := make([]byte, (rowBytes+1)*2)
+		rb := acquirePNGDecRowBuf((rowBytes + 1) * 2)
+		defer releasePNGDecRowBuf(rb)
+		buf := rb.buf
 		curBuf := buf[:rowBytes+1]
 		prevBuf := buf[rowBytes+1:]
 		for y := range hdr.height {
@@ -216,7 +319,9 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 		}
 	} else {
 		maxRowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
-		buf := make([]byte, (maxRowBytes+1)*2)
+		rb := acquirePNGDecRowBuf((maxRowBytes + 1) * 2)
+		defer releasePNGDecRowBuf(rb)
+		buf := rb.buf
 		for pass := range 7 {
 			pw := (hdr.width - pngAdam7StartX[pass] + pngAdam7StepX[pass] - 1) / pngAdam7StepX[pass]
 			ph := (hdr.height - pngAdam7StartY[pass] + pngAdam7StepY[pass] - 1) / pngAdam7StepY[pass]
@@ -274,6 +379,162 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 	}
 	surf.Opaque = opaque
 	return surf, nil
+}
+
+// decodePNGToNRGBAInternal 执行PNG块解析、自研zlib流解压、SIMD逆滤波并直写普通或池化非预乘NRGBA8缓冲
+// 入参: ctx 取消Context, data PNG原始字节切片, pooled 是否使用分档缓冲池分配
+// 返回: *NRGBAImage 非预乘图像, error 解码或取消错误
+func decodePNGToNRGBAInternal(ctx context.Context, data []byte, pooled bool) (*NRGBAImage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var hdr pngDecHeader
+	if err := parsePNGChunks(data, &hdr); err != nil {
+		return nil, err
+	}
+	if !pngValidateDecodedBounds(&hdr) {
+		return nil, errPNGCorrupt
+	}
+	stride, total, err := surfaceByteLayout(hdr.width, hdr.height, PixelRGBA8Premul)
+	if err != nil {
+		return nil, err
+	}
+	var out *NRGBAImage
+	if pooled {
+		buf, pb, gen := globalSurfacePool.get(total)
+		out = &NRGBAImage{Width: hdr.width, Height: hdr.height, Stride: stride, Data: buf, pooled: pb, poolGen: gen}
+	} else {
+		out = &NRGBAImage{Width: hdr.width, Height: hdr.height, Stride: stride, Data: make([]byte, total)}
+	}
+	var palNRGBA [256]uint32
+	palOpaque := true
+	if hdr.colorType == pngDecColorIndexed {
+		for i := range hdr.palLen {
+			a := byte(255)
+			if hdr.hasTRNS && i < hdr.trnsAlphaN {
+				a = hdr.trnsAlpha[i]
+			}
+			if a < 255 {
+				palOpaque = false
+			}
+			r, g, b := hdr.palRGB[i][0], hdr.palRGB[i][1], hdr.palRGB[i][2]
+			palNRGBA[i] = uint32(r) | uint32(g)<<8 | uint32(b)<<16 | uint32(a)<<24
+		}
+	}
+	ir := pngIDATReader{data: data, spans: hdr.idatSpans}
+	zr, err := AcquireZlibReader(&ir)
+	if err != nil {
+		out.Release()
+		return nil, err
+	}
+	defer ReleaseZlibReader(zr)
+	bpp := pngBytesPerPixel(hdr.colorType, hdr.bitDepth)
+	opaque := true
+	if hdr.interlace == 0 {
+		rowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
+		rb := acquirePNGDecRowBuf((rowBytes + 1) * 2)
+		defer releasePNGDecRowBuf(rb)
+		buf := rb.buf
+		curBuf := buf[:rowBytes+1]
+		prevBuf := buf[rowBytes+1:]
+		for y := range hdr.height {
+			if y&31 == 0 {
+				if cerr := ctx.Err(); cerr != nil {
+					out.Release()
+					return nil, cerr
+				}
+			}
+			if _, rerr := io.ReadFull(zr, curBuf); rerr != nil {
+				out.Release()
+				return nil, errPNGCorrupt
+			}
+			ft := curBuf[0]
+			if ft > 4 {
+				out.Release()
+				return nil, errPNGCorrupt
+			}
+			curRow := curBuf[1:]
+			if y == 0 {
+				UnfilterPNGRow(ft, curRow, nil, bpp)
+			} else {
+				UnfilterPNGRow(ft, curRow, prevBuf[1:], bpp)
+			}
+			dstRow := out.Data[y*out.Stride:]
+			rowOpaque, derr := decodePNGScanlineToNRGBA8(dstRow, curRow, hdr.width, 0, 1, &hdr, &palNRGBA, palOpaque)
+			if derr != nil {
+				out.Release()
+				return nil, derr
+			}
+			if !rowOpaque {
+				opaque = false
+			}
+			curBuf, prevBuf = prevBuf, curBuf
+		}
+	} else {
+		maxRowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
+		rb := acquirePNGDecRowBuf((maxRowBytes + 1) * 2)
+		defer releasePNGDecRowBuf(rb)
+		buf := rb.buf
+		for pass := range 7 {
+			pw := (hdr.width - pngAdam7StartX[pass] + pngAdam7StepX[pass] - 1) / pngAdam7StepX[pass]
+			ph := (hdr.height - pngAdam7StartY[pass] + pngAdam7StepY[pass] - 1) / pngAdam7StepY[pass]
+			if pw <= 0 || ph <= 0 {
+				continue
+			}
+			rowBytes := pngScanlineBytes(pw, hdr.colorType, hdr.bitDepth)
+			curBuf := buf[:rowBytes+1]
+			prevBuf := buf[maxRowBytes+1 : maxRowBytes+1+rowBytes+1]
+			stepX := pngAdam7StepX[pass]
+			startX := pngAdam7StartX[pass]
+			stepY := pngAdam7StepY[pass]
+			startY := pngAdam7StartY[pass]
+			for py := range ph {
+				if py&31 == 0 {
+					if cerr := ctx.Err(); cerr != nil {
+						out.Release()
+						return nil, cerr
+					}
+				}
+				if _, rerr := io.ReadFull(zr, curBuf); rerr != nil {
+					out.Release()
+					return nil, errPNGCorrupt
+				}
+				ft := curBuf[0]
+				if ft > 4 {
+					out.Release()
+					return nil, errPNGCorrupt
+				}
+				curRow := curBuf[1:]
+				if py == 0 {
+					UnfilterPNGRow(ft, curRow, nil, bpp)
+				} else {
+					UnfilterPNGRow(ft, curRow, prevBuf[1:], bpp)
+				}
+				dy := startY + py*stepY
+				dstRow := out.Data[dy*out.Stride:]
+				rowOpaque, derr := decodePNGScanlineToNRGBA8(dstRow, curRow, pw, startX, stepX, &hdr, &palNRGBA, palOpaque)
+				if derr != nil {
+					out.Release()
+					return nil, derr
+				}
+				if !rowOpaque {
+					opaque = false
+				}
+				curBuf, prevBuf = prevBuf, curBuf
+			}
+		}
+	}
+	var drain [1]byte
+	n, derr := zr.Read(drain[:])
+	if n != 0 || (derr != nil && derr != io.EOF) {
+		out.Release()
+		return nil, errPNGCorrupt
+	}
+	out.Opaque = opaque
+	return out, nil
 }
 
 // parsePNGChunks 校验PNG魔数、IHDR、PLTE、tRNS、IDAT、IEND结构与关键块CRC-32校验和
@@ -509,9 +770,8 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 	switch ct {
 	case pngDecColorRGBA:
 		if bd == 8 {
-			if stepX == 1 && simdRGBAAllOpaque(srcRow[:w*4]) {
-				copy(dstRow[do:do+w*4], srcRow[:w*4])
-				return true, nil
+			if stepX == 1 {
+				return simdPremulNRGBA8Row(dstRow[do:], srcRow, w), nil
 			}
 			allOpaque := true
 			so := 0
@@ -576,20 +836,11 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 	case pngDecColorRGB:
 		if bd == 8 {
 			if !hdr.hasTRNS {
-				so := 0
 				if stepX == 1 {
-					_ = dstRow[do+w*4-1]
-					_ = srcRow[w*3-1]
-					for range w {
-						dstRow[do] = srcRow[so]
-						dstRow[do+1] = srcRow[so+1]
-						dstRow[do+2] = srcRow[so+2]
-						dstRow[do+3] = 255
-						so += 3
-						do += 4
-					}
+					simdUnpackRGB24ToRGBA8(dstRow[do:], srcRow, w)
 					return true, nil
 				}
+				so := 0
 				for range w {
 					dstRow[do] = srcRow[so]
 					dstRow[do+1] = srcRow[so+1]
@@ -811,6 +1062,260 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 				dstRow[do+2] = v
 				dstRow[do+3] = a
 			}
+			do += stepB
+		}
+		return allOpaque, nil
+	}
+	return true, nil
+}
+
+// decodePNGScanlineToNRGBA8 将单行逆滤波后的PNG扫描线按任意色彩类型与位深精准解码为非预乘NRGBA8行
+// 入参: dstRow 目标NRGBA8行起始切片, srcRow 逆滤波源行, w 像素数, startX 起始目标像素X, stepX 目标像素步进, hdr PNG头, palNRGBA 非预乘调色板表, palOpaque 调色板是否全不透明
+// 返回: bool 本行是否全不透明, error 越界索引等解码错误
+func decodePNGScanlineToNRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *pngDecHeader, palNRGBA *[256]uint32, palOpaque bool) (bool, error) {
+	ct, bd := hdr.colorType, hdr.bitDepth
+	stepB := stepX * 4
+	do := startX * 4
+	switch ct {
+	case pngDecColorRGBA:
+		if bd == 8 {
+			if stepX == 1 {
+				copy(dstRow[do:do+w*4], srcRow[:w*4])
+				return simdRGBAAllOpaque(srcRow[:w*4]), nil
+			}
+			allOpaque := true
+			so := 0
+			for range w {
+				r, g, b, a := srcRow[so], srcRow[so+1], srcRow[so+2], srcRow[so+3]
+				so += 4
+				if a != 255 {
+					allOpaque = false
+				}
+				dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = r, g, b, a
+				do += stepB
+			}
+			return allOpaque, nil
+		}
+		allOpaque := true
+		so := 0
+		for range w {
+			r16 := uint32(binary.BigEndian.Uint16(srcRow[so:]))
+			g16 := uint32(binary.BigEndian.Uint16(srcRow[so+2:]))
+			b16 := uint32(binary.BigEndian.Uint16(srcRow[so+4:]))
+			a16 := uint32(binary.BigEndian.Uint16(srcRow[so+6:]))
+			so += 8
+			a8 := byte((a16*255 + 32768) / 65535)
+			if a8 != 255 {
+				allOpaque = false
+			}
+			dstRow[do] = byte((r16*255 + 32768) / 65535)
+			dstRow[do+1] = byte((g16*255 + 32768) / 65535)
+			dstRow[do+2] = byte((b16*255 + 32768) / 65535)
+			dstRow[do+3] = a8
+			do += stepB
+		}
+		return allOpaque, nil
+	case pngDecColorRGB:
+		if bd == 8 {
+			if !hdr.hasTRNS {
+				if stepX == 1 {
+					simdUnpackRGB24ToRGBA8(dstRow[do:], srcRow, w)
+					return true, nil
+				}
+				so := 0
+				for range w {
+					dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = srcRow[so], srcRow[so+1], srcRow[so+2], 255
+					so += 3
+					do += stepB
+				}
+				return true, nil
+			}
+			allOpaque := true
+			so := 0
+			for range w {
+				r, g, b := srcRow[so], srcRow[so+1], srcRow[so+2]
+				so += 3
+				a := byte(255)
+				if uint16(r) == hdr.trnsR && uint16(g) == hdr.trnsG && uint16(b) == hdr.trnsB {
+					allOpaque = false
+					a = 0
+				}
+				dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = r, g, b, a
+				do += stepB
+			}
+			return allOpaque, nil
+		}
+		allOpaque := true
+		so := 0
+		for range w {
+			r16 := binary.BigEndian.Uint16(srcRow[so:])
+			g16 := binary.BigEndian.Uint16(srcRow[so+2:])
+			b16 := binary.BigEndian.Uint16(srcRow[so+4:])
+			so += 6
+			a := byte(255)
+			if hdr.hasTRNS && r16 == hdr.trnsR && g16 == hdr.trnsG && b16 == hdr.trnsB {
+				allOpaque = false
+				a = 0
+			}
+			dstRow[do] = byte((uint32(r16)*255 + 32768) / 65535)
+			dstRow[do+1] = byte((uint32(g16)*255 + 32768) / 65535)
+			dstRow[do+2] = byte((uint32(b16)*255 + 32768) / 65535)
+			dstRow[do+3] = a
+			do += stepB
+		}
+		return allOpaque, nil
+	case pngDecColorIndexed:
+		palLen := hdr.palLen
+		switch bd {
+		case 8:
+			if palLen == 256 {
+				for x := range w {
+					binary.LittleEndian.PutUint32(dstRow[do:], palNRGBA[srcRow[x]])
+					do += stepB
+				}
+			} else {
+				for x := range w {
+					idx := srcRow[x]
+					if int(idx) >= palLen {
+						return false, errPNGCorrupt
+					}
+					binary.LittleEndian.PutUint32(dstRow[do:], palNRGBA[idx])
+					do += stepB
+				}
+			}
+		case 4:
+			for x := range w {
+				b := srcRow[x>>1]
+				var idx byte
+				if x&1 == 0 {
+					idx = b >> 4
+				} else {
+					idx = b & 0x0F
+				}
+				if int(idx) >= palLen {
+					return false, errPNGCorrupt
+				}
+				binary.LittleEndian.PutUint32(dstRow[do:], palNRGBA[idx])
+				do += stepB
+			}
+		case 2:
+			for x := range w {
+				idx := (srcRow[x>>2] >> uint(6-(x&3)*2)) & 0x03
+				if int(idx) >= palLen {
+					return false, errPNGCorrupt
+				}
+				binary.LittleEndian.PutUint32(dstRow[do:], palNRGBA[idx])
+				do += stepB
+			}
+		case 1:
+			for x := range w {
+				idx := (srcRow[x>>3] >> uint(7-(x&7))) & 0x01
+				if int(idx) >= palLen {
+					return false, errPNGCorrupt
+				}
+				binary.LittleEndian.PutUint32(dstRow[do:], palNRGBA[idx])
+				do += stepB
+			}
+		}
+		return palOpaque, nil
+	case pngDecColorGray:
+		allOpaque := true
+		switch bd {
+		case 8:
+			for x := range w {
+				v := srcRow[x]
+				a := uint32(0xFF000000)
+				if hdr.hasTRNS && uint16(v) == hdr.trnsGray {
+					allOpaque = false
+					a = 0
+				}
+				binary.LittleEndian.PutUint32(dstRow[do:], uint32(v)|uint32(v)<<8|uint32(v)<<16|a)
+				do += stepB
+			}
+		case 16:
+			so := 0
+			for range w {
+				v16 := binary.BigEndian.Uint16(srcRow[so:])
+				so += 2
+				a := uint32(0xFF000000)
+				if hdr.hasTRNS && v16 == hdr.trnsGray {
+					allOpaque = false
+					a = 0
+				}
+				v := (uint32(v16)*255 + 32768) / 65535
+				binary.LittleEndian.PutUint32(dstRow[do:], v|v<<8|v<<16|a)
+				do += stepB
+			}
+		case 4:
+			for x := range w {
+				b := srcRow[x>>1]
+				var raw byte
+				if x&1 == 0 {
+					raw = b >> 4
+				} else {
+					raw = b & 0x0F
+				}
+				a := uint32(0xFF000000)
+				if hdr.hasTRNS && uint16(raw) == hdr.trnsGray {
+					allOpaque = false
+					a = 0
+				}
+				v := uint32(raw * 17)
+				binary.LittleEndian.PutUint32(dstRow[do:], v|v<<8|v<<16|a)
+				do += stepB
+			}
+		case 2:
+			for x := range w {
+				raw := (srcRow[x>>2] >> uint(6-(x&3)*2)) & 0x03
+				a := uint32(0xFF000000)
+				if hdr.hasTRNS && uint16(raw) == hdr.trnsGray {
+					allOpaque = false
+					a = 0
+				}
+				v := uint32(raw * 85)
+				binary.LittleEndian.PutUint32(dstRow[do:], v|v<<8|v<<16|a)
+				do += stepB
+			}
+		case 1:
+			for x := range w {
+				raw := (srcRow[x>>3] >> uint(7-(x&7))) & 0x01
+				a := uint32(0xFF000000)
+				if hdr.hasTRNS && uint16(raw) == hdr.trnsGray {
+					allOpaque = false
+					a = 0
+				}
+				v := uint32(0)
+				if raw != 0 {
+					v = 0x00FFFFFF
+				}
+				binary.LittleEndian.PutUint32(dstRow[do:], v|a)
+				do += stepB
+			}
+		}
+		return allOpaque, nil
+	case pngDecColorGrayAlpha:
+		allOpaque := true
+		so := 0
+		for range w {
+			if bd == 16 {
+				g16 := uint32(binary.BigEndian.Uint16(srcRow[so:]))
+				a16 := uint32(binary.BigEndian.Uint16(srcRow[so+2:]))
+				so += 4
+				v := byte((g16*255 + 32768) / 65535)
+				a := byte((a16*255 + 32768) / 65535)
+				if a != 255 {
+					allOpaque = false
+				}
+				dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = v, v, v, a
+				do += stepB
+				continue
+			}
+			g, a := srcRow[so], srcRow[so+1]
+			so += 2
+			if a != 255 {
+				allOpaque = false
+			}
+			dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = g, g, g, a
 			do += stepB
 		}
 		return allOpaque, nil

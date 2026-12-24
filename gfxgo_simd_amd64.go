@@ -166,10 +166,10 @@ func blendPremulBg16x16AVX2(dst, src *byte, stride int, bgRGB uint32, white uint
 //go:noescape
 func blendNRGBABg16x16AVX2(dst, src *byte, stride int, bgRGB uint32, hasBg uint32)
 
-// blendRowModeAVX2 使用AVX2内核对合法预乘RGBA8像素行执行Multiply/Screen/Darken/Lighten合成，遇超亮像素提前返回已处理像素数
+// blendRowModeAVX2 使用AVX2内核对预乘RGBA8像素行执行支持opByte的12种高频混合模式合成，遇超亮像素提前返回已处理像素数
 //
 //go:noescape
-func blendRowModeAVX2(dst, src *byte, count int, mode uint32) int
+func blendRowModeAVX2(dst, src *byte, count int, opByte, mode uint32) int
 
 // fillLinearGradSpanOpaqueAVX2 使用AVX2 VPGATHERDD按8像素步进填充不透明线性渐变Span
 //
@@ -255,6 +255,91 @@ func writeAlphaMaskMulAVX2(dst, prev *byte, n int, cov uint32)
 //
 //go:noescape
 func fillRadialGradSpanOpaqueAVX2(dst *byte, lut *uint32, rx, ry, m0, m3, scale, r1Sq float64, count int)
+
+// jpegMCU420YCCKToCMYKAVX2 使用AVX2内核将16x16 4:2:0:4 YCCK MCU零拷贝直出标准CMYK像素块
+//
+//go:noescape
+func jpegMCU420YCCKToCMYKAVX2(dst *byte, stride int, yBlk, cbBlk, crBlk, kBlk *uint8)
+
+// unpackRGB24ToRGBA8AVX2 使用AVX2 VPSHUFB内核将RGB24扫描线批量展开为不透明RGBA8行
+//
+//go:noescape
+func unpackRGB24ToRGBA8AVX2(dst, src *byte, count int)
+
+// premulNRGBA8RowAVX2 使用AVX2精确div255内核将非预乘NRGBA8行批量预乘并返回是否全不透明
+//
+//go:noescape
+func premulNRGBA8RowAVX2(dst, src *byte, count int) bool
+
+// boxBlurVStepAVX2 使用AVX2 VPMULUDQ内核执行8字节步进垂直盒滤除写与累加器融合更新
+//
+//go:noescape
+func boxBlurVStepAVX2(dst, addRow, subRow *byte, acc *uint32, n int, half, mul32 uint32)
+
+// boxBlurVWriteAVX2 使用AVX2 VPMULUDQ内核执行8字节步进垂直盒滤除写输出
+//
+//go:noescape
+func boxBlurVWriteAVX2(dst *byte, acc *uint32, n int, half, mul32 uint32)
+
+// boxBlurVAccAddAVX2 使用AVX2 VPMOVZXBD内核将字节行批量累加至32-bit累加器
+//
+//go:noescape
+func boxBlurVAccAddAVX2(acc *uint32, row *byte, n int)
+
+// boxBlurVAccSubAVX2 使用AVX2 VPMOVZXBD内核从32-bit累加器批量减去字节行
+//
+//go:noescape
+func boxBlurVAccSubAVX2(acc *uint32, row *byte, n int)
+
+// boxBlurHRGBASpanAVX2 使用SSE/AVX2 4通道并行VPMULUDQ内核执行RGBA8水平盒滤单段滑窗
+//
+//go:noescape
+func boxBlurHRGBASpanAVX2(dst, addSrc, subSrc *byte, acc *[4]uint32, count, addStep, subStep int, half, mul32 uint32)
+
+// boxBlurHAlpha4RowsAVX2 使用AVX2 4路并行VPMULUDQ内核执行4行Alpha8水平盒滤单段滑窗
+//
+//go:noescape
+func boxBlurHAlpha4RowsAVX2(args *boxBlurHAlpha4Args)
+
+// extractAlphaRGBA8AVX2 使用AVX2 16像素步进内核提取RGBA8行Alpha通道
+//
+//go:noescape
+func extractAlphaRGBA8AVX2(dst, src *byte, count int)
+
+// extractBilinearAlphaRGBA8AVX2 使用AVX2 8像素步进VPSRLD/VPMULLD内核执行双行双线性Alpha提取
+//
+//go:noescape
+func extractBilinearAlphaRGBA8AVX2(dst, r0, r1 *byte, count int, w00, w10, w01, w11 uint32)
+
+// composeShadowOverRGBA8AVX2 使用AVX2 VPGATHERDD与精确div255内核执行阴影与源图SrcOver合成
+//
+//go:noescape
+func composeShadowOverRGBA8AVX2(dst, src, mask *byte, lut *uint32, count int)
+
+// colorMatrixRGBA8RowAVX2 使用AVX2 4路双精度VMULPD/VADDPD内核逐像素执行无损5x4色彩矩阵变换
+//
+//go:noescape
+func colorMatrixRGBA8RowAVX2(dst, src *byte, count int, km *colorMatrixKernel, invAlpha *float64)
+
+// writeVertFixedGray8Row2AVX2 使用AVX2内核执行2-tap Gray8定点垂直卷积输出
+//
+//go:noescape
+func writeVertFixedGray8Row2AVX2(dst *byte, r0, r1 *[4]uint16, w0, w1 uint32, count int)
+
+// writeVertFixedGray8RowNAVX2 使用AVX2内核执行多tap Gray8定点垂直卷积输出
+//
+//go:noescape
+func writeVertFixedGray8RowNAVX2(dst *byte, rows **[4]uint16, tapW *uint32, nTaps, count int)
+
+// sampleAffineBilinearRGBA8AVX2 使用AVX2 2像素8通道内核执行16.16定点仿射双线性RGBA8采样
+//
+//go:noescape
+func sampleAffineBilinearRGBA8AVX2(dst, src *byte, srcStride int, uFix, vFix, duFix, dvFix int64, count int, forceOpaque uint32)
+
+// fillTwoCircleRadialGradSpanAVX2 使用AVX2 4路双精度VSQRTPD内核填充双圆径向渐变SpreadPad扫描行
+//
+//go:noescape
+func fillTwoCircleRadialGradSpanAVX2(dst *byte, lut *uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int)
 
 // simdAdler32Update 优先通过AVX2内核增量更新Adler-32校验和并自动处理不足32字节尾段
 // 入参: adler 当前校验和, p 待累加字节切片
@@ -756,13 +841,14 @@ func simdBlendNRGBABg16x16(dst, src []byte, stride int, bgRGB uint32, hasBg bool
 	blendNRGBABg16x16AVX2(&dst[0], &src[0], stride, bgRGB, bgFlag)
 }
 
-// simdBlendRowMode 优先通过AVX2内核对RGBA8预乘行执行Multiply/Screen/Darken/Lighten合成，遇超亮像素自动分段回退精确标量
-// 入参: dst 目标行, src 源行, count 像素数, mode 混合模式
-func simdBlendRowMode(dst, src []byte, count int, mode BlendMode) {
-	if count <= 0 {
+// simdBlendRowMode 优先通过AVX2内核对RGBA8预乘行执行支持opByte的12种高频混合模式合成，遇超亮像素自动分段回退精确标量
+// 入参: dst 目标行, src 源行, count 像素数, opByte 透明度缩放[1..255], mode 混合模式
+func simdBlendRowMode(dst, src []byte, count int, opByte uint32, mode BlendMode) {
+	if count <= 0 || opByte == 0 {
 		return
 	}
 	var m uint32
+	step := 8
 	switch mode {
 	case BlendMultiply:
 		m = 0
@@ -772,27 +858,50 @@ func simdBlendRowMode(dst, src []byte, count int, mode BlendMode) {
 		m = 2
 	case BlendLighten:
 		m = 3
+	case BlendOverlay:
+		m = 4
+		step = 2
+	case BlendHardLight:
+		m = 5
+		step = 2
+	case BlendDifference:
+		m = 6
+		step = 2
+	case BlendExclusion:
+		m = 7
+		step = 2
+	case BlendDstOver:
+		m = 8
+	case BlendSrcIn:
+		m = 9
+	case BlendDstIn:
+		m = 10
+	case BlendSrcAtop:
+		m = 11
+		step = 2
 	default:
+		simdBlendRowModeGeneric(dst, src, count, opByte, mode)
 		return
 	}
-	if !simdHasAVX2 || count < 8 {
-		simdBlendRowModeGeneric(dst, src, count, mode)
+	if !simdHasAVX2 || count < step {
+		simdBlendRowModeGeneric(dst, src, count, opByte, mode)
 		return
 	}
 	_ = dst[count*4-1]
 	_ = src[count*4-1]
+	mask := ^(step - 1)
 	i := 0
-	for i+8 <= count {
-		remVec := (count - i) &^ 7
-		done := blendRowModeAVX2(&dst[i*4], &src[i*4], remVec, m)
+	for i+step <= count {
+		remVec := (count - i) & mask
+		done := blendRowModeAVX2(&dst[i*4], &src[i*4], remVec, opByte, m)
 		i += done
 		if done < remVec {
-			simdBlendRowModeGeneric(dst[i*4:], src[i*4:], 8, mode)
-			i += 8
+			simdBlendRowModeGeneric(dst[i*4:], src[i*4:], step, opByte, mode)
+			i += step
 		}
 	}
 	if i < count {
-		simdBlendRowModeGeneric(dst[i*4:], src[i*4:], count-i, mode)
+		simdBlendRowModeGeneric(dst[i*4:], src[i*4:], count-i, opByte, mode)
 	}
 }
 
@@ -1075,5 +1184,351 @@ func simdFillRadialGradSpanOpaque(dst []byte, lut *[1024]uint32, rx, ry, m0, m3,
 	if vec < count {
 		fv := float64(vec)
 		simdFillRadialGradSpanOpaqueGeneric(dst[vec*4:], lut, rx+fv*m0, ry+fv*m3, m0, m3, scale, r1Sq, count-vec)
+	}
+}
+
+// simdJPEGMCU420YCCKToCMYK 优先通过AVX2内核将16x16 4:2:0:4 YCCK MCU直出标准CMYK像素块
+// 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块, kBlk 四个8x8黑版块
+func simdJPEGMCU420YCCKToCMYK(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8, kBlk *[4][64]uint8) {
+	if !simdHasAVX2 {
+		simdJPEGMCU420YCCKToCMYKGeneric(dst, stride, yBlk, cbBlk, crBlk, kBlk)
+		return
+	}
+	_ = dst[15*stride+63]
+	jpegMCU420YCCKToCMYKAVX2(&dst[0], stride, &yBlk[0][0], &cbBlk[0], &crBlk[0], &kBlk[0][0])
+}
+
+// simdUnpackRGB24ToRGBA8 优先通过AVX2内核将RGB24扫描线展开为不透明RGBA8行
+// 入参: dst 目标RGBA8切片, src 源RGB24切片, count 像素数
+func simdUnpackRGB24ToRGBA8(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 10 {
+		simdUnpackRGB24ToRGBA8Generic(dst, src, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*3-1]
+	vec := (count - 2) &^ 7
+	unpackRGB24ToRGBA8AVX2(&dst[0], &src[0], vec)
+	if vec < count {
+		simdUnpackRGB24ToRGBA8Generic(dst[vec*4:], src[vec*3:], count-vec)
+	}
+}
+
+// simdPremulNRGBA8Row 优先通过AVX2内核对非预乘NRGBA8行执行精确div255预乘并返回是否全不透明
+// 入参: dst 目标预乘RGBA8行, src 源非预乘NRGBA8行, count 像素数
+// 返回: bool 本行是否全不透明
+func simdPremulNRGBA8Row(dst, src []byte, count int) bool {
+	if count <= 0 {
+		return true
+	}
+	if !simdHasAVX2 || count < 8 {
+		return simdPremulNRGBA8RowGeneric(dst, src, count)
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	vec := count &^ 7
+	opaque := premulNRGBA8RowAVX2(&dst[0], &src[0], vec)
+	if vec < count {
+		if !simdPremulNRGBA8RowGeneric(dst[vec*4:], src[vec*4:], count-vec) {
+			opaque = false
+		}
+	}
+	return opaque
+}
+
+// simdBoxBlurVStep 优先通过AVX2内核执行垂直盒滤除写与累加器融合更新
+// 入参: dst 输出行, addRow 入窗行, subRow 出窗行, acc 累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurVStep(dst, addRow, subRow []byte, acc []uint32, half, mul32 uint32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 8 {
+		simdBoxBlurVStepGeneric(dst, addRow, subRow, acc, half, mul32)
+		return
+	}
+	_ = addRow[n-1]
+	_ = subRow[n-1]
+	_ = acc[n-1]
+	vec := n &^ 7
+	boxBlurVStepAVX2(&dst[0], &addRow[0], &subRow[0], &acc[0], vec, half, mul32)
+	if vec < n {
+		simdBoxBlurVStepGeneric(dst[vec:], addRow[vec:], subRow[vec:], acc[vec:], half, mul32)
+	}
+}
+
+// simdBoxBlurVWrite 优先通过AVX2内核执行垂直盒滤除写输出
+// 入参: dst 输出行, acc 累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurVWrite(dst []byte, acc []uint32, half, mul32 uint32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 8 {
+		simdBoxBlurVWriteGeneric(dst, acc, half, mul32)
+		return
+	}
+	_ = acc[n-1]
+	vec := n &^ 7
+	boxBlurVWriteAVX2(&dst[0], &acc[0], vec, half, mul32)
+	if vec < n {
+		simdBoxBlurVWriteGeneric(dst[vec:], acc[vec:], half, mul32)
+	}
+}
+
+// simdBoxBlurVAccAdd 优先通过AVX2内核将字节行累加至32-bit垂直盒滤累加器
+// 入参: acc 累加器, row 字节行
+func simdBoxBlurVAccAdd(acc []uint32, row []byte) {
+	n := len(row)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 8 {
+		simdBoxBlurVAccAddGeneric(acc, row)
+		return
+	}
+	_ = acc[n-1]
+	vec := n &^ 7
+	boxBlurVAccAddAVX2(&acc[0], &row[0], vec)
+	if vec < n {
+		simdBoxBlurVAccAddGeneric(acc[vec:], row[vec:])
+	}
+}
+
+// simdBoxBlurVAccSub 优先通过AVX2内核从32-bit垂直盒滤累加器减去字节行
+// 入参: acc 累加器, row 字节行
+func simdBoxBlurVAccSub(acc []uint32, row []byte) {
+	n := len(row)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 8 {
+		simdBoxBlurVAccSubGeneric(acc, row)
+		return
+	}
+	_ = acc[n-1]
+	vec := n &^ 7
+	boxBlurVAccSubAVX2(&acc[0], &row[0], vec)
+	if vec < n {
+		simdBoxBlurVAccSubGeneric(acc[vec:], row[vec:])
+	}
+}
+
+// simdBoxBlurHRGBASpan 优先通过AVX2 4通道并行内核执行RGBA8水平盒滤单段滑窗
+// 入参: dst 输出切片, addSrc 入窗切片, subSrc 出窗切片, acc 四通道累加器, count 像素数, addStep/subStep 步长, half 偏置, mul32 乘子
+func simdBoxBlurHRGBASpan(dst, addSrc, subSrc []byte, acc *[4]uint32, count, addStep, subStep int, half, mul32 uint32) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 {
+		simdBoxBlurHRGBASpanGeneric(dst, addSrc, subSrc, acc, count, addStep, subStep, half, mul32)
+		return
+	}
+	_ = dst[count*4-1]
+	if addStep > 0 {
+		_ = addSrc[(count-1)*addStep+3]
+	} else {
+		_ = addSrc[3]
+	}
+	if subStep > 0 {
+		_ = subSrc[(count-1)*subStep+3]
+	} else {
+		_ = subSrc[3]
+	}
+	boxBlurHRGBASpanAVX2(&dst[0], &addSrc[0], &subSrc[0], acc, count, addStep, subStep, half, mul32)
+}
+
+// simdBoxBlurHAlpha4Rows 优先通过AVX2 4行并行内核执行Alpha8水平盒滤滑窗
+// 入参: d0..d3 输出4行, a0..a3 入窗4行, s0..s3 出窗4行, sums 4行累加器, count 像素数, addMode/subMode 是否加减, half 偏置, mul32 乘子
+func simdBoxBlurHAlpha4Rows(d0, d1, d2, d3, a0, a1, a2, a3, s0, s1, s2, s3 []byte, sums *[4]uint32, count, addMode, subMode int, half, mul32 uint32) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 {
+		simdBoxBlurHAlpha4RowsGeneric(d0, d1, d2, d3, a0, a1, a2, a3, s0, s1, s2, s3, sums, count, addMode, subMode, half, mul32)
+		return
+	}
+	_ = d0[count-1]
+	_ = d1[count-1]
+	_ = d2[count-1]
+	_ = d3[count-1]
+	var args boxBlurHAlpha4Args
+	args.dst = [4]*byte{&d0[0], &d1[0], &d2[0], &d3[0]}
+	if addMode != 0 {
+		_ = a0[count-1]
+		_ = a1[count-1]
+		_ = a2[count-1]
+		_ = a3[count-1]
+		args.add = [4]*byte{&a0[0], &a1[0], &a2[0], &a3[0]}
+	}
+	if subMode != 0 {
+		_ = s0[count-1]
+		_ = s1[count-1]
+		_ = s2[count-1]
+		_ = s3[count-1]
+		args.sub = [4]*byte{&s0[0], &s1[0], &s2[0], &s3[0]}
+	}
+	args.sums = *sums
+	args.count = count
+	args.addStep = addMode
+	args.subStep = subMode
+	args.half = half
+	args.mul32 = mul32
+	boxBlurHAlpha4RowsAVX2(&args)
+	*sums = args.sums
+}
+
+// simdExtractAlphaRGBA8 优先通过AVX2内核提取RGBA8行单通道Alpha8
+// 入参: dst 目标Alpha8行, src 源RGBA8行, count 像素数
+func simdExtractAlphaRGBA8(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 16 {
+		simdExtractAlphaRGBA8Generic(dst, src, count)
+		return
+	}
+	_ = dst[count-1]
+	_ = src[count*4-1]
+	vec := count &^ 15
+	extractAlphaRGBA8AVX2(&dst[0], &src[0], vec)
+	if vec < count {
+		simdExtractAlphaRGBA8Generic(dst[vec:], src[vec*4:], count-vec)
+	}
+}
+
+// simdExtractBilinearAlphaRGBA8 优先通过AVX2内核执行双行双线性Alpha提取
+// 入参: dst 目标Alpha8行, r0 上行, r1 下行, count 像素数, w00/w10/w01/w11 权重
+func simdExtractBilinearAlphaRGBA8(dst, r0, r1 []byte, count int, w00, w10, w01, w11 uint32) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdExtractBilinearAlphaRGBA8Generic(dst, r0, r1, count, w00, w10, w01, w11)
+		return
+	}
+	_ = dst[count-1]
+	_ = r0[(count+1)*4-1]
+	_ = r1[(count+1)*4-1]
+	vec := count &^ 7
+	extractBilinearAlphaRGBA8AVX2(&dst[0], &r0[0], &r1[0], vec, w00, w10, w01, w11)
+	if vec < count {
+		simdExtractBilinearAlphaRGBA8Generic(dst[vec:], r0[vec*4:], r1[vec*4:], count-vec, w00, w10, w01, w11)
+	}
+}
+
+// simdComposeShadowOverRGBA8 优先通过AVX2内核将阴影LUT与源RGBA8行按SrcOver合成
+// 入参: dst 目标行, src 源行, mask 模糊Alpha行, lut 预乘查找表, count 像素数
+func simdComposeShadowOverRGBA8(dst, src, mask []byte, lut *[256]uint32, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdComposeShadowOverRGBA8Generic(dst, src, mask, lut, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	_ = mask[count-1]
+	vec := count &^ 7
+	composeShadowOverRGBA8AVX2(&dst[0], &src[0], &mask[0], &lut[0], vec)
+	if vec < count {
+		simdComposeShadowOverRGBA8Generic(dst[vec*4:], src[vec*4:], mask[vec:], lut, count-vec)
+	}
+}
+
+// simdColorMatrixRGBA8Row 优先通过AVX2 4路双精度内核逐像素执行5x4色彩矩阵变换
+// 入参: dst 目标行, src 源行, count 像素数, km 预打包列向量矩阵, invAlpha Alpha倒数表
+func simdColorMatrixRGBA8Row(dst, src []byte, count int, km *colorMatrixKernel, invAlpha *[256]float64) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 {
+		simdColorMatrixRGBA8RowGeneric(dst, src, count, km, invAlpha)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	colorMatrixRGBA8RowAVX2(&dst[0], &src[0], count, km, &invAlpha[0])
+}
+
+// simdWriteVertFixedGray8Row 优先通过AVX2内核执行Gray8定点垂直卷积并输出单字节灰度行
+// 入参: dRow 目标Gray8行, tapRows 水平重采样后的16位定点行列表, tapW 14位定点垂直权重, nTaps 垂直tap数, outW 输出宽度
+func simdWriteVertFixedGray8Row(dRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps, outW int) {
+	if outW <= 0 || nTaps <= 0 {
+		return
+	}
+	if !simdHasAVX2 || outW < 8 {
+		simdWriteVertFixedGray8RowGeneric(dRow, tapRows, tapW, nTaps, outW)
+		return
+	}
+	_ = dRow[outW-1]
+	vec := outW &^ 7
+	if nTaps == 2 {
+		_ = tapRows[0][outW-1]
+		_ = tapRows[1][outW-1]
+		writeVertFixedGray8Row2AVX2(&dRow[0], &tapRows[0][0], &tapRows[1][0], tapW[0], tapW[1], vec)
+	} else if nTaps <= 64 {
+		var ptrs [64]*[4]uint16
+		for k := range nTaps {
+			_ = tapRows[k][outW-1]
+			ptrs[k] = &tapRows[k][0]
+		}
+		writeVertFixedGray8RowNAVX2(&dRow[0], &ptrs[0], &tapW[0], nTaps, vec)
+	} else {
+		simdWriteVertFixedGray8RowGeneric(dRow, tapRows, tapW, nTaps, outW)
+		return
+	}
+	if vec < outW {
+		var tailBuf [64][][4]uint16
+		tail := tailBuf[:nTaps]
+		for k := range nTaps {
+			tail[k] = tapRows[k][vec:]
+		}
+		simdWriteVertFixedGray8RowGeneric(dRow[vec:], tail, tapW, nTaps, outW-vec)
+	}
+}
+
+// simdSampleAffineBilinearRGBA8 优先通过AVX2 2像素内核执行16.16定点仿射双线性RGBA8采样
+// 入参: dst 目标RGBA8起始切片, src 源像素字节切片, srcStride 源行跨度, uFix/vFix 初始16.16坐标, duFix/dvFix X步进增量, count 像素数, forceOpaque 是否强制不透明
+func simdSampleAffineBilinearRGBA8(dst, src []byte, srcStride int, uFix, vFix, duFix, dvFix int64, count int, forceOpaque bool) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 2 {
+		simdSampleAffineBilinearRGBA8Generic(dst, src, srcStride, uFix, vFix, duFix, dvFix, count, forceOpaque)
+		return
+	}
+	_ = dst[count*4-1]
+	var opFlag uint32
+	if forceOpaque {
+		opFlag = 1
+	}
+	vec := count &^ 1
+	sampleAffineBilinearRGBA8AVX2(&dst[0], &src[0], srcStride, uFix, vFix, duFix, dvFix, vec, opFlag)
+	if vec < count {
+		simdSampleAffineBilinearRGBA8Generic(dst[vec*4:], src, srcStride, uFix+int64(vec)*duFix, vFix+int64(vec)*dvFix, duFix, dvFix, count-vec, forceOpaque)
+	}
+}
+
+// simdFillTwoCircleRadialGradSpan 优先通过AVX2 4路双精度VSQRTPD内核填充双圆径向渐变SpreadPad扫描行
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 双圆渐变预计算参数, lx/ly 初始局部坐标, count 像素数
+func simdFillTwoCircleRadialGradSpan(dst []byte, lut *[1024]uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 4 {
+		simdFillTwoCircleRadialGradSpanGeneric(dst, lut, p, lx, ly, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 3
+	fillTwoCircleRadialGradSpanAVX2(&dst[0], &lut[0], p, lx, ly, vec)
+	if vec < count {
+		fv := float64(vec)
+		simdFillTwoCircleRadialGradSpanGeneric(dst[vec*4:], lut, p, lx+fv*p.m0, ly+fv*p.m3, count-vec)
 	}
 }

@@ -193,10 +193,10 @@ func simdBlendNRGBABg16x16(dst, src []byte, stride int, bgRGB uint32, hasBg bool
 	simdBlendNRGBABg16x16Generic(dst, src, stride, bgRGB, hasBg)
 }
 
-// simdBlendRowMode 调度纯Go回退高频混合模式行合成
-// 入参: dst 目标行, src 源行, count 像素数, mode 混合模式
-func simdBlendRowMode(dst, src []byte, count int, mode BlendMode) {
-	simdBlendRowModeGeneric(dst, src, count, mode)
+// simdBlendRowMode 调度纯Go回退支持opByte的12种高频混合模式行合成
+// 入参: dst 目标行, src 源行, count 像素数, opByte 透明度缩放[1..255], mode 混合模式
+func simdBlendRowMode(dst, src []byte, count int, opByte uint32, mode BlendMode) {
+	simdBlendRowModeGeneric(dst, src, count, opByte, mode)
 }
 
 // simdFillLinearGradSpanOpaque 调度纯Go回退不透明线性渐变Span填充
@@ -283,4 +283,101 @@ func simdWriteAlphaMaskMul(dst, prev []byte, cov uint8) {
 // 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对中心坐标, m0/m3 X步进增量, scale LUT缩放系数, r1Sq 半径平方, count 像素数
 func simdFillRadialGradSpanOpaque(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, scale, r1Sq float64, count int) {
 	simdFillRadialGradSpanOpaqueGeneric(dst, lut, rx, ry, m0, m3, scale, r1Sq, count)
+}
+
+// simdJPEGMCU420YCCKToCMYK 调度纯Go回退16x16 4:2:0:4 YCCK MCU至CMYK转换
+// 入参: dst 目标MCU左上角起始切片, stride 行跨度, yBlk 四个8x8亮度块, cbBlk/crBlk 8x8色度块, kBlk 四个8x8黑版块
+func simdJPEGMCU420YCCKToCMYK(dst []byte, stride int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8, kBlk *[4][64]uint8) {
+	simdJPEGMCU420YCCKToCMYKGeneric(dst, stride, yBlk, cbBlk, crBlk, kBlk)
+}
+
+// simdUnpackRGB24ToRGBA8 调度纯Go回退RGB24至不透明RGBA8行展开
+// 入参: dst 目标RGBA8切片, src 源RGB24切片, count 像素数
+func simdUnpackRGB24ToRGBA8(dst, src []byte, count int) {
+	simdUnpackRGB24ToRGBA8Generic(dst, src, count)
+}
+
+// simdPremulNRGBA8Row 调度纯Go回退非预乘NRGBA8行精确预乘
+// 入参: dst 目标预乘RGBA8行, src 源非预乘NRGBA8行, count 像素数
+// 返回: bool 本行是否全不透明
+func simdPremulNRGBA8Row(dst, src []byte, count int) bool {
+	return simdPremulNRGBA8RowGeneric(dst, src, count)
+}
+
+// simdBoxBlurVStep 调度纯Go回退垂直盒式模糊除写与累加器融合更新
+// 入参: dst 输出行, addRow 入窗行, subRow 出窗行, acc 累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurVStep(dst, addRow, subRow []byte, acc []uint32, half, mul32 uint32) {
+	simdBoxBlurVStepGeneric(dst, addRow, subRow, acc, half, mul32)
+}
+
+// simdBoxBlurVWrite 调度纯Go回退垂直盒式模糊除写输出
+// 入参: dst 输出行, acc 累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
+func simdBoxBlurVWrite(dst []byte, acc []uint32, half, mul32 uint32) {
+	simdBoxBlurVWriteGeneric(dst, acc, half, mul32)
+}
+
+// simdBoxBlurVAccAdd 调度纯Go回退垂直盒滤累加器加行
+// 入参: acc 累加器, row 字节行
+func simdBoxBlurVAccAdd(acc []uint32, row []byte) {
+	simdBoxBlurVAccAddGeneric(acc, row)
+}
+
+// simdBoxBlurVAccSub 调度纯Go回退垂直盒滤累加器减行
+// 入参: acc 累加器, row 字节行
+func simdBoxBlurVAccSub(acc []uint32, row []byte) {
+	simdBoxBlurVAccSubGeneric(acc, row)
+}
+
+// simdBoxBlurHRGBASpan 调度纯Go回退RGBA8水平盒滤单段滑窗
+// 入参: dst 输出切片, addSrc 入窗切片, subSrc 出窗切片, acc 四通道累加器, count 像素数, addStep/subStep 步长, half 偏置, mul32 乘子
+func simdBoxBlurHRGBASpan(dst, addSrc, subSrc []byte, acc *[4]uint32, count, addStep, subStep int, half, mul32 uint32) {
+	simdBoxBlurHRGBASpanGeneric(dst, addSrc, subSrc, acc, count, addStep, subStep, half, mul32)
+}
+
+// simdBoxBlurHAlpha4Rows 调度纯Go回退4行并行Alpha8水平盒滤滑窗
+// 入参: d0..d3 输出4行, a0..a3 入窗4行, s0..s3 出窗4行, sums 4行累加器, count 像素数, addMode/subMode 是否加减, half 偏置, mul32 乘子
+func simdBoxBlurHAlpha4Rows(d0, d1, d2, d3, a0, a1, a2, a3, s0, s1, s2, s3 []byte, sums *[4]uint32, count, addMode, subMode int, half, mul32 uint32) {
+	simdBoxBlurHAlpha4RowsGeneric(d0, d1, d2, d3, a0, a1, a2, a3, s0, s1, s2, s3, sums, count, addMode, subMode, half, mul32)
+}
+
+// simdExtractAlphaRGBA8 调度纯Go回退RGBA8单通道Alpha提取
+// 入参: dst 目标Alpha8行, src 源RGBA8行, count 像素数
+func simdExtractAlphaRGBA8(dst, src []byte, count int) {
+	simdExtractAlphaRGBA8Generic(dst, src, count)
+}
+
+// simdExtractBilinearAlphaRGBA8 调度纯Go回退双行双线性Alpha提取
+// 入参: dst 目标Alpha8行, r0 上行, r1 下行, count 像素数, w00/w10/w01/w11 权重
+func simdExtractBilinearAlphaRGBA8(dst, r0, r1 []byte, count int, w00, w10, w01, w11 uint32) {
+	simdExtractBilinearAlphaRGBA8Generic(dst, r0, r1, count, w00, w10, w01, w11)
+}
+
+// simdComposeShadowOverRGBA8 调度纯Go回退投影与原图SrcOver合成
+// 入参: dst 目标行, src 源行, mask 模糊Alpha行, lut 预乘颜色查找表, count 像素数
+func simdComposeShadowOverRGBA8(dst, src, mask []byte, lut *[256]uint32, count int) {
+	simdComposeShadowOverRGBA8Generic(dst, src, mask, lut, count)
+}
+
+// simdColorMatrixRGBA8Row 调度纯Go回退双精度5x4色彩矩阵行变换
+// 入参: dst 目标行, src 源行, count 像素数, km 预打包列向量矩阵, invAlpha Alpha倒数表
+func simdColorMatrixRGBA8Row(dst, src []byte, count int, km *colorMatrixKernel, invAlpha *[256]float64) {
+	simdColorMatrixRGBA8RowGeneric(dst, src, count, km, invAlpha)
+}
+
+// simdWriteVertFixedGray8Row 调度纯Go回退Gray8定点垂直卷积输出
+// 入参: dRow 目标Gray8行, tapRows 水平重采样后的16位定点行列表, tapW 14位定点垂直权重, nTaps 垂直tap数, outW 输出宽度
+func simdWriteVertFixedGray8Row(dRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps, outW int) {
+	simdWriteVertFixedGray8RowGeneric(dRow, tapRows, tapW, nTaps, outW)
+}
+
+// simdSampleAffineBilinearRGBA8 调度纯Go回退16.16定点仿射双线性RGBA8采样
+// 入参: dst 目标RGBA8起始切片, src 源像素字节切片, srcStride 源行跨度, uFix/vFix 初始16.16坐标, duFix/dvFix X步进增量, count 像素数, forceOpaque 是否强制不透明
+func simdSampleAffineBilinearRGBA8(dst, src []byte, srcStride int, uFix, vFix, duFix, dvFix int64, count int, forceOpaque bool) {
+	simdSampleAffineBilinearRGBA8Generic(dst, src, srcStride, uFix, vFix, duFix, dvFix, count, forceOpaque)
+}
+
+// simdFillTwoCircleRadialGradSpan 调度纯Go回退双圆径向渐变SpreadPad扫描行填充
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 双圆渐变预计算参数, lx/ly 初始局部坐标, count 像素数
+func simdFillTwoCircleRadialGradSpan(dst []byte, lut *[1024]uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int) {
+	simdFillTwoCircleRadialGradSpanGeneric(dst, lut, p, lx, ly, count)
 }
