@@ -491,6 +491,20 @@ func RenderImage(ctx context.Context, scene *Scene, width, height int, opts Rend
 	if width <= 0 || height <= 0 {
 		return nil, ErrInvalid
 	}
+	b := newBudget(ctx, opts.Limits)
+	if err := b.checkContext(); err != nil {
+		return nil, err
+	}
+	if int64(width) > int64(math.MaxInt)/4/int64(height) {
+		return nil, ErrLimit
+	}
+	pixels := int64(width) * int64(height)
+	if b.limits.MaxPixels > 0 && pixels > b.limits.MaxPixels {
+		return nil, ErrLimit
+	}
+	if b.limits.MaxMemoryBytes > 0 && pixels*4 > b.limits.MaxMemoryBytes {
+		return nil, ErrLimit
+	}
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
 	if err := RenderInto(ctx, scene, img, opts); err != nil {
 		return nil, err
