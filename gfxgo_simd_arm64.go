@@ -61,11 +61,6 @@ func fillSolid32NEON(dst *byte, px uint32, count int)
 //go:noescape
 func blendSolidSpanNEON(dst *byte, srcRGBA uint32, inv uint32, count int)
 
-// blitGlyphSolidNEON 使用NEON内核执行不透明纯色字形Alpha8覆盖率行合成
-//
-//go:noescape
-func blitGlyphSolidNEON(dst, alpha *byte, srcRGBA uint32, count int, dstOpaque uint32)
-
 // blitGlyphRectSolidNEON 使用NEON内核整块执行不透明纯色字形2D矩形Alpha8覆盖率合成
 //
 //go:noescape

@@ -21,6 +21,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,8 @@ const (
 	jpegMarkerSOI   = 0xD8
 	jpegMarkerEOI   = 0xD9
 	jpegMarkerSOF0  = 0xC0
+	jpegMarkerSOF1  = 0xC1
+	jpegMarkerSOF2  = 0xC2
 	jpegMarkerDHT   = 0xC4
 	jpegMarkerDQT   = 0xDB
 	jpegMarkerDRI   = 0xDD
@@ -161,31 +164,6 @@ type jpegRSTSpan struct {
 	end   int
 }
 
-// Release 幂等归还由池借用的CMYK像素底层缓冲，普通CMYKImage调用为空操作
-func (c *CMYKImage) Release() {
-	if c == nil || c.pooled == nil {
-		return
-	}
-	h := c.pooled
-	gen := c.poolGen
-	c.pooled = nil
-	c.poolGen = 0
-	c.Data = nil
-	c.Width = 0
-	c.Height = 0
-	c.Stride = 0
-	globalSurfacePool.put(h, gen)
-}
-
-// AsCMYK 零拷贝返回标准库*image.CMYK视图
-// 返回: *image.CMYK 共享像素视图
-func (c *CMYKImage) AsCMYK() *image.CMYK {
-	if c == nil || c.Width <= 0 || c.Height <= 0 || c.Stride < c.Width*4 || len(c.Data) < (c.Height-1)*c.Stride+c.Width*4 {
-		return nil
-	}
-	return &image.CMYK{Pix: c.Data, Stride: c.Stride, Rect: image.Rect(0, 0, c.Width, c.Height)}
-}
-
 // DecodeJPEG 高速解码JPEG字节流为*image.RGBA、*image.Gray、*image.CMYK或标准库image.Image
 // 入参: data JPEG原始字节切片, opts 解码选项
 // 返回: image.Image 解码结果图像, error 解码错误
@@ -209,11 +187,19 @@ func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions)
 	frame := acquireJPEGDecFrame()
 	ok := parseJPEGBaselineHeader(data, frame, opts.ColorTransform)
 	if ok {
+		if !jpegBaselineEntropyOK(frame, len(data)) {
+			releaseJPEGDecFrame(frame)
+			return nil, ErrInvalid
+		}
 		var img image.Image
 		var decOK bool
 		var cerr error
 		switch frame.colorMode {
 		case jpegModeGray:
+			if _, _, err := surfaceByteLayout(frame.width, frame.height, PixelGray8); err != nil {
+				releaseJPEGDecFrame(frame)
+				return nil, ErrInvalid
+			}
 			gray := image.NewGray(image.Rect(0, 0, frame.width, frame.height))
 			decOK, cerr = decodeJPEGBaselinePixels(ctx, data, frame, gray.Pix, gray.Stride, true, opts.Workers)
 			if cerr != nil {
@@ -224,6 +210,10 @@ func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions)
 				img = gray
 			}
 		case jpegModeCMYK, jpegModeYCCK:
+			if _, _, err := surfaceByteLayout(frame.width, frame.height, PixelRGBA8Premul); err != nil {
+				releaseJPEGDecFrame(frame)
+				return nil, ErrInvalid
+			}
 			cmyk := image.NewCMYK(image.Rect(0, 0, frame.width, frame.height))
 			decOK, cerr = decodeJPEGBaselinePixels(ctx, data, frame, cmyk.Pix, cmyk.Stride, false, opts.Workers)
 			if cerr != nil {
@@ -234,6 +224,10 @@ func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions)
 				img = cmyk
 			}
 		default:
+			if _, _, err := surfaceByteLayout(frame.width, frame.height, PixelRGBA8Premul); err != nil {
+				releaseJPEGDecFrame(frame)
+				return nil, ErrInvalid
+			}
 			rgba := image.NewRGBA(image.Rect(0, 0, frame.width, frame.height))
 			decOK, cerr = decodeJPEGBaselinePixels(ctx, data, frame, rgba.Pix, rgba.Stride, false, opts.Workers)
 			if cerr != nil {
@@ -254,7 +248,7 @@ func DecodeJPEGContext(ctx context.Context, data []byte, opts JPEGDecodeOptions)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return decodeJPEGStdlibFallback(data, opts.ColorTransform)
+	return decodeJPEGStdlibFallbackChecked(data, opts.ColorTransform, false)
 }
 
 // DecodeJPEGCMYK 高速解码4通道CMYK或YCCK JPEG字节流为CMYKImage
@@ -300,6 +294,10 @@ func decodeJPEGCMYKInternal(ctx context.Context, data []byte, opts JPEGDecodeOpt
 	}
 	frame := acquireJPEGDecFrame()
 	if parseJPEGBaselineHeader(data, frame, opts.ColorTransform) && (frame.colorMode == jpegModeCMYK || frame.colorMode == jpegModeYCCK) {
+		if !jpegBaselineEntropyOK(frame, len(data)) {
+			releaseJPEGDecFrame(frame)
+			return nil, ErrInvalid
+		}
 		stride, total, err := surfaceByteLayout(frame.width, frame.height, PixelRGBA8Premul)
 		if err != nil {
 			releaseJPEGDecFrame(frame)
@@ -328,7 +326,7 @@ func decodeJPEGCMYKInternal(ctx context.Context, data []byte, opts JPEGDecodeOpt
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	img, err := decodeJPEGStdlibFallback(data, opts.ColorTransform)
+	img, err := decodeJPEGStdlibFallbackChecked(data, opts.ColorTransform, true)
 	if err != nil {
 		return nil, err
 	}
@@ -359,10 +357,244 @@ func decodeJPEGCMYKInternal(ctx context.Context, data []byte, opts JPEGDecodeOpt
 	return out, nil
 }
 
-// decodeJPEGStdlibFallback 回退Go标准库image/jpeg.Decode并按显式ColorTransform精确修正段头或原始3平面解译
-// 入参: data JPEG字节流, transform 色彩变换覆盖选项
+// jpegBaselineEntropyOK 按ITU-T T.81 Baseline Huffman每8x8块至少消耗2位(DC>=1bit且AC>=1bit)的理论下界校验熵流长度
+// 入参: f 已解析Baseline帧头, dataLen JPEG完整字节流长度
+// 返回: bool 剩余熵流是否满足物理可行下界
+func jpegBaselineEntropyOK(f *jpegDecFrame, dataLen int) bool {
+	if f == nil || f.width <= 0 || f.height <= 0 || f.nComp <= 0 || f.scanStart <= 0 || f.scanStart >= dataLen {
+		return false
+	}
+	mcuW := uint64(f.comps[0].h) * 8
+	mcuH := uint64(f.comps[0].v) * 8
+	mcuCols := (uint64(f.width) + mcuW - 1) / mcuW
+	mcuRows := (uint64(f.height) + mcuH - 1) / mcuH
+	var blocksPerMCU uint64
+	for i := range f.nComp {
+		blocksPerMCU += uint64(f.comps[i].h) * uint64(f.comps[i].v)
+	}
+	totalBlocks := mcuCols * mcuRows * blocksPerMCU
+	minBytes := (totalBlocks + 3) / 4
+	return uint64(dataLen-f.scanStart) >= minBytes
+}
+
+// jpegProgressiveACFits 按ITU-T T.81 Progressive AC扫描EOB14极限(每15位最多跳过32767块)校验块数与剩余字节数
+// 入参: blocks 扫描覆盖的8x8块总数, remBytes 扫描段剩余原始字节数
+// 返回: bool 熵流长度是否满足数学可行下界
+func jpegProgressiveACFits(blocks, remBytes uint64) bool {
+	if remBytes == 0 {
+		return false
+	}
+	if remBytes > math.MaxUint64/8 {
+		return true
+	}
+	remBits := remBytes * 8
+	q := remBits / 15
+	if q > math.MaxUint64/32767 {
+		return true
+	}
+	maxBlocks := q*32767 + ((uint64(1) << (remBits % 15)) - 1)
+	return blocks <= maxBlocks
+}
+
+// validateJPEGStreamBounds 在分配整帧缓冲或回退标准库解码前，校验JPEG帧尺寸可寻址布局及ITU-T T.81熵流理论下界
+// 入参: data JPEG字节流, transform 色彩变换覆盖选项, colorNeedRGBA 3通道解码结果是否最终分配RGBA8缓冲
+// 返回: error 尺寸越界或熵流不足错误
+func validateJPEGStreamBounds(data []byte, transform JPEGColorTransform, colorNeedRGBA bool) error {
+	n := len(data)
+	if n < 4 || data[0] != 0xFF || data[1] != jpegMarkerSOI {
+		return ErrInvalid
+	}
+	pos := 2
+	hasSOF := false
+	hasUnsupportedSOF := false
+	var sofMarker byte
+	var w, h, nc int
+	var hMax, vMax int
+	var comps [4]jpegDecComp
+	for pos < n {
+		if data[pos] != 0xFF {
+			break
+		}
+		for pos < n && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		m := data[pos]
+		pos++
+		if m == 0x00 || m == jpegMarkerTEM || (m >= jpegMarkerRST0 && m <= jpegMarkerRST7) {
+			continue
+		}
+		if m == jpegMarkerEOI {
+			break
+		}
+		if pos+2 > n {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos:]))
+		if segLen < 2 || pos+segLen > n {
+			break
+		}
+		seg := data[pos+2 : pos+segLen]
+		pos += segLen
+		switch {
+		case m == jpegMarkerSOF0 || m == jpegMarkerSOF1 || m == jpegMarkerSOF2:
+			if hasSOF || len(seg) < 6 {
+				return ErrInvalid
+			}
+			if seg[0] != 8 {
+				return nil
+			}
+			h = int(binary.BigEndian.Uint16(seg[1:3]))
+			w = int(binary.BigEndian.Uint16(seg[3:5]))
+			nc = int(seg[5])
+			if w <= 0 || h <= 0 || len(seg) != 6+nc*3 {
+				return ErrInvalid
+			}
+			if nc != 1 && nc != 3 && nc != 4 {
+				return nil
+			}
+			hMax, vMax = 0, 0
+			for i := range nc {
+				o := 6 + i*3
+				hv := seg[o+1]
+				ch, cv := int(hv>>4), int(hv&0x0F)
+				if ch <= 0 || cv <= 0 || ch > 4 || cv > 4 {
+					return ErrInvalid
+				}
+				comps[i] = jpegDecComp{id: seg[o], h: ch, v: cv}
+				if ch > hMax {
+					hMax = ch
+				}
+				if cv > vMax {
+					vMax = cv
+				}
+			}
+			if nc == 1 {
+				if _, _, err := surfaceByteLayout(w, h, PixelGray8); err != nil {
+					return ErrInvalid
+				}
+			} else if nc == 4 {
+				if _, _, err := surfaceByteLayout(w, h, PixelRGBA8Premul); err != nil {
+					return ErrInvalid
+				}
+			} else {
+				mcuW := uint64(hMax) * 8
+				mcuH := uint64(vMax) * 8
+				mxx := (uint64(w) + mcuW - 1) / mcuW
+				myy := (uint64(h) + mcuH - 1) / mcuH
+				yBytes := (mxx * mcuW) * (myy * mcuH)
+				c1Bytes := (mxx * 8 * uint64(comps[1].h)) * (myy * 8 * uint64(comps[1].v))
+				c2Bytes := (mxx * 8 * uint64(comps[2].h)) * (myy * 8 * uint64(comps[2].v))
+				if yBytes > surfaceMaxAllocBytes || c1Bytes > surfaceMaxAllocBytes-yBytes || c2Bytes > surfaceMaxAllocBytes-yBytes-c1Bytes {
+					return ErrInvalid
+				}
+				if colorNeedRGBA || transform == JPEGColorTransformNone {
+					if _, _, err := surfaceByteLayout(w, h, PixelRGBA8Premul); err != nil {
+						return ErrInvalid
+					}
+				}
+			}
+			hasSOF = true
+			sofMarker = m
+		case m == 0xC3 || (m >= 0xC5 && m <= 0xC7) || (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF):
+			hasUnsupportedSOF = true
+		case m == jpegMarkerSOS:
+			if !hasSOF {
+				if hasUnsupportedSOF {
+					return nil
+				}
+				return ErrInvalid
+			}
+			if len(seg) < 4 {
+				return ErrInvalid
+			}
+			ns := int(seg[0])
+			if ns <= 0 || ns > nc || len(seg) != 4+ns*2 {
+				return ErrInvalid
+			}
+			ss := seg[1+ns*2]
+			se := seg[2+ns*2]
+			var seen uint8
+			var bPerMCU uint64
+			singleIdx := -1
+			for i := range ns {
+				cs := seg[1+i*2]
+				found := -1
+				for j := range nc {
+					if comps[j].id == cs {
+						found = j
+						break
+					}
+				}
+				if found < 0 || seen&(1<<uint(found)) != 0 {
+					return ErrInvalid
+				}
+				seen |= 1 << uint(found)
+				bPerMCU += uint64(comps[found].h) * uint64(comps[found].v)
+				singleIdx = found
+			}
+			var sosBlocks uint64
+			if ns == 1 {
+				c := comps[singleIdx]
+				cw := (uint64(w)*uint64(c.h) + uint64(hMax) - 1) / uint64(hMax)
+				ch := (uint64(h)*uint64(c.v) + uint64(vMax) - 1) / uint64(vMax)
+				sosBlocks = ((cw + 7) / 8) * ((ch + 7) / 8)
+			} else {
+				mcuW := uint64(hMax) * 8
+				mcuH := uint64(vMax) * 8
+				mxx := (uint64(w) + mcuW - 1) / mcuW
+				myy := (uint64(h) + mcuH - 1) / mcuH
+				sosBlocks = mxx * myy * bPerMCU
+			}
+			var frameMinBlocks uint64
+			for i := range nc {
+				c := comps[i]
+				cw := (uint64(w)*uint64(c.h) + uint64(hMax) - 1) / uint64(hMax)
+				ch := (uint64(h)*uint64(c.v) + uint64(vMax) - 1) / uint64(vMax)
+				frameMinBlocks += ((cw + 7) / 8) * ((ch + 7) / 8)
+			}
+			if pos >= n {
+				return ErrInvalid
+			}
+			remBytes := uint64(n - pos)
+			if sofMarker == jpegMarkerSOF0 || sofMarker == jpegMarkerSOF1 {
+				minBlocks := max(frameMinBlocks, sosBlocks)
+				needBytes := (minBlocks + 7) / 8
+				if se > 0 {
+					needBytes = (minBlocks + 3) / 4
+				}
+				if remBytes < needBytes {
+					return ErrInvalid
+				}
+				return nil
+			}
+			if ss == 0 {
+				if remBytes < (sosBlocks+7)/8 {
+					return ErrInvalid
+				}
+				return nil
+			}
+			if !jpegProgressiveACFits(sosBlocks, remBytes) {
+				return ErrInvalid
+			}
+			return nil
+		}
+	}
+	if hasUnsupportedSOF && !hasSOF {
+		return nil
+	}
+	return ErrInvalid
+}
+
+// decodeJPEGStdlibFallbackChecked 在执行安全边界与熵流理论下界校验后回退Go标准库image/jpeg.Decode
+// 入参: data JPEG字节流, transform 色彩变换覆盖选项, colorNeedRGBA 3通道图像是否将转换为RGBA8表面
 // 返回: image.Image 解码结果图像, error 解码错误
-func decodeJPEGStdlibFallback(data []byte, transform JPEGColorTransform) (image.Image, error) {
+func decodeJPEGStdlibFallbackChecked(data []byte, transform JPEGColorTransform, colorNeedRGBA bool) (image.Image, error) {
+	if err := validateJPEGStreamBounds(data, transform, colorNeedRGBA); err != nil {
+		return nil, err
+	}
 	if transform == JPEGColorTransformAuto || len(data) < 2 || data[0] != 0xFF || data[1] != jpegMarkerSOI {
 		return jpeg.Decode(bytes.NewReader(data))
 	}
@@ -531,6 +763,10 @@ func decodeJPEGToSurfaceInternal(ctx context.Context, data []byte, opts JPEGDeco
 	}
 	frame := acquireJPEGDecFrame()
 	if parseJPEGBaselineHeader(data, frame, opts.ColorTransform) && (frame.colorMode == jpegModeGray || frame.colorMode == jpegModeYCbCr || frame.colorMode == jpegModeRGB) {
+		if !jpegBaselineEntropyOK(frame, len(data)) {
+			releaseJPEGDecFrame(frame)
+			return nil, ErrInvalid
+		}
 		outGray := frame.colorMode == jpegModeGray
 		fmt := PixelRGBA8Premul
 		if outGray {
@@ -564,7 +800,7 @@ func decodeJPEGToSurfaceInternal(ctx context.Context, data []byte, opts JPEGDeco
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	img, err := decodeJPEGStdlibFallback(data, opts.ColorTransform)
+	img, err := decodeJPEGStdlibFallbackChecked(data, opts.ColorTransform, true)
 	if err != nil {
 		return nil, err
 	}
@@ -894,112 +1130,6 @@ func buildJPEGDecHuff(h *jpegDecHuff, counts, vals []byte) bool {
 		code <<= 1
 	}
 	h.valid = true
-	return true
-}
-
-// refill 快速将比特流重填至至少32位，连续4字节无0xFF时走SWAR单次32位加载快路
-func (br *jpegBitReader) refill() {
-	if br.marker == 0 && br.nBits <= 32 && br.pos+4 <= br.end {
-		w := binary.BigEndian.Uint32(br.data[br.pos:])
-		if ((^w - 0x01010101) & w & 0x80808080) == 0 {
-			br.bits |= uint64(w) << (32 - br.nBits)
-			br.nBits += 32
-			br.pos += 4
-			return
-		}
-	}
-	for br.nBits <= 56 {
-		if br.marker != 0 || br.pos >= br.end {
-			break
-		}
-		b := br.data[br.pos]
-		br.pos++
-		if b == 0xFF {
-			for br.pos < br.end && br.data[br.pos] == 0xFF {
-				br.pos++
-			}
-			if br.pos >= br.end {
-				br.marker = jpegMarkerEOI
-				break
-			}
-			next := br.data[br.pos]
-			br.pos++
-			if next != 0x00 {
-				br.marker = next
-				break
-			}
-		}
-		br.bits |= uint64(b) << (56 - br.nBits)
-		br.nBits += 8
-	}
-}
-
-// decodeHuff 通过10位快速查表或11..16位规范表解码单个Huffman符号
-// 入参: h 解码表指针
-// 返回: byte 解码符号
-func (br *jpegBitReader) decodeHuff(h *jpegDecHuff) byte {
-	if br.nBits < 16 {
-		br.refill()
-	}
-	if br.nBits == 0 {
-		br.err = true
-		return 0
-	}
-	if entry := h.lut[br.bits>>(64-jpegDecLutBits)]; entry != 0 {
-		n := uint(entry >> 8)
-		if n <= br.nBits {
-			br.bits <<= n
-			br.nBits -= n
-			return byte(entry)
-		}
-		br.err = true
-		return 0
-	}
-	if br.nBits < 16 {
-		br.refill()
-	}
-	for length := jpegDecLutBits + 1; length <= 16; length++ {
-		if uint(length) > br.nBits {
-			br.err = true
-			return 0
-		}
-		code := int32(br.bits >> uint(64-length))
-		if code <= h.maxCode[length-1] {
-			br.bits <<= uint(length)
-			br.nBits -= uint(length)
-			return h.vals[code+h.valOffset[length-1]]
-		}
-	}
-	br.err = true
-	return 0
-}
-
-// syncRestart 在DRI复位间隔边界校验并消费预期RST0..RST7标记后清空位缓冲
-// 入参: expected 预期复位标记(0xD0..0xD7)
-// 返回: bool 复位标记是否匹配
-func (br *jpegBitReader) syncRestart(expected byte) bool {
-	if br.marker == 0 {
-		if br.nBits >= 8 {
-			return false
-		}
-		for br.pos < br.end && br.data[br.pos] != 0xFF {
-			br.pos++
-		}
-		for br.pos < br.end && br.data[br.pos] == 0xFF {
-			br.pos++
-		}
-		if br.pos >= br.end {
-			return false
-		}
-		br.marker = br.data[br.pos]
-		br.pos++
-	}
-	if br.marker != expected {
-		return false
-	}
-	br.bits = 0
-	br.nBits = 0
-	br.marker = 0
 	return true
 }
 
@@ -2131,4 +2261,135 @@ func writeYCCKMCUToCMYK(dst []byte, stride, w, h, mx, my, h0, v0 int, yBlk *[4][
 			binary.LittleEndian.PutUint32(dRow[x*4:], px)
 		}
 	}
+}
+
+// Release 幂等归还由池借用的CMYK像素底层缓冲，普通CMYKImage调用为空操作
+func (c *CMYKImage) Release() {
+	if c == nil || c.pooled == nil {
+		return
+	}
+	h := c.pooled
+	gen := c.poolGen
+	c.pooled = nil
+	c.poolGen = 0
+	c.Data = nil
+	c.Width = 0
+	c.Height = 0
+	c.Stride = 0
+	globalSurfacePool.put(h, gen)
+}
+
+// AsCMYK 零拷贝返回标准库*image.CMYK视图
+// 返回: *image.CMYK 共享像素视图
+func (c *CMYKImage) AsCMYK() *image.CMYK {
+	if c == nil || c.Width <= 0 || c.Height <= 0 || c.Stride < c.Width*4 || len(c.Data) < (c.Height-1)*c.Stride+c.Width*4 {
+		return nil
+	}
+	return &image.CMYK{Pix: c.Data, Stride: c.Stride, Rect: image.Rect(0, 0, c.Width, c.Height)}
+}
+
+// refill 快速将比特流重填至至少32位，连续4字节无0xFF时走SWAR单次32位加载快路
+func (br *jpegBitReader) refill() {
+	if br.marker == 0 && br.nBits <= 32 && br.pos+4 <= br.end {
+		w := binary.BigEndian.Uint32(br.data[br.pos:])
+		if ((^w - 0x01010101) & w & 0x80808080) == 0 {
+			br.bits |= uint64(w) << (32 - br.nBits)
+			br.nBits += 32
+			br.pos += 4
+			return
+		}
+	}
+	for br.nBits <= 56 {
+		if br.marker != 0 || br.pos >= br.end {
+			break
+		}
+		b := br.data[br.pos]
+		br.pos++
+		if b == 0xFF {
+			for br.pos < br.end && br.data[br.pos] == 0xFF {
+				br.pos++
+			}
+			if br.pos >= br.end {
+				br.marker = jpegMarkerEOI
+				break
+			}
+			next := br.data[br.pos]
+			br.pos++
+			if next != 0x00 {
+				br.marker = next
+				break
+			}
+		}
+		br.bits |= uint64(b) << (56 - br.nBits)
+		br.nBits += 8
+	}
+}
+
+// decodeHuff 通过10位快速查表或11..16位规范表解码单个Huffman符号
+// 入参: h 解码表指针
+// 返回: byte 解码符号
+func (br *jpegBitReader) decodeHuff(h *jpegDecHuff) byte {
+	if br.nBits < 16 {
+		br.refill()
+	}
+	if br.nBits == 0 {
+		br.err = true
+		return 0
+	}
+	if entry := h.lut[br.bits>>(64-jpegDecLutBits)]; entry != 0 {
+		n := uint(entry >> 8)
+		if n <= br.nBits {
+			br.bits <<= n
+			br.nBits -= n
+			return byte(entry)
+		}
+		br.err = true
+		return 0
+	}
+	if br.nBits < 16 {
+		br.refill()
+	}
+	for length := jpegDecLutBits + 1; length <= 16; length++ {
+		if uint(length) > br.nBits {
+			br.err = true
+			return 0
+		}
+		code := int32(br.bits >> uint(64-length))
+		if code <= h.maxCode[length-1] {
+			br.bits <<= uint(length)
+			br.nBits -= uint(length)
+			return h.vals[code+h.valOffset[length-1]]
+		}
+	}
+	br.err = true
+	return 0
+}
+
+// syncRestart 在DRI复位间隔边界校验并消费预期RST0..RST7标记后清空位缓冲
+// 入参: expected 预期复位标记(0xD0..0xD7)
+// 返回: bool 复位标记是否匹配
+func (br *jpegBitReader) syncRestart(expected byte) bool {
+	if br.marker == 0 {
+		if br.nBits >= 8 {
+			return false
+		}
+		for br.pos < br.end && br.data[br.pos] != 0xFF {
+			br.pos++
+		}
+		for br.pos < br.end && br.data[br.pos] == 0xFF {
+			br.pos++
+		}
+		if br.pos >= br.end {
+			return false
+		}
+		br.marker = br.data[br.pos]
+		br.pos++
+	}
+	if br.marker != expected {
+		return false
+	}
+	br.bits = 0
+	br.nBits = 0
+	br.marker = 0
+	return true
 }

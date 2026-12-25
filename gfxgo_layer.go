@@ -139,46 +139,6 @@ func isZeroPreservingLocalFilter(f Filter) bool {
 	return false
 }
 
-// recordAlpha 按并集概率规则累加单个像素在非隔离透明组内的有效不透明度
-// 入参: x 设备X, y 设备Y, alpha 本次绘制的有效不透明度[0,1]
-func (g *nonIsolatedGroup) recordAlpha(x, y int, alpha float32) {
-	if g == nil || len(g.alpha) == 0 || alpha <= 0 {
-		return
-	}
-	if alpha > 1 {
-		alpha = 1
-	}
-	idx := (y-g.origin.Y)*g.width + (x - g.origin.X)
-	cur := g.alpha[idx]
-	g.alpha[idx] = cur + alpha - cur*alpha
-}
-
-// effectiveOpacity 返回归一化后的图层透明度（未指定时为1）
-// 返回: float32 有效透明度[0,1]
-func (l LayerSpec) effectiveOpacity() float32 {
-	if l.Opacity == nil {
-		return 1
-	}
-	return clampUnit32(*l.Opacity)
-}
-
-// needsOffscreen 判断图层是否必须分配离屏隔离表面进行合成
-// 返回: bool 是否需要离屏合成
-func (l LayerSpec) needsOffscreen() bool {
-	return l.effectiveOpacity() < 1 || l.Blend != BlendNormal || l.Isolated || l.Knockout || l.Mask != nil || l.Filter != nil || l.BackdropFilter != nil
-}
-
-// record 按并集概率规则累加单个像素在子图层内的累计形状覆盖率
-// 入参: x 设备X, y 设备Y, shape 当前图元形状覆盖率[0,1]
-func (t *shapeTracker) record(x, y int, shape float32) {
-	if shape <= 0 {
-		return
-	}
-	idx := (y-t.origin.Y)*t.width + (x - t.origin.X)
-	cur := t.shape[idx]
-	t.shape[idx] = cur + shape - cur*shape
-}
-
 // compileSoftMaskLUT 将SoftMask的可选Transfer传递函数预编译为256级查找表，消除每像素闭包调用
 // 入参: maskSpec 软蒙版配置
 // 返回: *[256]uint8 预编译查找表（无Transfer时返回nil）
@@ -435,7 +395,10 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 // 返回: error 内存限额或滤镜错误
 func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image.Point, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) error {
 	w, h := offRect.Dx(), offRect.Dy()
-	memBytes := int64(w) * int64(h) * int64(dst.Format.BytesPerPixel())
+	memBytes, ok := checkedSurfaceMemBytes(w, h, dst.Format)
+	if !ok {
+		return ErrLimit
+	}
 	if err := b.addMemory(memBytes); err != nil {
 		return err
 	}
@@ -1137,4 +1100,44 @@ func mergeNonIsolatedAlpha(parent *nonIsolatedGroup, src *Surface, childAlpha []
 			parent.recordAlpha(x, y, a)
 		}
 	}
+}
+
+// recordAlpha 按并集概率规则累加单个像素在非隔离透明组内的有效不透明度
+// 入参: x 设备X, y 设备Y, alpha 本次绘制的有效不透明度[0,1]
+func (g *nonIsolatedGroup) recordAlpha(x, y int, alpha float32) {
+	if g == nil || len(g.alpha) == 0 || alpha <= 0 {
+		return
+	}
+	if alpha > 1 {
+		alpha = 1
+	}
+	idx := (y-g.origin.Y)*g.width + (x - g.origin.X)
+	cur := g.alpha[idx]
+	g.alpha[idx] = cur + alpha - cur*alpha
+}
+
+// effectiveOpacity 返回归一化后的图层透明度（未指定时为1）
+// 返回: float32 有效透明度[0,1]
+func (l LayerSpec) effectiveOpacity() float32 {
+	if l.Opacity == nil {
+		return 1
+	}
+	return clampUnit32(*l.Opacity)
+}
+
+// needsOffscreen 判断图层是否必须分配离屏隔离表面进行合成
+// 返回: bool 是否需要离屏合成
+func (l LayerSpec) needsOffscreen() bool {
+	return l.effectiveOpacity() < 1 || l.Blend != BlendNormal || l.Isolated || l.Knockout || l.Mask != nil || l.Filter != nil || l.BackdropFilter != nil
+}
+
+// record 按并集概率规则累加单个像素在子图层内的累计形状覆盖率
+// 入参: x 设备X, y 设备Y, shape 当前图元形状覆盖率[0,1]
+func (t *shapeTracker) record(x, y int, shape float32) {
+	if shape <= 0 {
+		return
+	}
+	idx := (y-t.origin.Y)*t.width + (x - t.origin.X)
+	cur := t.shape[idx]
+	t.shape[idx] = cur + shape - cur*shape
 }

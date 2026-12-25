@@ -38,7 +38,7 @@ const (
 // PNG签名魔数、解码错误、行解码复用池与Adam7交错参数表
 var (
 	pngDecSignature  = [8]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}
-	errPNGCorrupt    = errors.New("gfxgo: invalid png data")
+	errPNGCorrupt    = errors.New("invalid png data")
 	pngAdam7StartX   = [7]int{0, 4, 0, 2, 0, 1, 0}
 	pngAdam7StartY   = [7]int{0, 0, 4, 0, 2, 0, 1}
 	pngAdam7StepX    = [7]int{8, 8, 4, 4, 2, 2, 1}
@@ -96,32 +96,6 @@ type pngDecHeader struct {
 	idatSpans  []pngDecChunkSpan
 	idatInline [8]pngDecChunkSpan
 	idatBytes  uint64
-}
-
-// Release 幂等归还由池借用的NRGBA像素底层缓冲，普通NRGBAImage调用为空操作
-func (n *NRGBAImage) Release() {
-	if n == nil || n.pooled == nil {
-		return
-	}
-	h := n.pooled
-	gen := n.poolGen
-	n.pooled = nil
-	n.poolGen = 0
-	n.Data = nil
-	n.Width = 0
-	n.Height = 0
-	n.Stride = 0
-	n.Opaque = false
-	globalSurfacePool.put(h, gen)
-}
-
-// AsNRGBA 零拷贝返回标准库*image.NRGBA视图
-// 返回: *image.NRGBA 共享像素视图
-func (n *NRGBAImage) AsNRGBA() *image.NRGBA {
-	if n == nil || n.Width <= 0 || n.Height <= 0 || n.Stride < n.Width*4 || len(n.Data) < (n.Height-1)*n.Stride+n.Width*4 {
-		return nil
-	}
-	return &image.NRGBA{Pix: n.Data, Stride: n.Stride, Rect: image.Rect(0, 0, n.Width, n.Height)}
 }
 
 // DecodePNGToNRGBA 高速解码RFC 2083 PNG字节流为非预乘*image.NRGBA（无损保留透明通道）
@@ -1321,6 +1295,32 @@ func decodePNGScanlineToNRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr 
 		return allOpaque, nil
 	}
 	return true, nil
+}
+
+// Release 幂等归还由池借用的NRGBA像素底层缓冲，普通NRGBAImage调用为空操作
+func (n *NRGBAImage) Release() {
+	if n == nil || n.pooled == nil {
+		return
+	}
+	h := n.pooled
+	gen := n.poolGen
+	n.pooled = nil
+	n.poolGen = 0
+	n.Data = nil
+	n.Width = 0
+	n.Height = 0
+	n.Stride = 0
+	n.Opaque = false
+	globalSurfacePool.put(h, gen)
+}
+
+// AsNRGBA 零拷贝返回标准库*image.NRGBA视图
+// 返回: *image.NRGBA 共享像素视图
+func (n *NRGBAImage) AsNRGBA() *image.NRGBA {
+	if n == nil || n.Width <= 0 || n.Height <= 0 || n.Stride < n.Width*4 || len(n.Data) < (n.Height-1)*n.Stride+n.Width*4 {
+		return nil
+	}
+	return &image.NRGBA{Pix: n.Data, Stride: n.Stride, Rect: image.Rect(0, 0, n.Width, n.Height)}
 }
 
 // Read 按顺序从多个IDAT块载荷中零拷贝读取字节流供ZlibReader消费
