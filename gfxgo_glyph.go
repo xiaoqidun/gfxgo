@@ -57,7 +57,7 @@ type GlyphRun struct {
 	Outline    GlyphOutlineFunc
 }
 
-// GlyphRunTarget 为可选扩展Target Interface，支持原生消费GlyphRun指令
+// GlyphRunTarget 为可选扩展Target接口，支持原生消费GlyphRun指令
 type GlyphRunTarget interface {
 	DrawGlyphRun(run GlyphRun, matrix Matrix, paint Paint) error
 }
@@ -139,34 +139,6 @@ func DefaultGlyphCache() *GlyphCache {
 	return defaultGlyphCache
 }
 
-// Clear 清空字形缓存中的全部条目并归零占用统计
-func (c *GlyphCache) Clear() {
-	if c == nil {
-		return
-	}
-	for i := range glyphCacheShards {
-		s := &c.shards[i]
-		s.mu.Lock()
-		if s.curBytes > 0 {
-			c.totalBytes.Add(-s.curBytes)
-			s.curBytes = 0
-		}
-		s.items = nil
-		s.head = nil
-		s.tail = nil
-		s.mu.Unlock()
-	}
-}
-
-// Bytes 返回字形缓存当前估算占用的总字节数
-// 返回: int64 当前缓存字节数
-func (c *GlyphCache) Bytes() int64 {
-	if c == nil {
-		return 0
-	}
-	return c.totalBytes.Load()
-}
-
 // glyphShardIndex 计算缓存键对应的分片索引
 // 入参: k 字形缓存键
 // 返回: int 分片索引[0..15]
@@ -179,109 +151,6 @@ func glyphShardIndex(k glyphCacheKey) int {
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
 	return int(h & (glyphCacheShards - 1))
-}
-
-// get 从字形缓存仅加读锁查询键并无锁置位Clock引用标记
-// 入参: k 字形缓存键
-// 返回: *glyphBitmap 命中的只读位图, bool 是否命中
-func (c *GlyphCache) get(k glyphCacheKey) (*glyphBitmap, bool) {
-	s := &c.shards[glyphShardIndex(k)]
-	s.mu.RLock()
-	node, ok := s.items[k]
-	if !ok {
-		s.mu.RUnlock()
-		return nil, false
-	}
-	if !node.referenced.Load() {
-		node.referenced.Store(true)
-	}
-	bm := node.bm
-	s.mu.RUnlock()
-	return bm, true
-}
-
-// put 向字形缓存写入位图并在超出分片上限时按Second-Chance Clock LRU淘汰冷条目
-// 入参: k 字形缓存键, bm 只读字形位图
-// 返回: *glyphBitmap 最终生效的只读字形位图
-func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
-	entryBytes := int64(len(bm.alpha)) + glyphEntryOverhead
-	s := &c.shards[glyphShardIndex(k)]
-	s.mu.Lock()
-	if old, ok := s.items[k]; ok {
-		old.referenced.Store(true)
-		if old != s.head {
-			s.moveToFront(old)
-		}
-		res := old.bm
-		s.mu.Unlock()
-		return res
-	}
-	if entryBytes > s.maxBytes {
-		s.mu.Unlock()
-		return bm
-	}
-	for s.curBytes+entryBytes > s.maxBytes && s.tail != nil {
-		steps := len(s.items)
-		for steps > 0 && s.tail.referenced.Load() {
-			s.tail.referenced.Store(false)
-			if s.tail != s.head {
-				s.moveToFront(s.tail)
-			}
-			steps--
-		}
-		ev := s.tail
-		s.removeNode(ev)
-		delete(s.items, ev.key)
-		s.curBytes -= ev.bytes
-		c.totalBytes.Add(-ev.bytes)
-	}
-	if s.items == nil {
-		s.items = make(map[glyphCacheKey]*glyphCacheNode, 64)
-	}
-	node := &glyphCacheNode{key: k, bm: bm, bytes: entryBytes}
-	s.items[k] = node
-	s.pushFront(node)
-	s.curBytes += entryBytes
-	c.totalBytes.Add(entryBytes)
-	s.mu.Unlock()
-	return bm
-}
-
-// pushFront 将新节点插入分片LRU双向链表表头
-// 入参: n 缓存节点
-func (s *glyphCacheShard) pushFront(n *glyphCacheNode) {
-	n.prev = nil
-	n.next = s.head
-	if s.head != nil {
-		s.head.prev = n
-	} else {
-		s.tail = n
-	}
-	s.head = n
-}
-
-// removeNode 从分片LRU双向链表摘除指定节点
-// 入参: n 缓存节点
-func (s *glyphCacheShard) removeNode(n *glyphCacheNode) {
-	if n.prev != nil {
-		n.prev.next = n.next
-	} else {
-		s.head = n.next
-	}
-	if n.next != nil {
-		n.next.prev = n.prev
-	} else {
-		s.tail = n.prev
-	}
-	n.prev = nil
-	n.next = nil
-}
-
-// moveToFront 将已有节点移动至分片LRU双向链表表头
-// 入参: n 缓存节点
-func (s *glyphCacheShard) moveToFront(n *glyphCacheNode) {
-	s.removeNode(n)
-	s.pushFront(n)
 }
 
 // quantizeGlyphLinear2x2 量化仿射矩阵2x2线性分量为整数缓存键字段
@@ -317,13 +186,6 @@ func splitGlyphSubpixel(tx, ty float64) (int, int, uint8, bool) {
 	subX := uint8(qx & 3)
 	subY := uint8(qy & 3)
 	return ix, iy, subX | (subY << 2), true
-}
-
-// lookupOrRasterize 查询或按需解析光栅化单个字形的Alpha8覆盖率位图
-// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调
-// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化（false表示超大字号需回退精确矢量路径）
-func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc) (*glyphBitmap, bool) {
-	return c.lookupOrRasterizeWithBuf(key, linMat, subXY, rule, tol, outline, nil)
 }
 
 // prepareGlyphRasterSpec 计算字形子像素仿射矩阵与扩展后光栅包围盒，并判定是否为空或超大字号
@@ -390,30 +252,6 @@ func rasterizeGlyphBitmap(p Path, subMat Matrix, pb image.Rectangle, rule FillRu
 		height:  th,
 		alpha:   alpha,
 	}
-}
-
-// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
-// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
-// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
-func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
-	if bm, ok := c.get(key); ok {
-		return bm, true
-	}
-	if outline == nil {
-		return &glyphBitmap{}, true
-	}
-	p, ok := outline(key.gid)
-	if !ok || p.Empty() {
-		return c.put(key, &glyphBitmap{}), true
-	}
-	subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, subXY)
-	if !cacheable {
-		return nil, false
-	}
-	if !nonEmpty {
-		return c.put(key, &glyphBitmap{}), true
-	}
-	return c.put(key, rasterizeGlyphBitmap(p, subMat, pb, rule, tol, rawBuf)), true
 }
 
 // blitGlyphAlpha8RGBA8 将缓存的字形Alpha8位图单遍高效合成至RGBA8 sRGB目标表面
@@ -650,4 +488,166 @@ func blitGlyphAlpha8FloatClipRGBA8(dst *Surface, origin image.Point, clipRect im
 			}
 		}
 	}
+}
+
+// Clear 清空字形缓存中的全部条目并归零占用统计
+func (c *GlyphCache) Clear() {
+	if c == nil {
+		return
+	}
+	for i := range glyphCacheShards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		if s.curBytes > 0 {
+			c.totalBytes.Add(-s.curBytes)
+			s.curBytes = 0
+		}
+		s.items = nil
+		s.head = nil
+		s.tail = nil
+		s.mu.Unlock()
+	}
+}
+
+// Bytes 返回字形缓存当前估算占用的总字节数
+// 返回: int64 当前缓存字节数
+func (c *GlyphCache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.totalBytes.Load()
+}
+
+// get 从字形缓存仅加读锁查询键并无锁置位Clock引用标记
+// 入参: k 字形缓存键
+// 返回: *glyphBitmap 命中的只读位图, bool 是否命中
+func (c *GlyphCache) get(k glyphCacheKey) (*glyphBitmap, bool) {
+	s := &c.shards[glyphShardIndex(k)]
+	s.mu.RLock()
+	node, ok := s.items[k]
+	if !ok {
+		s.mu.RUnlock()
+		return nil, false
+	}
+	if !node.referenced.Load() {
+		node.referenced.Store(true)
+	}
+	bm := node.bm
+	s.mu.RUnlock()
+	return bm, true
+}
+
+// put 向字形缓存写入位图并在超出分片上限时按Second-Chance Clock LRU淘汰冷条目
+// 入参: k 字形缓存键, bm 只读字形位图
+// 返回: *glyphBitmap 最终生效的只读字形位图
+func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
+	entryBytes := int64(len(bm.alpha)) + glyphEntryOverhead
+	s := &c.shards[glyphShardIndex(k)]
+	s.mu.Lock()
+	if old, ok := s.items[k]; ok {
+		old.referenced.Store(true)
+		if old != s.head {
+			s.moveToFront(old)
+		}
+		res := old.bm
+		s.mu.Unlock()
+		return res
+	}
+	if entryBytes > s.maxBytes {
+		s.mu.Unlock()
+		return bm
+	}
+	for s.curBytes+entryBytes > s.maxBytes && s.tail != nil {
+		steps := len(s.items)
+		for steps > 0 && s.tail.referenced.Load() {
+			s.tail.referenced.Store(false)
+			if s.tail != s.head {
+				s.moveToFront(s.tail)
+			}
+			steps--
+		}
+		ev := s.tail
+		s.removeNode(ev)
+		delete(s.items, ev.key)
+		s.curBytes -= ev.bytes
+		c.totalBytes.Add(-ev.bytes)
+	}
+	if s.items == nil {
+		s.items = make(map[glyphCacheKey]*glyphCacheNode, 64)
+	}
+	node := &glyphCacheNode{key: k, bm: bm, bytes: entryBytes}
+	s.items[k] = node
+	s.pushFront(node)
+	s.curBytes += entryBytes
+	c.totalBytes.Add(entryBytes)
+	s.mu.Unlock()
+	return bm
+}
+
+// pushFront 将新节点插入分片LRU双向链表表头
+// 入参: n 缓存节点
+func (s *glyphCacheShard) pushFront(n *glyphCacheNode) {
+	n.prev = nil
+	n.next = s.head
+	if s.head != nil {
+		s.head.prev = n
+	} else {
+		s.tail = n
+	}
+	s.head = n
+}
+
+// removeNode 从分片LRU双向链表摘除指定节点
+// 入参: n 缓存节点
+func (s *glyphCacheShard) removeNode(n *glyphCacheNode) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		s.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		s.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+// moveToFront 将已有节点移动至分片LRU双向链表表头
+// 入参: n 缓存节点
+func (s *glyphCacheShard) moveToFront(n *glyphCacheNode) {
+	s.removeNode(n)
+	s.pushFront(n)
+}
+
+// lookupOrRasterize 查询或按需解析光栅化单个字形的Alpha8覆盖率位图
+// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调
+// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化（false表示超大字号需回退精确矢量路径）
+func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc) (*glyphBitmap, bool) {
+	return c.lookupOrRasterizeWithBuf(key, linMat, subXY, rule, tol, outline, nil)
+}
+
+// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
+// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
+// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
+func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
+	if bm, ok := c.get(key); ok {
+		return bm, true
+	}
+	if outline == nil {
+		return &glyphBitmap{}, true
+	}
+	p, ok := outline(key.gid)
+	if !ok || p.Empty() {
+		return c.put(key, &glyphBitmap{}), true
+	}
+	subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, subXY)
+	if !cacheable {
+		return nil, false
+	}
+	if !nonEmpty {
+		return c.put(key, &glyphBitmap{}), true
+	}
+	return c.put(key, rasterizeGlyphBitmap(p, subMat, pb, rule, tol, rawBuf)), true
 }

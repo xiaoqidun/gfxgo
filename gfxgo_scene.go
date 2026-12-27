@@ -44,7 +44,7 @@ type Tag struct {
 	Attrs map[string]string
 }
 
-// Target 定义统一的场景消费后端Interface（光栅引擎、SVG导出器及扩展GPU后端均实现此Interface）
+// Target 定义统一的场景消费后端接口（光栅引擎、SVG导出器及扩展GPU后端均实现此接口）
 type Target interface {
 	Fill(path Path, rule FillRule, matrix Matrix, paint Paint) error
 	Stroke(path Path, style StrokeStyle, matrix Matrix, paint Paint) error
@@ -187,6 +187,94 @@ type Recorder struct {
 // 返回: *Recorder 录制器
 func NewRecorder() *Recorder {
 	return &Recorder{curMat: Identity()}
+}
+
+// clonePaint 对Paint内嵌指针与切片做独立快照并规范化渐变色标顺序
+// 入参: p 源着色器
+// 返回: Paint 不可变着色器快照
+func clonePaint(p Paint) Paint {
+	switch p.Kind {
+	case PaintLinear, PaintRadial, PaintSweep:
+		if p.Gradient != nil {
+			g := *p.Gradient
+			g.Stops = cloneSortedStops(g.Stops)
+			g.Background = cloneColorPtr(g.Background)
+			g.Matrix = normalizeMatrix(g.Matrix)
+			p.Gradient = &g
+		}
+	case PaintMesh:
+		if p.Mesh != nil {
+			m := *p.Mesh
+			m.Triangles = slices.Clone(m.Triangles)
+			m.Patches = slices.Clone(m.Patches)
+			m.Background = cloneColorPtr(m.Background)
+			m.Matrix = normalizeMatrix(m.Matrix)
+			p.Mesh = &m
+		}
+	case PaintPattern:
+		if p.Pattern != nil {
+			pat := *p.Pattern
+			pat.Matrix = normalizeMatrix(pat.Matrix)
+			p.Pattern = &pat
+		}
+	case PaintImage:
+		if p.Image != nil {
+			img := *p.Image
+			img.Matrix = normalizeMatrix(img.Matrix)
+			p.Image = &img
+		}
+	case PaintShader:
+		if p.Shader != nil {
+			sh := *p.Shader
+			sh.Matrix = normalizeMatrix(sh.Matrix)
+			p.Shader = &sh
+		}
+	}
+	return p
+}
+
+// cloneStrokeStyle 复制描边样式的可变虚线切片与可选指针字段
+// 入参: s 源描边样式
+// 返回: StrokeStyle 独立副本
+func cloneStrokeStyle(s StrokeStyle) StrokeStyle {
+	s.Dashes = slices.Clone(s.Dashes)
+	if s.MiterLimit != nil {
+		s.MiterLimit = new(*s.MiterLimit)
+	}
+	if s.StartCap != nil {
+		s.StartCap = new(*s.StartCap)
+	}
+	if s.EndCap != nil {
+		s.EndCap = new(*s.EndCap)
+	}
+	if s.DashCap != nil {
+		s.DashCap = new(*s.DashCap)
+	}
+	return s
+}
+
+// cloneLayerSpec 复制图层配置中的可选指针字段防止外部修改污染Scene
+// 入参: spec 源图层配置
+// 返回: LayerSpec 独立副本
+func cloneLayerSpec(spec LayerSpec) LayerSpec {
+	if spec.Opacity != nil {
+		spec.Opacity = new(*spec.Opacity)
+	}
+	if spec.Bounds != nil {
+		spec.Bounds = new(*spec.Bounds)
+	}
+	if spec.Mask != nil {
+		spec.Mask = new(*spec.Mask)
+	}
+	return spec
+}
+
+// cloneTag 复制语义标签的属性映射
+// 入参: tag 源语义标签
+// 返回: Tag 独立副本
+func cloneTag(tag Tag) Tag {
+	tag.Attrs = maps.Clone(tag.Attrs)
+	return tag
 }
 
 // Reset 重置录制器状态并清空引用元素以保留底层切片容量供再次录制复用
@@ -752,94 +840,6 @@ func (r *Recorder) addPaint(p Paint) int {
 	}
 	r.paints = append(r.paints, clonePaint(p))
 	return len(r.paints) - 1
-}
-
-// clonePaint 对Paint内嵌指针与切片做独立快照并规范化渐变色标顺序
-// 入参: p 源着色器
-// 返回: Paint 不可变着色器快照
-func clonePaint(p Paint) Paint {
-	switch p.Kind {
-	case PaintLinear, PaintRadial, PaintSweep:
-		if p.Gradient != nil {
-			g := *p.Gradient
-			g.Stops = cloneSortedStops(g.Stops)
-			g.Background = cloneColorPtr(g.Background)
-			g.Matrix = normalizeMatrix(g.Matrix)
-			p.Gradient = &g
-		}
-	case PaintMesh:
-		if p.Mesh != nil {
-			m := *p.Mesh
-			m.Triangles = slices.Clone(m.Triangles)
-			m.Patches = slices.Clone(m.Patches)
-			m.Background = cloneColorPtr(m.Background)
-			m.Matrix = normalizeMatrix(m.Matrix)
-			p.Mesh = &m
-		}
-	case PaintPattern:
-		if p.Pattern != nil {
-			pat := *p.Pattern
-			pat.Matrix = normalizeMatrix(pat.Matrix)
-			p.Pattern = &pat
-		}
-	case PaintImage:
-		if p.Image != nil {
-			img := *p.Image
-			img.Matrix = normalizeMatrix(img.Matrix)
-			p.Image = &img
-		}
-	case PaintShader:
-		if p.Shader != nil {
-			sh := *p.Shader
-			sh.Matrix = normalizeMatrix(sh.Matrix)
-			p.Shader = &sh
-		}
-	}
-	return p
-}
-
-// cloneStrokeStyle 复制描边样式的可变虚线切片与可选指针字段
-// 入参: s 源描边样式
-// 返回: StrokeStyle 独立副本
-func cloneStrokeStyle(s StrokeStyle) StrokeStyle {
-	s.Dashes = slices.Clone(s.Dashes)
-	if s.MiterLimit != nil {
-		s.MiterLimit = new(*s.MiterLimit)
-	}
-	if s.StartCap != nil {
-		s.StartCap = new(*s.StartCap)
-	}
-	if s.EndCap != nil {
-		s.EndCap = new(*s.EndCap)
-	}
-	if s.DashCap != nil {
-		s.DashCap = new(*s.DashCap)
-	}
-	return s
-}
-
-// cloneLayerSpec 复制图层配置中的可选指针字段防止外部修改污染Scene
-// 入参: spec 源图层配置
-// 返回: LayerSpec 独立副本
-func cloneLayerSpec(spec LayerSpec) LayerSpec {
-	if spec.Opacity != nil {
-		spec.Opacity = new(*spec.Opacity)
-	}
-	if spec.Bounds != nil {
-		spec.Bounds = new(*spec.Bounds)
-	}
-	if spec.Mask != nil {
-		spec.Mask = new(*spec.Mask)
-	}
-	return spec
-}
-
-// cloneTag 复制语义标签的属性映射
-// 入参: tag 源语义标签
-// 返回: Tag 独立副本
-func cloneTag(tag Tag) Tag {
-	tag.Attrs = maps.Clone(tag.Attrs)
-	return tag
 }
 
 // unionBounds 合并图元保守包围盒

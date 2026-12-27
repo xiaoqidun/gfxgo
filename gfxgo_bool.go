@@ -1361,23 +1361,6 @@ func buildWindingIndex(segs []polySeg, offsetsBuf *[]int32, segsBuf *[]windSeg, 
 	return idx
 }
 
-// bandFor 计算Y坐标所属的CSR条带索引
-// 入参: y 纵坐标
-// 返回: int 条带索引
-func (w *windingIndex) bandFor(y float64) int {
-	if w.bands <= 1 {
-		return 0
-	}
-	b := int(math.Floor((y - w.minY) * w.invBand))
-	if b < 0 {
-		return 0
-	}
-	if b >= w.bands {
-		return w.bands - 1
-	}
-	return b
-}
-
 // windUpperBound 在按minX升序排列的条带边切片上二分查找首个minX大于x的位置
 // 入参: segs 按minX升序排列的边切片, x 查询横坐标上限
 // 返回: int 有效前缀长度
@@ -1392,94 +1375,6 @@ func windUpperBound(segs []windSeg, x float64) int {
 		}
 	}
 	return lo
-}
-
-// windingBand 在指定条带内按minX有序前缀以左射线计算单个查询点的精确环绕数
-// 入参: band 条带编号, p 查询点
-// 返回: int 环绕数
-func (w *windingIndex) windingBand(band int, p Point) int {
-	bandSegs := w.segs[w.offsets[band]:w.offsets[band+1]]
-	if len(bandSegs) == 0 || bandSegs[0].minX > p.X {
-		return 0
-	}
-	if len(bandSegs) > 32 {
-		bandSegs = bandSegs[:windUpperBound(bandSegs, p.X)]
-	}
-	winding := 0
-	for _, s := range bandSegs {
-		if s.minX > p.X {
-			break
-		}
-		if p.Y < s.minY || p.Y > s.maxY {
-			continue
-		}
-		if s.ay <= p.Y {
-			if s.by > p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) < 0 {
-				winding--
-			}
-		} else if s.by <= p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) > 0 {
-			winding++
-		}
-	}
-	return winding
-}
-
-// windingPair 在同一Y-Band条带内按minX二分截断一次遍历同时计算左右两侧偏移点的精确环绕数
-// 入参: p1 左侧点, p2 右侧点
-// 返回: int p1环绕数, int p2环绕数
-func (w *windingIndex) windingPair(p1, p2 Point) (int, int) {
-	if len(w.segs) == 0 {
-		return 0, 0
-	}
-	in1 := p1.Y >= w.minY && p1.Y <= w.maxY
-	in2 := p2.Y >= w.minY && p2.Y <= w.maxY
-	if !in1 && !in2 {
-		return 0, 0
-	}
-	if !in1 {
-		return 0, w.windingBand(w.bandFor(p2.Y), p2)
-	}
-	if !in2 {
-		return w.windingBand(w.bandFor(p1.Y), p1), 0
-	}
-	b1 := w.bandFor(p1.Y)
-	b2 := w.bandFor(p2.Y)
-	if b1 != b2 {
-		return w.windingBand(b1, p1), w.windingBand(b2, p2)
-	}
-	bandSegs := w.segs[w.offsets[b1]:w.offsets[b1+1]]
-	maxPX := max(p1.X, p2.X)
-	if len(bandSegs) == 0 || bandSegs[0].minX > maxPX {
-		return 0, 0
-	}
-	if len(bandSegs) > 32 {
-		bandSegs = bandSegs[:windUpperBound(bandSegs, maxPX)]
-	}
-	w1, w2 := 0, 0
-	for _, s := range bandSegs {
-		if s.minX > maxPX {
-			break
-		}
-		if p1.Y >= s.minY && p1.Y <= s.maxY && s.minX <= p1.X {
-			if s.ay <= p1.Y {
-				if s.by > p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) < 0 {
-					w1--
-				}
-			} else if s.by <= p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) > 0 {
-				w1++
-			}
-		}
-		if p2.Y >= s.minY && p2.Y <= s.maxY && s.minX <= p2.X {
-			if s.ay <= p2.Y {
-				if s.by > p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) < 0 {
-					w2--
-				}
-			} else if s.by <= p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) > 0 {
-				w2++
-			}
-		}
-	}
-	return w1, w2
 }
 
 // findQuantPtNode 在按(x,y)升序排列的顶点表中二分查找目标顶点索引，未命中返回-1
@@ -1909,4 +1804,109 @@ func convexDistance(start, point Point, dx, dy float64) float64 {
 		return 0
 	}
 	return distance
+}
+
+// bandFor 计算Y坐标所属的CSR条带索引
+// 入参: y 纵坐标
+// 返回: int 条带索引
+func (w *windingIndex) bandFor(y float64) int {
+	if w.bands <= 1 {
+		return 0
+	}
+	b := int(math.Floor((y - w.minY) * w.invBand))
+	if b < 0 {
+		return 0
+	}
+	if b >= w.bands {
+		return w.bands - 1
+	}
+	return b
+}
+
+// windingBand 在指定条带内按minX有序前缀以左射线计算单个查询点的精确环绕数
+// 入参: band 条带编号, p 查询点
+// 返回: int 环绕数
+func (w *windingIndex) windingBand(band int, p Point) int {
+	bandSegs := w.segs[w.offsets[band]:w.offsets[band+1]]
+	if len(bandSegs) == 0 || bandSegs[0].minX > p.X {
+		return 0
+	}
+	if len(bandSegs) > 32 {
+		bandSegs = bandSegs[:windUpperBound(bandSegs, p.X)]
+	}
+	winding := 0
+	for _, s := range bandSegs {
+		if s.minX > p.X {
+			break
+		}
+		if p.Y < s.minY || p.Y > s.maxY {
+			continue
+		}
+		if s.ay <= p.Y {
+			if s.by > p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) < 0 {
+				winding--
+			}
+		} else if s.by <= p.Y && (s.bx-s.ax)*(p.Y-s.ay)-(p.X-s.ax)*(s.by-s.ay) > 0 {
+			winding++
+		}
+	}
+	return winding
+}
+
+// windingPair 在同一Y-Band条带内按minX二分截断一次遍历同时计算左右两侧偏移点的精确环绕数
+// 入参: p1 左侧点, p2 右侧点
+// 返回: int p1环绕数, int p2环绕数
+func (w *windingIndex) windingPair(p1, p2 Point) (int, int) {
+	if len(w.segs) == 0 {
+		return 0, 0
+	}
+	in1 := p1.Y >= w.minY && p1.Y <= w.maxY
+	in2 := p2.Y >= w.minY && p2.Y <= w.maxY
+	if !in1 && !in2 {
+		return 0, 0
+	}
+	if !in1 {
+		return 0, w.windingBand(w.bandFor(p2.Y), p2)
+	}
+	if !in2 {
+		return w.windingBand(w.bandFor(p1.Y), p1), 0
+	}
+	b1 := w.bandFor(p1.Y)
+	b2 := w.bandFor(p2.Y)
+	if b1 != b2 {
+		return w.windingBand(b1, p1), w.windingBand(b2, p2)
+	}
+	bandSegs := w.segs[w.offsets[b1]:w.offsets[b1+1]]
+	maxPX := max(p1.X, p2.X)
+	if len(bandSegs) == 0 || bandSegs[0].minX > maxPX {
+		return 0, 0
+	}
+	if len(bandSegs) > 32 {
+		bandSegs = bandSegs[:windUpperBound(bandSegs, maxPX)]
+	}
+	w1, w2 := 0, 0
+	for _, s := range bandSegs {
+		if s.minX > maxPX {
+			break
+		}
+		if p1.Y >= s.minY && p1.Y <= s.maxY && s.minX <= p1.X {
+			if s.ay <= p1.Y {
+				if s.by > p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) < 0 {
+					w1--
+				}
+			} else if s.by <= p1.Y && (s.bx-s.ax)*(p1.Y-s.ay)-(p1.X-s.ax)*(s.by-s.ay) > 0 {
+				w1++
+			}
+		}
+		if p2.Y >= s.minY && p2.Y <= s.maxY && s.minX <= p2.X {
+			if s.ay <= p2.Y {
+				if s.by > p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) < 0 {
+					w2--
+				}
+			} else if s.by <= p2.Y && (s.bx-s.ax)*(p2.Y-s.ay)-(p2.X-s.ax)*(s.by-s.ay) > 0 {
+				w2++
+			}
+		}
+	}
+	return w1, w2
 }

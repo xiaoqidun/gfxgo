@@ -52,42 +52,6 @@ type svgNode struct {
 	children []*svgNode
 }
 
-// Width 返回文档解析后的逻辑视口宽度（单位为逻辑像素）
-// 返回: float64 逻辑视口宽度
-func (d *Document) Width() float64 {
-	if d == nil {
-		return 0
-	}
-	return d.width
-}
-
-// Height 返回文档解析后的逻辑视口高度（单位为逻辑像素）
-// 返回: float64 逻辑视口高度
-func (d *Document) Height() float64 {
-	if d == nil {
-		return 0
-	}
-	return d.height
-}
-
-// ViewBox 返回根SVG声明的viewBox视口矩形及是否存在标志
-// 返回: gfxgo.Rect viewBox矩形, bool 是否显式声明
-func (d *Document) ViewBox() (gfxgo.Rect, bool) {
-	if d == nil {
-		return gfxgo.Rect{}, false
-	}
-	return d.viewBox, d.hasViewBox
-}
-
-// PreserveAspectRatio 返回根SVG声明的preserveAspectRatio属性值
-// 返回: string 纵横比对齐配置
-func (d *Document) PreserveAspectRatio() string {
-	if d == nil {
-		return ""
-	}
-	return d.preserveAspectRatio
-}
-
 // parseSVGDocument 流式解析SVG XML文档为只读Document对象并索引全部id定义与样式规则
 // 入参: ctx 取消Context, r SVG输入流, opts 解析选项
 // 返回: *Document 已解析文档, error 解析或取消错误
@@ -187,8 +151,10 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 			}
 			if len(stack) > 0 {
 				top := stack[len(stack)-1]
-				if top.tag == "style" || top.tag == "text" || top.tag == "tspan" {
+				if top.tag == "style" {
 					top.text += string(t)
+				} else if top.tag == "text" || top.tag == "tspan" || top.tag == "a" {
+					top.children = append(top.children, &svgNode{tag: "#text", text: string(t)})
 				}
 			}
 		case xml.EndElement:
@@ -224,6 +190,79 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 	}
 	doc.resolveRootViewport()
 	return doc, nil
+}
+
+// parseViewportLength 解析根视口宽高属性，空值或纯百分比时交由默认视口比例回退
+// 入参: raw 宽高文本, ref 默认参考尺寸, dpi 分辨率
+// 返回: float64 有效正尺寸, bool 是否显式有效
+func parseViewportLength(raw string, ref, dpi float64) (float64, bool) {
+	if raw == "" || strings.HasSuffix(raw, "%") {
+		return 0, false
+	}
+	v, ok := parseLength(raw, ref, 16, dpi)
+	if !ok || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// writeXMLStartTag 将XML起始标签及属性转义写入目标缓冲
+// 入参: buf 目标缓冲, start XML起始元素
+func writeXMLStartTag(buf *bytes.Buffer, start xml.StartElement) {
+	buf.WriteByte('<')
+	buf.WriteString(start.Name.Local)
+	for _, a := range start.Attr {
+		buf.WriteByte(' ')
+		buf.WriteString(a.Name.Local)
+		buf.WriteString(`="`)
+		_ = xml.EscapeText(buf, []byte(a.Value))
+		buf.WriteByte('"')
+	}
+	buf.WriteByte('>')
+}
+
+// writeXMLEndTag 将XML闭合标签写入目标缓冲
+// 入参: buf 目标缓冲, end XML结束元素
+func writeXMLEndTag(buf *bytes.Buffer, end xml.EndElement) {
+	buf.WriteString(`</`)
+	buf.WriteString(end.Name.Local)
+	buf.WriteByte('>')
+}
+
+// Width 返回文档解析后的逻辑视口宽度（单位为逻辑像素）
+// 返回: float64 逻辑视口宽度
+func (d *Document) Width() float64 {
+	if d == nil {
+		return 0
+	}
+	return d.width
+}
+
+// Height 返回文档解析后的逻辑视口高度（单位为逻辑像素）
+// 返回: float64 逻辑视口高度
+func (d *Document) Height() float64 {
+	if d == nil {
+		return 0
+	}
+	return d.height
+}
+
+// ViewBox 返回根SVG声明的viewBox视口矩形及是否存在标志
+// 返回: gfxgo.Rect viewBox矩形, bool 是否显式声明
+func (d *Document) ViewBox() (gfxgo.Rect, bool) {
+	if d == nil {
+		return gfxgo.Rect{}, false
+	}
+	return d.viewBox, d.hasViewBox
+}
+
+// PreserveAspectRatio 返回根SVG声明的preserveAspectRatio属性值
+// 返回: string 纵横比对齐配置
+func (d *Document) PreserveAspectRatio() string {
+	if d == nil {
+		return ""
+	}
+	return d.preserveAspectRatio
 }
 
 // resolveRootViewport 按W3C SVG规范计算根<svg>逻辑宽高、viewBox与纵横比模式
@@ -262,41 +301,4 @@ func (d *Document) resolveRootViewport() {
 			d.height = d.defaultH
 		}
 	}
-}
-
-// parseViewportLength 解析根视口宽高属性，空值或纯百分比时交由默认视口比例回退
-// 入参: raw 宽高文本, ref 默认参考尺寸, dpi 分辨率
-// 返回: float64 有效正尺寸, bool 是否显式有效
-func parseViewportLength(raw string, ref, dpi float64) (float64, bool) {
-	if raw == "" || strings.HasSuffix(raw, "%") {
-		return 0, false
-	}
-	v, ok := parseLength(raw, ref, 16, dpi)
-	if !ok || v <= 0 {
-		return 0, false
-	}
-	return v, true
-}
-
-// writeXMLStartTag 将XML起始标签及属性转义写入目标缓冲
-// 入参: buf 目标缓冲, start XML起始元素
-func writeXMLStartTag(buf *bytes.Buffer, start xml.StartElement) {
-	buf.WriteByte('<')
-	buf.WriteString(start.Name.Local)
-	for _, a := range start.Attr {
-		buf.WriteByte(' ')
-		buf.WriteString(a.Name.Local)
-		buf.WriteString(`="`)
-		_ = xml.EscapeText(buf, []byte(a.Value))
-		buf.WriteByte('"')
-	}
-	buf.WriteByte('>')
-}
-
-// writeXMLEndTag 将XML闭合标签写入目标缓冲
-// 入参: buf 目标缓冲, end XML结束元素
-func writeXMLEndTag(buf *bytes.Buffer, end xml.EndElement) {
-	buf.WriteString(`</`)
-	buf.WriteString(end.Name.Local)
-	buf.WriteByte('>')
 }

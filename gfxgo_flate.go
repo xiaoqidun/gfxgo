@@ -116,6 +116,100 @@ func ReleaseFlateWriter(fw *FlateWriter) {
 	flateGlobalWriterPool.put(fw)
 }
 
+// NewZlibWriter 创建严格遵循RFC 1950的高速zlib流式压缩器
+// 入参: w 目标输出流, level 压缩级别(-1默认, 0无压缩, 1..9压缩级别)
+// 返回: *ZlibWriter 压缩器实例, error 参数错误
+func NewZlibWriter(w io.Writer, level int) (*ZlibWriter, error) {
+	if w == nil || level < -1 || level > 9 {
+		return nil, ErrInvalid
+	}
+	lvl := pngFlateClampLevel(level)
+	return &ZlibWriter{
+		dst:   w,
+		fw:    newPNGFlateWriter(w, lvl),
+		level: lvl,
+		adler: 1,
+	}, nil
+}
+
+// AcquireZlibWriter 从复用池借出并初始化高速zlib流式压缩器
+// 入参: w 目标输出流, level 压缩级别(-1默认, 0..9)
+// 返回: *ZlibWriter 压缩器实例
+func AcquireZlibWriter(w io.Writer, level int) *ZlibWriter {
+	if w == nil {
+		w = io.Discard
+	}
+	lvl := pngFlateClampLevel(level)
+	var zw *ZlibWriter
+	if v := zlibWriterPool.Get(); v != nil {
+		zw = v.(*ZlibWriter)
+		zw.dst = w
+		zw.level = lvl
+		zw.adler = 1
+		zw.wroteHeader = false
+		zw.closed = false
+		zw.err = nil
+		if zw.fw == nil {
+			zw.fw = AcquireFlateWriter(w, lvl)
+		} else {
+			zw.fw.setLevel(lvl)
+			zw.fw.reset(w)
+		}
+		return zw
+	}
+	return &ZlibWriter{
+		dst:   w,
+		fw:    AcquireFlateWriter(w, lvl),
+		level: lvl,
+		adler: 1,
+	}
+}
+
+// ReleaseZlibWriter 解绑输出流并归还ZlibWriter及其内部FlateWriter至复用池
+// 入参: zw 压缩器实例
+func ReleaseZlibWriter(zw *ZlibWriter) {
+	if zw == nil {
+		return
+	}
+	if zw.fw != nil {
+		ReleaseFlateWriter(zw.fw)
+		zw.fw = nil
+	}
+	zw.dst = nil
+	zw.err = nil
+	zlibWriterPool.Put(zw)
+}
+
+// CompressFlateAppend 将src以标准RFC 1951 DEFLATE无损压缩并追加至dst返回
+// 入参: dst 目标前缀切片（可为nil）, src 待压缩源数据, level 压缩级别(-1默认, 0..9)
+// 返回: []byte 追加压缩结果后的切片, error 压缩或参数错误
+func CompressFlateAppend(dst, src []byte, level int) ([]byte, error) {
+	if level < -1 || level > 9 {
+		return dst, ErrInvalid
+	}
+	fw := AcquireFlateWriter(io.Discard, level)
+	out := fw.CompressAppend(dst, src)
+	ReleaseFlateWriter(fw)
+	return out, nil
+}
+
+// CompressZlibAppend 将src以标准RFC 1950 zlib无损压缩（内置SIMD Adler-32）并追加至dst返回
+// 入参: dst 目标前缀切片（可为nil）, src 待压缩源数据, level 压缩级别(-1默认, 0..9)
+// 返回: []byte 追加压缩结果后的切片, error 压缩或参数错误
+func CompressZlibAppend(dst, src []byte, level int) ([]byte, error) {
+	if level < -1 || level > 9 {
+		return dst, ErrInvalid
+	}
+	lvl := pngFlateClampLevel(level)
+	hdr := pngZlibHeader(lvl)
+	dst = append(dst, hdr[0], hdr[1])
+	fw := AcquireFlateWriter(io.Discard, lvl)
+	out := fw.CompressAppend(dst, src)
+	ReleaseFlateWriter(fw)
+	adler := simdAdler32Update(1, src)
+	return binary.BigEndian.AppendUint32(out, adler), nil
+}
+
 // Write 压缩写入字节流至底层输出流
 // 入参: p 待压缩字节切片
 // 返回: int 已写入字节数, error 写入错误
@@ -194,70 +288,6 @@ func (w *FlateWriter) CompressAppend(dst, src []byte) []byte {
 	_ = w.close()
 	w.bw.dst = io.Discard
 	return aw.buf
-}
-
-// NewZlibWriter 创建严格遵循RFC 1950的高速zlib流式压缩器
-// 入参: w 目标输出流, level 压缩级别(-1默认, 0无压缩, 1..9压缩级别)
-// 返回: *ZlibWriter 压缩器实例, error 参数错误
-func NewZlibWriter(w io.Writer, level int) (*ZlibWriter, error) {
-	if w == nil || level < -1 || level > 9 {
-		return nil, ErrInvalid
-	}
-	lvl := pngFlateClampLevel(level)
-	return &ZlibWriter{
-		dst:   w,
-		fw:    newPNGFlateWriter(w, lvl),
-		level: lvl,
-		adler: 1,
-	}, nil
-}
-
-// AcquireZlibWriter 从复用池借出并初始化高速zlib流式压缩器
-// 入参: w 目标输出流, level 压缩级别(-1默认, 0..9)
-// 返回: *ZlibWriter 压缩器实例
-func AcquireZlibWriter(w io.Writer, level int) *ZlibWriter {
-	if w == nil {
-		w = io.Discard
-	}
-	lvl := pngFlateClampLevel(level)
-	var zw *ZlibWriter
-	if v := zlibWriterPool.Get(); v != nil {
-		zw = v.(*ZlibWriter)
-		zw.dst = w
-		zw.level = lvl
-		zw.adler = 1
-		zw.wroteHeader = false
-		zw.closed = false
-		zw.err = nil
-		if zw.fw == nil {
-			zw.fw = AcquireFlateWriter(w, lvl)
-		} else {
-			zw.fw.setLevel(lvl)
-			zw.fw.reset(w)
-		}
-		return zw
-	}
-	return &ZlibWriter{
-		dst:   w,
-		fw:    AcquireFlateWriter(w, lvl),
-		level: lvl,
-		adler: 1,
-	}
-}
-
-// ReleaseZlibWriter 解绑输出流并归还ZlibWriter及其内部FlateWriter至复用池
-// 入参: zw 压缩器实例
-func ReleaseZlibWriter(zw *ZlibWriter) {
-	if zw == nil {
-		return
-	}
-	if zw.fw != nil {
-		ReleaseFlateWriter(zw.fw)
-		zw.fw = nil
-	}
-	zw.dst = nil
-	zw.err = nil
-	zlibWriterPool.Put(zw)
 }
 
 // Write 压缩写入字节流并通过SIMD增量更新Adler-32校验和
@@ -397,36 +427,6 @@ func (w *ZlibWriter) CompressAppend(dst, src []byte) []byte {
 	dst = w.fw.CompressAppend(dst, src)
 	adler := simdAdler32Update(1, src)
 	return binary.BigEndian.AppendUint32(dst, adler)
-}
-
-// CompressFlateAppend 将src以标准RFC 1951 DEFLATE无损压缩并追加至dst返回
-// 入参: dst 目标前缀切片（可为nil）, src 待压缩源数据, level 压缩级别(-1默认, 0..9)
-// 返回: []byte 追加压缩结果后的切片, error 压缩或参数错误
-func CompressFlateAppend(dst, src []byte, level int) ([]byte, error) {
-	if level < -1 || level > 9 {
-		return dst, ErrInvalid
-	}
-	fw := AcquireFlateWriter(io.Discard, level)
-	out := fw.CompressAppend(dst, src)
-	ReleaseFlateWriter(fw)
-	return out, nil
-}
-
-// CompressZlibAppend 将src以标准RFC 1950 zlib无损压缩（内置SIMD Adler-32）并追加至dst返回
-// 入参: dst 目标前缀切片（可为nil）, src 待压缩源数据, level 压缩级别(-1默认, 0..9)
-// 返回: []byte 追加压缩结果后的切片, error 压缩或参数错误
-func CompressZlibAppend(dst, src []byte, level int) ([]byte, error) {
-	if level < -1 || level > 9 {
-		return dst, ErrInvalid
-	}
-	lvl := pngFlateClampLevel(level)
-	hdr := pngZlibHeader(lvl)
-	dst = append(dst, hdr[0], hdr[1])
-	fw := AcquireFlateWriter(io.Discard, lvl)
-	out := fw.CompressAppend(dst, src)
-	ReleaseFlateWriter(fw)
-	adler := simdAdler32Update(1, src)
-	return binary.BigEndian.AppendUint32(out, adler), nil
 }
 
 // ensureHeader 确保在首次输出前写出2字节RFC 1950 zlib头

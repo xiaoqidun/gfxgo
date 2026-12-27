@@ -262,18 +262,28 @@ func appendCompactPath(buf []byte, path gfxgo.Path, prec int, scale int64, cur *
 // 入参: path 源路径
 // 返回: []byte 紧凑SVG d字节切片
 func (e *encoder) encodePathBytes(path gfxgo.Path) []byte {
+	return e.encodePathBytesPrec(path, e.prec)
+}
+
+// encodePathBytesPrec 按指定小数精度将gfxgo.Path编码为紧凑SVG相对路径字节切片并复用编码器缓冲
+// 入参: path 源路径, prec 小数精度位数
+// 返回: []byte 紧凑SVG d字节切片
+func (e *encoder) encodePathBytesPrec(path gfxgo.Path, prec int) []byte {
 	if path.Empty() {
 		return nil
 	}
-	curves := path.ToCurves(math.Pow(10, -float64(e.prec)) * 0.5)
-	if scale := quantScale(e.prec); scale > 0 {
+	if prec <= 0 {
+		prec = 3
+	}
+	curves := path.ToCurves(math.Pow(10, -float64(prec)) * 0.5)
+	if scale := quantScale(prec); scale > 0 {
 		if _, _, ok := inspectCompactPath(curves, float64(scale)); ok {
 			var cur pathCursor
-			e.pathBuf = appendCompactPath(e.pathBuf[:0], curves, e.prec, scale, &cur)
+			e.pathBuf = appendCompactPath(e.pathBuf[:0], curves, prec, scale, &cur)
 			return e.pathBuf
 		}
 	}
-	e.pathBuf = append(e.pathBuf[:0], curves.ToSVG(e.prec)...)
+	e.pathBuf = append(e.pathBuf[:0], curves.ToSVG(prec)...)
 	return e.pathBuf
 }
 
@@ -288,7 +298,7 @@ func (e *encoder) writeTransformAttr(buf *bytes.Buffer, m gfxgo.Matrix) {
 	buf.WriteByte('"')
 }
 
-// writeMatrixValue 按SVG matrix(a b c d e f)或简洁translate格式写出仿射变换
+// writeMatrixValue 按SVG matrix(a b c d e f)或简洁translate格式写出仿射变换，线性分量保留高有效位精度
 // 入参: buf 目标缓冲, m 变换矩阵
 func (e *encoder) writeMatrixValue(buf *bytes.Buffer, m gfxgo.Matrix) {
 	p := m.AffineParams()
@@ -307,7 +317,11 @@ func (e *encoder) writeMatrixValue(buf *bytes.Buffer, m gfxgo.Matrix) {
 		if i > 0 {
 			buf.WriteByte(' ')
 		}
-		e.writeNum(buf, v)
+		if i < 4 {
+			e.writeMatrixCoeff(buf, v)
+		} else {
+			e.writeNum(buf, v)
+		}
 	}
 	buf.WriteByte(')')
 }

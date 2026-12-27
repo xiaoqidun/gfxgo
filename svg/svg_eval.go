@@ -19,6 +19,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"errors"
 	"image"
 	_ "image/gif"
 	"maps"
@@ -62,6 +63,14 @@ type computedStyle struct {
 	mask             string
 	maskType         string
 	filter           string
+	transform        string
+	overflow         string
+}
+
+// clipShapeItem 保存clipPath内单个可见子形状的变换后路径与其独立裁剪规则
+type clipShapeItem struct {
+	path gfxgo.Path
+	rule gfxgo.FillRule
 }
 
 // matchedRule 记录命中的CSS规则及其最高匹配特异性用于按标准排序
@@ -84,69 +93,6 @@ type evaluator struct {
 	rulePos    []int32
 	matchStamp uint32
 	steps      int
-}
-
-// BuildScene 根据已解析的Document树按解码选项构建不可变gfxgo.Scene
-// 入参: ctx 取消Context, opts 解码与扩展回调选项
-// 返回: *gfxgo.Scene 场景对象, error 求值或取消错误
-func (d *Document) BuildScene(ctx context.Context, opts DecodeOptions) (*gfxgo.Scene, error) {
-	if d == nil || d.root == nil {
-		return nil, gfxgo.ErrInvalid
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dpi := opts.DPI
-	if dpi <= 0 {
-		dpi = d.dpi
-	}
-	if dpi <= 0 {
-		dpi = 96
-	}
-	curColor := gfxgo.Black
-	if opts.CurrentColor != nil {
-		curColor = *opts.CurrentColor
-	}
-	ev := &evaluator{
-		ctx:       ctx,
-		doc:       d,
-		opts:      opts,
-		dpi:       dpi,
-		activeIDs: make(map[string]bool),
-		chain:     make([]*svgNode, 1, 16),
-	}
-	ev.chain[0] = d.root
-	rec := gfxgo.NewRecorder()
-	base := defaultStyle(curColor)
-	rootStyle := ev.resolveStyle(d.root, base, ev.chain)
-	if strings.EqualFold(rootStyle.display, "none") {
-		return rec.Finish(), nil
-	}
-	vpW, vpH := d.width, d.height
-	if d.hasViewBox {
-		vpW, vpH = d.viewBox.Width(), d.viewBox.Height()
-	}
-	hasRootTransform := false
-	if d.hasViewBox && d.width > 0 && d.height > 0 {
-		m := computeViewBoxMatrix(d.viewBox, gfxgo.RectXYWH(0, 0, d.width, d.height), d.preserveAspectRatio)
-		if !m.IsIdentity() {
-			rec.Save()
-			rec.Concat(m)
-			hasRootTransform = true
-		}
-	}
-	for _, child := range d.root.children {
-		if err := ev.evalNode(rec, child, rootStyle, vpW, vpH); err != nil {
-			return nil, err
-		}
-	}
-	if hasRootTransform {
-		rec.Restore()
-	}
-	return rec.Finish(), nil
 }
 
 // defaultStyle 返回符合W3C SVG 2规范的初始样式状态
@@ -185,108 +131,91 @@ func inheritStyle(parent computedStyle) computedStyle {
 	st.mask = ""
 	st.maskType = ""
 	st.filter = ""
+	st.transform = ""
+	st.overflow = ""
 	return st
 }
 
-// matchCSSRules 通过规则桶索引O(1)检索匹配当前节点的CSS规则并按特异性与声明序排序
-// 入参: node 目标节点, chain 从根到当前节点的祖先路径
-// 返回: []matchedRule 复用缓冲中按优先级排序的命中规则切片
-func (e *evaluator) matchCSSRules(node *svgNode, chain []*svgNode) []matchedRule {
-	rules := e.doc.rules
-	if len(rules) == 0 {
-		return nil
+// applyInheritProp 将显式inherit关键字属性从父样式显式复制至当前样式
+// 入参: st 目标样式指针, k 小写属性名, parent 父样式
+func applyInheritProp(st *computedStyle, k string, parent computedStyle) {
+	switch k {
+	case "color":
+		st.color = parent.color
+	case "fill":
+		st.fill = parent.fill
+	case "fill-opacity":
+		st.fillOpacity = parent.fillOpacity
+	case "fill-rule":
+		st.fillRule = parent.fillRule
+	case "clip-rule":
+		st.clipRule = parent.clipRule
+	case "stroke":
+		st.stroke = parent.stroke
+	case "stroke-width":
+		st.strokeWidth = parent.strokeWidth
+	case "stroke-opacity":
+		st.strokeOpacity = parent.strokeOpacity
+	case "stroke-linecap":
+		st.strokeCap = parent.strokeCap
+	case "stroke-linejoin":
+		st.strokeJoin = parent.strokeJoin
+	case "stroke-miterlimit":
+		st.strokeMiterLimit = parent.strokeMiterLimit
+	case "stroke-dasharray":
+		st.strokeDashArray = parent.strokeDashArray
+	case "stroke-dashoffset":
+		st.strokeDashOffset = parent.strokeDashOffset
+	case "vector-effect":
+		st.vectorEffect = parent.vectorEffect
+	case "paint-order":
+		st.paintOrder = parent.paintOrder
+	case "opacity":
+		st.opacity = parent.opacity
+	case "display":
+		st.display = parent.display
+	case "visibility":
+		st.visibility = parent.visibility
+	case "mix-blend-mode":
+		st.mixBlendMode = parent.mixBlendMode
+	case "isolation":
+		st.isolated = parent.isolated
+	case "clip-path":
+		st.clipPath = parent.clipPath
+	case "mask":
+		st.mask = parent.mask
+	case "mask-type":
+		st.maskType = parent.maskType
+	case "filter":
+		st.filter = parent.filter
+	case "image-rendering":
+		st.imageRendering = parent.imageRendering
+	case "font-family":
+		st.fontFamily = parent.fontFamily
+	case "font-size":
+		st.fontSize = parent.fontSize
+	case "font-weight":
+		st.fontWeight = parent.fontWeight
+	case "font-style":
+		st.fontStyle = parent.fontStyle
+	case "text-anchor":
+		st.textAnchor = parent.textAnchor
+	case "transform":
+		st.transform = parent.transform
+	case "overflow":
+		st.overflow = parent.overflow
 	}
-	if len(e.ruleStamp) < len(rules) {
-		e.ruleStamp = make([]uint32, len(rules))
-		e.rulePos = make([]int32, len(rules))
-	}
-	e.matchStamp++
-	if e.matchStamp == 0 {
-		clear(e.ruleStamp)
-		e.matchStamp = 1
-	}
-	stamp := e.matchStamp
-	matched := e.matchedBuf[:0]
-	ruleStamp := e.ruleStamp
-	rulePos := e.rulePos
-	visit := func(bucket []cssIndexedSelector) {
-		for _, cand := range bucket {
-			ri := cand.ruleIdx
-			if ruleStamp[ri] == stamp && matched[rulePos[ri]].spec >= cand.sel.spec {
-				continue
-			}
-			if !matchCSSSelector(cand.sel, chain) {
-				continue
-			}
-			if ruleStamp[ri] == stamp {
-				matched[rulePos[ri]].spec = cand.sel.spec
-				continue
-			}
-			ruleStamp[ri] = stamp
-			rulePos[ri] = int32(len(matched))
-			r := rules[ri]
-			matched = append(matched, matchedRule{spec: cand.sel.spec, order: r.order, decls: r.decls})
-		}
-	}
-	idx := &e.doc.ruleIndex
-	if node.id != "" && len(idx.byID) > 0 {
-		if b := idx.byID[node.id]; len(b) > 0 {
-			visit(b)
-		}
-	}
-	if len(node.classes) > 0 && len(idx.byClass) > 0 {
-		for _, cls := range node.classes {
-			if b := idx.byClass[cls]; len(b) > 0 {
-				visit(b)
-			}
-		}
-	}
-	if len(idx.byTag) > 0 {
-		if b := idx.byTag[node.tag]; len(b) > 0 {
-			visit(b)
-		}
-	}
-	if len(idx.universal) > 0 {
-		visit(idx.universal)
-	}
-	e.matchedBuf = matched
-	if len(matched) > 1 {
-		slices.SortFunc(matched, func(a, b matchedRule) int {
-			if c := cmp.Compare(a.spec, b.spec); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.order, b.order)
-		})
-	}
-	return matched
-}
-
-// resolveStyle 按表现属性、匹配<style>规则（按特异性与顺序）与内联style优先级合并节点样式
-// 入参: node 目标节点, parent 父样式, chain 从根到当前节点的祖先路径
-// 返回: computedStyle 最终计算样式
-func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*svgNode) computedStyle {
-	st := inheritStyle(parent)
-	for k, v := range node.attrs {
-		applyStyleProp(&st, k, v, parent, e.dpi)
-	}
-	if len(e.doc.rules) > 0 {
-		for _, mr := range e.matchCSSRules(node, chain) {
-			for k, v := range mr.decls {
-				applyStyleProp(&st, k, v, parent, e.dpi)
-			}
-		}
-	}
-	for k, v := range node.inline {
-		applyStyleProp(&st, k, v, parent, e.dpi)
-	}
-	return st
 }
 
 // applyStyleProp 将单条样式或表现属性应用至计算样式结构体
 // 入参: st 目标样式指针, k 小写属性名, v 属性值, parent 父样式, dpi 分辨率
 func applyStyleProp(st *computedStyle, k, v string, parent computedStyle, dpi float64) {
 	val := strings.TrimSpace(v)
-	if val == "" || strings.EqualFold(val, "inherit") {
+	if val == "" {
+		return
+	}
+	if strings.EqualFold(val, "inherit") {
+		applyInheritProp(st, k, parent)
 		return
 	}
 	switch k {
@@ -400,7 +329,254 @@ func applyStyleProp(st *computedStyle, k, v string, parent computedStyle, dpi fl
 		st.fontStyle = val
 	case "text-anchor":
 		st.textAnchor = strings.ToLower(val)
+	case "transform":
+		if strings.EqualFold(val, "none") {
+			st.transform = ""
+		} else {
+			st.transform = val
+		}
+	case "overflow":
+		st.overflow = strings.ToLower(val)
 	}
+}
+
+// collectNodeText 按XML文档顺序递归拼接<text>与子<tspan>中的字符文本
+// 入参: sb 字符串构建器, node 当前节点
+func collectNodeText(sb *strings.Builder, node *svgNode) {
+	if node.text != "" {
+		sb.WriteString(node.text)
+	}
+	for _, ch := range node.children {
+		switch ch.tag {
+		case "#text":
+			sb.WriteString(ch.text)
+		case "tspan", "a":
+			collectNodeText(sb, ch)
+		}
+	}
+}
+
+// strokeBeforeFill 判断SVG 2 paint-order属性是否要求描边先于填充绘制
+// 入参: order paint-order属性值
+// 返回: bool 是否先描边后填充
+func strokeBeforeFill(order string) bool {
+	if order == "" || order == "normal" {
+		return false
+	}
+	for tok := range strings.FieldsSeq(order) {
+		switch tok {
+		case "stroke":
+			return true
+		case "fill":
+			return false
+		}
+	}
+	return false
+}
+
+// chainAttr 在继承链中查找首个非空属性值
+// 入参: chain 节点继承链, key 小写属性名
+// 返回: string 属性值, bool 是否存在
+func chainAttr(chain []*svgNode, key string) (string, bool) {
+	for _, n := range chain {
+		if v := strings.TrimSpace(n.attrs[key]); v != "" {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// parseSpreadMethod 从渐变继承链解析SVG spreadMethod延展模式
+// 入参: chain 渐变节点链
+// 返回: gfxgo.SpreadMode 延展模式
+func parseSpreadMethod(chain []*svgNode) gfxgo.SpreadMode {
+	if raw, ok := chainAttr(chain, "spreadmethod"); ok {
+		switch strings.ToLower(raw) {
+		case "reflect":
+			return gfxgo.SpreadReflect
+		case "repeat":
+			return gfxgo.SpreadRepeat
+		}
+	}
+	return gfxgo.SpreadPad
+}
+
+// parseColorInterpolation 从渐变继承链解析SVG color-interpolation插值空间
+// 入参: chain 渐变节点链
+// 返回: gfxgo.GradientInterpolation 渐变插值空间
+func parseColorInterpolation(chain []*svgNode) gfxgo.GradientInterpolation {
+	for _, n := range chain {
+		if v := strings.TrimSpace(n.inline["color-interpolation"]); v != "" {
+			if strings.EqualFold(v, "linearRGB") {
+				return gfxgo.GradientInterpLinear
+			}
+			return gfxgo.GradientInterpSRGB
+		}
+		if v := strings.TrimSpace(n.attrs["color-interpolation"]); v != "" {
+			if strings.EqualFold(v, "linearRGB") {
+				return gfxgo.GradientInterpLinear
+			}
+			return gfxgo.GradientInterpSRGB
+		}
+	}
+	return gfxgo.GradientInterpSRGB
+}
+
+// BuildScene 根据已解析的Document树按解码选项构建不可变gfxgo.Scene
+// 入参: ctx 取消Context, opts 解码与扩展回调选项
+// 返回: *gfxgo.Scene 场景对象, error 求值或取消错误
+func (d *Document) BuildScene(ctx context.Context, opts DecodeOptions) (*gfxgo.Scene, error) {
+	if d == nil || d.root == nil {
+		return nil, gfxgo.ErrInvalid
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dpi := opts.DPI
+	if dpi <= 0 {
+		dpi = d.dpi
+	}
+	if dpi <= 0 {
+		dpi = 96
+	}
+	curColor := gfxgo.Black
+	if opts.CurrentColor != nil {
+		curColor = *opts.CurrentColor
+	}
+	ev := &evaluator{
+		ctx:       ctx,
+		doc:       d,
+		opts:      opts,
+		dpi:       dpi,
+		activeIDs: make(map[string]bool),
+		chain:     make([]*svgNode, 1, 16),
+	}
+	ev.chain[0] = d.root
+	rec := gfxgo.NewRecorder()
+	base := defaultStyle(curColor)
+	rootStyle := ev.resolveStyle(d.root, base, ev.chain)
+	if strings.EqualFold(rootStyle.display, "none") {
+		return rec.Finish(), nil
+	}
+	vpW, vpH := d.width, d.height
+	if d.hasViewBox {
+		vpW, vpH = d.viewBox.Width(), d.viewBox.Height()
+	}
+	hasRootTransform := false
+	if d.hasViewBox && d.width > 0 && d.height > 0 {
+		m := computeViewBoxMatrix(d.viewBox, gfxgo.RectXYWH(0, 0, d.width, d.height), d.preserveAspectRatio)
+		if !m.IsIdentity() {
+			rec.Save()
+			rec.Concat(m)
+			hasRootTransform = true
+		}
+	}
+	for _, child := range d.root.children {
+		if err := ev.evalNode(rec, child, rootStyle, vpW, vpH); err != nil {
+			return nil, err
+		}
+	}
+	if hasRootTransform {
+		rec.Restore()
+	}
+	return rec.Finish(), nil
+}
+
+// matchCSSRules 通过规则桶索引O(1)检索匹配当前节点的CSS规则并按特异性与声明序排序
+// 入参: node 目标节点, chain 从根到当前节点的祖先路径
+// 返回: []matchedRule 复用缓冲中按优先级排序的命中规则切片
+func (e *evaluator) matchCSSRules(node *svgNode, chain []*svgNode) []matchedRule {
+	rules := e.doc.rules
+	if len(rules) == 0 {
+		return nil
+	}
+	if len(e.ruleStamp) < len(rules) {
+		e.ruleStamp = make([]uint32, len(rules))
+		e.rulePos = make([]int32, len(rules))
+	}
+	e.matchStamp++
+	if e.matchStamp == 0 {
+		clear(e.ruleStamp)
+		e.matchStamp = 1
+	}
+	stamp := e.matchStamp
+	matched := e.matchedBuf[:0]
+	ruleStamp := e.ruleStamp
+	rulePos := e.rulePos
+	visit := func(bucket []cssIndexedSelector) {
+		for _, cand := range bucket {
+			ri := cand.ruleIdx
+			if ruleStamp[ri] == stamp && matched[rulePos[ri]].spec >= cand.sel.spec {
+				continue
+			}
+			if !matchCSSSelector(cand.sel, chain) {
+				continue
+			}
+			if ruleStamp[ri] == stamp {
+				matched[rulePos[ri]].spec = cand.sel.spec
+				continue
+			}
+			ruleStamp[ri] = stamp
+			rulePos[ri] = int32(len(matched))
+			r := rules[ri]
+			matched = append(matched, matchedRule{spec: cand.sel.spec, order: r.order, decls: r.decls})
+		}
+	}
+	idx := &e.doc.ruleIndex
+	if node.id != "" && len(idx.byID) > 0 {
+		if b := idx.byID[node.id]; len(b) > 0 {
+			visit(b)
+		}
+	}
+	if len(node.classes) > 0 && len(idx.byClass) > 0 {
+		for _, cls := range node.classes {
+			if b := idx.byClass[cls]; len(b) > 0 {
+				visit(b)
+			}
+		}
+	}
+	if len(idx.byTag) > 0 {
+		if b := idx.byTag[node.tag]; len(b) > 0 {
+			visit(b)
+		}
+	}
+	if len(idx.universal) > 0 {
+		visit(idx.universal)
+	}
+	e.matchedBuf = matched
+	if len(matched) > 1 {
+		slices.SortFunc(matched, func(a, b matchedRule) int {
+			if c := cmp.Compare(a.spec, b.spec); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.order, b.order)
+		})
+	}
+	return matched
+}
+
+// resolveStyle 按表现属性、匹配<style>规则（按特异性与顺序）与内联style优先级合并节点样式
+// 入参: node 目标节点, parent 父样式, chain 从根到当前节点的祖先路径
+// 返回: computedStyle 最终计算样式
+func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*svgNode) computedStyle {
+	st := inheritStyle(parent)
+	for k, v := range node.attrs {
+		applyStyleProp(&st, k, v, parent, e.dpi)
+	}
+	if len(e.doc.rules) > 0 {
+		for _, mr := range e.matchCSSRules(node, chain) {
+			for k, v := range mr.decls {
+				applyStyleProp(&st, k, v, parent, e.dpi)
+			}
+		}
+	}
+	for k, v := range node.inline {
+		applyStyleProp(&st, k, v, parent, e.dpi)
+	}
+	return st
 }
 
 // evalNode 求值单个SVG元素，处理变换、图层裁剪蒙版混合及各类图元绘制
@@ -414,7 +590,7 @@ func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computed
 		}
 	}
 	switch node.tag {
-	case "defs", "symbol", "style", "title", "desc", "metadata", "script",
+	case "#text", "defs", "symbol", "style", "title", "desc", "metadata", "script",
 		"lineargradient", "radialgradient", "pattern", "clippath", "mask", "filter":
 		return nil
 	}
@@ -434,7 +610,7 @@ func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent c
 		return nil
 	}
 	hasTransform := false
-	if tr := strings.TrimSpace(node.attrs["transform"]); tr != "" {
+	if tr := strings.TrimSpace(st.transform); tr != "" {
 		if m := parseTransform(tr); !m.IsIdentity() {
 			rec.Save()
 			rec.Concat(m)
@@ -442,12 +618,55 @@ func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent c
 		}
 	}
 	shapePath, isShape := e.buildShapePath(node, st.fontSize, vpW, vpH)
+	visible := st.visibility != "hidden" && st.visibility != "collapse"
 	var elemBBox gfxgo.Rect
+	var preRecScene *gfxgo.Scene
 	if isShape {
 		elemBBox = shapePath.Bounds()
 	} else if node.tag == "image" || node.tag == "foreignobject" {
 		elemBBox = e.nodeBoxRect(node, st.fontSize, vpW, vpH)
+	} else if st.clipPath != "" || st.mask != "" {
+		subRec := gfxgo.NewRecorder()
+		if err := e.evalNodeBody(subRec, node, st, shapePath, isShape, visible, vpW, vpH); err != nil {
+			if hasTransform {
+				rec.Restore()
+			}
+			return err
+		}
+		preRecScene = subRec.Finish()
+		elemBBox = preRecScene.Bounds()
 	}
+	layerSpec, needLayer, err := e.buildNodeLayerSpec(st, elemBBox, vpW, vpH)
+	if err != nil {
+		if hasTransform {
+			rec.Restore()
+		}
+		return err
+	}
+	if needLayer {
+		rec.PushLayer(layerSpec)
+	}
+	var evalErr error
+	if preRecScene != nil {
+		if !preRecScene.Empty() {
+			rec.DrawScene(preRecScene, gfxgo.Identity(), 1)
+		}
+	} else {
+		evalErr = e.evalNodeBody(rec, node, st, shapePath, isShape, visible, vpW, vpH)
+	}
+	if needLayer {
+		rec.PopLayer()
+	}
+	if hasTransform {
+		rec.Restore()
+	}
+	return evalErr
+}
+
+// buildNodeLayerSpec 按计算样式与元素局部包围盒构造图层规格（含透明度、混合模式、裁剪、软蒙版与滤镜）
+// 入参: st 元素计算样式, elemBBox 元素局部包围盒, vpW 视口宽, vpH 视口高
+// 返回: gfxgo.LayerSpec 图层规格, bool 是否需要离屏或裁剪图层, error 解析错误
+func (e *evaluator) buildNodeLayerSpec(st computedStyle, elemBBox gfxgo.Rect, vpW, vpH float64) (gfxgo.LayerSpec, bool, error) {
 	var layerSpec gfxgo.LayerSpec
 	needLayer := false
 	if st.opacity < 1-1e-4 {
@@ -473,10 +692,7 @@ func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent c
 	if st.mask != "" {
 		sm, err := e.resolveSoftMask(st.mask, elemBBox, vpW, vpH)
 		if err != nil {
-			if hasTransform {
-				rec.Restore()
-			}
-			return err
+			return gfxgo.LayerSpec{}, false, err
 		}
 		if sm != nil {
 			layerSpec.Mask = sm
@@ -487,10 +703,7 @@ func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent c
 		if fNode := e.doc.defs[st.filter]; fNode != nil && fNode.tag == "filter" {
 			flt, err := e.opts.ResolveFilter(e.ctx, FilterDef{ID: fNode.id, Attrs: maps.Clone(fNode.attrs), RawXML: bytes.Clone(fNode.rawXML)})
 			if err != nil {
-				if hasTransform {
-					rec.Restore()
-				}
-				return err
+				return gfxgo.LayerSpec{}, false, err
 			}
 			if flt != nil {
 				layerSpec.Filter = flt
@@ -498,46 +711,42 @@ func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent c
 			}
 		}
 	}
-	if needLayer {
-		rec.PushLayer(layerSpec)
-	}
-	visible := st.visibility != "hidden" && st.visibility != "collapse"
-	var evalErr error
+	return layerSpec, needLayer, nil
+}
+
+// evalNodeBody 求值单个SVG节点的主体绘制内容（不含节点自身变换与外层图层）
+// 入参: rec 场景录制器, node 当前节点, st 计算样式, shapePath 预构建图形路径, isShape 是否基本图形, visible 是否可见, vpW 视口宽, vpH 视口高
+// 返回: error 求值或取消错误
+func (e *evaluator) evalNodeBody(rec *gfxgo.Recorder, node *svgNode, st computedStyle, shapePath gfxgo.Path, isShape, visible bool, vpW, vpH float64) error {
 	switch {
 	case isShape:
 		if visible && !shapePath.Empty() {
-			evalErr = e.drawShape(rec, shapePath, st, vpW, vpH)
+			return e.drawShape(rec, shapePath, st, vpW, vpH)
 		}
 	case node.tag == "g" || node.tag == "a":
 		for _, child := range node.children {
-			if evalErr = e.evalNode(rec, child, st, vpW, vpH); evalErr != nil {
-				break
+			if err := e.evalNode(rec, child, st, vpW, vpH); err != nil {
+				return err
 			}
 		}
 	case node.tag == "svg":
-		evalErr = e.evalNestedSVG(rec, node, st, vpW, vpH)
+		return e.evalNestedSVG(rec, node, st, vpW, vpH)
 	case node.tag == "use":
-		evalErr = e.evalUse(rec, node, st, vpW, vpH)
+		return e.evalUse(rec, node, st, vpW, vpH)
 	case node.tag == "image":
 		if visible {
-			evalErr = e.evalImage(rec, node, st, vpW, vpH)
+			return e.evalImage(rec, node, st, vpW, vpH)
 		}
 	case node.tag == "text":
 		if visible {
-			evalErr = e.evalText(rec, node, st, vpW, vpH)
+			return e.evalText(rec, node, st, vpW, vpH)
 		}
 	case node.tag == "foreignobject":
 		if visible {
-			evalErr = e.evalForeignObject(rec, node, st.fontSize, vpW, vpH)
+			return e.evalForeignObject(rec, node, st.fontSize, vpW, vpH)
 		}
 	}
-	if needLayer {
-		rec.PopLayer()
-	}
-	if hasTransform {
-		rec.Restore()
-	}
-	return evalErr
+	return nil
 }
 
 // evalNestedSVG 求值嵌套<svg>元素的局部坐标定位、视口裁剪与viewBox缩放
@@ -601,13 +810,23 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 	}
 	var err error
 	if target.tag == "symbol" || target.tag == "svg" {
+		prevLen := len(e.chain)
+		e.chain = append(e.chain, target)
+		defer func() {
+			e.chain = e.chain[:prevLen]
+		}()
+		targetStyle := e.resolveStyle(target, st, e.chain)
+		if targetStyle.display == "none" || targetStyle.opacity <= 0 {
+			rec.Restore()
+			return nil
+		}
 		w, okW := parseLength(node.attrs["width"], vpW, st.fontSize, e.dpi)
 		h, okH := parseLength(node.attrs["height"], vpH, st.fontSize, e.dpi)
 		if !okW {
-			w, okW = parseLength(target.attrs["width"], vpW, st.fontSize, e.dpi)
+			w, okW = parseLength(target.attrs["width"], vpW, targetStyle.fontSize, e.dpi)
 		}
 		if !okH {
-			h, okH = parseLength(target.attrs["height"], vpH, st.fontSize, e.dpi)
+			h, okH = parseLength(target.attrs["height"], vpH, targetStyle.fontSize, e.dpi)
 		}
 		vb, hasVB := parseViewBox(target.attrs["viewbox"])
 		if !okW {
@@ -624,20 +843,45 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 				h = vpH
 			}
 		}
+		if w <= 0 || h <= 0 {
+			rec.Restore()
+			return nil
+		}
+		if tr := strings.TrimSpace(targetStyle.transform); tr != "" {
+			if m := parseTransform(tr); !m.IsIdentity() {
+				rec.Concat(m)
+			}
+		}
+		layerSpec, needLayer, lerr := e.buildNodeLayerSpec(targetStyle, gfxgo.RectXYWH(0, 0, w, h), vpW, vpH)
+		if lerr != nil {
+			rec.Restore()
+			return lerr
+		}
+		if needLayer {
+			rec.PushLayer(layerSpec)
+		}
+		clipViewport := !strings.EqualFold(targetStyle.overflow, "visible")
+		if clipViewport {
+			var cb gfxgo.PathBuilder
+			cb.AddRect(gfxgo.RectXYWH(0, 0, w, h))
+			rec.PushLayer(gfxgo.LayerSpec{Clip: cb.Build(), ClipRule: gfxgo.FillNonZero})
+		}
 		childW, childH := w, h
-		if hasVB && w > 0 && h > 0 {
+		if hasVB {
 			rec.Concat(computeViewBoxMatrix(vb, gfxgo.RectXYWH(0, 0, w, h), target.attrs["preserveaspectratio"]))
 			childW, childH = vb.Width(), vb.Height()
 		}
-		prevLen := len(e.chain)
-		e.chain = append(e.chain, target)
-		targetStyle := e.resolveStyle(target, st, e.chain)
 		for _, child := range target.children {
 			if err = e.evalNode(rec, child, targetStyle, childW, childH); err != nil {
 				break
 			}
 		}
-		e.chain = e.chain[:prevLen]
+		if clipViewport {
+			rec.PopLayer()
+		}
+		if needLayer {
+			rec.PopLayer()
+		}
 	} else {
 		err = e.evalNode(rec, target, st, vpW, vpH)
 	}
@@ -687,10 +931,13 @@ func (e *evaluator) evalImage(rec *gfxgo.Recorder, node *svgNode, st computedSty
 	return nil
 }
 
-// loadImageSurface 优先解码内联data URI图像，其他引用交由ResolveImage回调解析
+// loadImageSurface 优先解码内联data URI图像并传播上下文取消错误，其他引用交由ResolveImage回调解析
 // 入参: href 图像引用地址
-// 返回: *gfxgo.Surface 图像表面, error 解码或回调错误
+// 返回: *gfxgo.Surface 图像表面, error 解码、取消或回调错误
 func (e *evaluator) loadImageSurface(href string) (*gfxgo.Surface, error) {
+	if err := e.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.HasPrefix(strings.ToLower(href), "data:") {
 		comma := strings.IndexByte(href, ',')
 		if comma < 0 {
@@ -715,15 +962,24 @@ func (e *evaluator) loadImageSurface(href string) (*gfxgo.Surface, error) {
 			}
 			data = decoded
 		} else {
-			unescaped, err := url.QueryUnescape(payload)
+			unescaped, err := url.PathUnescape(payload)
 			if err != nil {
 				return nil, nil
 			}
 			data = []byte(unescaped)
 		}
+		if err := e.ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' && data[4] == 0x0d && data[5] == 0x0a && data[6] == 0x1a && data[7] == 0x0a {
 			surf, err := gfxgo.DecodePNGToSurfaceContext(e.ctx, data)
 			if err != nil {
+				if e.ctx.Err() != nil {
+					return nil, e.ctx.Err()
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				return nil, nil
 			}
 			return surf, nil
@@ -731,6 +987,12 @@ func (e *evaluator) loadImageSurface(href string) (*gfxgo.Surface, error) {
 		if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
 			surf, err := gfxgo.DecodeJPEGToSurfaceContext(e.ctx, data, gfxgo.JPEGDecodeOptions{})
 			if err != nil {
+				if e.ctx.Err() != nil {
+					return nil, e.ctx.Err()
+				}
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, err
+				}
 				return nil, nil
 			}
 			return surf, nil
@@ -739,7 +1001,17 @@ func (e *evaluator) loadImageSurface(href string) (*gfxgo.Surface, error) {
 		if err != nil {
 			return nil, nil
 		}
-		return gfxgo.SurfaceFromImage(img, gfxgo.SRGB())
+		surf, err := gfxgo.SurfaceFromImageContext(e.ctx, img, gfxgo.SRGB())
+		if err != nil {
+			if e.ctx.Err() != nil {
+				return nil, e.ctx.Err()
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			return nil, nil
+		}
+		return surf, nil
 	}
 	if e.opts.ResolveImage != nil {
 		return e.opts.ResolveImage(e.ctx, href)
@@ -776,17 +1048,6 @@ func (e *evaluator) evalText(rec *gfxgo.Recorder, node *svgNode, st computedStyl
 		return err
 	}
 	return e.drawShape(rec, p, st, vpW, vpH)
-}
-
-// collectNodeText 递归拼接<text>及子<tspan>中的字符文本
-// 入参: sb 字符串构建器, node 当前节点
-func collectNodeText(sb *strings.Builder, node *svgNode) {
-	sb.WriteString(node.text)
-	for _, ch := range node.children {
-		if ch.tag == "tspan" {
-			collectNodeText(sb, ch)
-		}
-	}
 }
 
 // evalForeignObject 通过可选ResolveForeignObject回调渲染外部嵌入对象子场景
@@ -971,24 +1232,6 @@ func (e *evaluator) drawShape(rec *gfxgo.Recorder, path gfxgo.Path, st computedS
 	return drawStroke()
 }
 
-// strokeBeforeFill 判断SVG 2 paint-order属性是否要求描边先于填充绘制
-// 入参: order paint-order属性值
-// 返回: bool 是否先描边后填充
-func strokeBeforeFill(order string) bool {
-	if order == "" || order == "normal" {
-		return false
-	}
-	for tok := range strings.FieldsSeq(order) {
-		switch tok {
-		case "stroke":
-			return true
-		case "fill":
-			return false
-		}
-	}
-	return false
-}
-
 // resolvePaint 将SVG fill或stroke属性解析为gfxgo.Paint（支持纯色、渐变与底纹及回退色）
 // 入参: raw 画刷属性文本, opacity 独立透明度, curColor 当前color, bbox 元素包围盒, vpW 视口宽, vpH 视口高
 // 返回: gfxgo.Paint 着色器, bool 是否可见有效, error 求值错误
@@ -1047,18 +1290,6 @@ func (e *evaluator) collectGradientChain(node *svgNode) []*svgNode {
 		cur = next
 	}
 	return chain
-}
-
-// chainAttr 在继承链中查找首个非空属性值
-// 入参: chain 节点继承链, key 小写属性名
-// 返回: string 属性值, bool 是否存在
-func chainAttr(chain []*svgNode, key string) (string, bool) {
-	for _, n := range chain {
-		if v := strings.TrimSpace(n.attrs[key]); v != "" {
-			return v, true
-		}
-	}
-	return "", false
 }
 
 // resolveGradientStops 从渐变继承链提取规范化色标序列并应用画刷透明度
@@ -1169,6 +1400,7 @@ func (e *evaluator) resolveLinearGradient(node *svgNode, opacity float32, curCol
 	}
 	spread := parseSpreadMethod(chain)
 	paint := gfxgo.LinearGradient(gfxgo.Pt(x1, y1), gfxgo.Pt(x2, y2), stops, spread)
+	paint.Gradient.Interp = parseColorInterpolation(chain)
 	mat := gfxgo.Identity()
 	if !userSpace {
 		mat = gfxgo.Translate(bbox.Min.X, bbox.Min.Y).Mul(gfxgo.Scale(bbox.Width(), bbox.Height()))
@@ -1232,6 +1464,7 @@ func (e *evaluator) resolveRadialGradient(node *svgNode, opacity float32, curCol
 	}
 	spread := parseSpreadMethod(chain)
 	paint := gfxgo.RadialGradient(gfxgo.Pt(fx, fy), fr, gfxgo.Pt(cx, cy), r, stops, spread)
+	paint.Gradient.Interp = parseColorInterpolation(chain)
 	mat := gfxgo.Identity()
 	if !userSpace {
 		mat = gfxgo.Translate(bbox.Min.X, bbox.Min.Y).Mul(gfxgo.Scale(bbox.Width(), bbox.Height()))
@@ -1241,21 +1474,6 @@ func (e *evaluator) resolveRadialGradient(node *svgNode, opacity float32, curCol
 	}
 	paint.Gradient.Matrix = mat
 	return paint, true
-}
-
-// parseSpreadMethod 从渐变继承链解析SVG spreadMethod延展模式
-// 入参: chain 渐变节点链
-// 返回: gfxgo.SpreadMode 延展模式
-func parseSpreadMethod(chain []*svgNode) gfxgo.SpreadMode {
-	if raw, ok := chainAttr(chain, "spreadmethod"); ok {
-		switch strings.ToLower(raw) {
-		case "reflect":
-			return gfxgo.SpreadReflect
-		case "repeat":
-			return gfxgo.SpreadRepeat
-		}
-	}
-	return gfxgo.SpreadPad
 }
 
 // resolvePattern 解析<pattern>平铺底纹及其href继承链为gfxgo.PaintPattern
@@ -1372,7 +1590,7 @@ func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxg
 	}), true, nil
 }
 
-// resolveClipPath 解析<clipPath>定义及其嵌套裁剪为合并后的gfxgo.Path与裁剪规则
+// resolveClipPath 解析<clipPath>定义及其嵌套裁剪为精确几何并集路径与裁剪规则
 // 入参: id clipPath定义ID, bbox 目标元素包围盒, vpW 视口宽, vpH 视口高
 // 返回: gfxgo.Path 裁剪路径, gfxgo.FillRule 裁剪填充规则, bool 是否有效
 func (e *evaluator) resolveClipPath(id string, bbox gfxgo.Rect, vpW, vpH float64) (gfxgo.Path, gfxgo.FillRule, bool) {
@@ -1385,6 +1603,15 @@ func (e *evaluator) resolveClipPath(id string, bbox gfxgo.Rect, vpW, vpH float64
 	}
 	e.activeIDs[id] = true
 	defer delete(e.activeIDs, id)
+	savedChain := e.chain
+	e.chain = []*svgNode{node}
+	cpStyle := e.resolveStyle(node, defaultStyle(gfxgo.Black), e.chain)
+	defer func() {
+		e.chain = savedChain
+	}()
+	if cpStyle.display == "none" {
+		return gfxgo.Path{}, gfxgo.FillNonZero, false
+	}
 	objBox := strings.EqualFold(strings.TrimSpace(node.attrs["clippathunits"]), "objectBoundingBox")
 	if objBox && bbox.Empty() {
 		return gfxgo.Path{}, gfxgo.FillNonZero, false
@@ -1393,70 +1620,125 @@ func (e *evaluator) resolveClipPath(id string, bbox gfxgo.Rect, vpW, vpH float64
 	if objBox {
 		cW, cH = 1, 1
 	}
-	var pb gfxgo.PathBuilder
+	var items []clipShapeItem
+	e.collectClipShapes(&items, node, cpStyle, gfxgo.Identity(), cW, cH)
+	if len(items) == 0 {
+		return gfxgo.Path{}, gfxgo.FillNonZero, false
+	}
+	var path gfxgo.Path
 	rule := gfxgo.FillNonZero
-	e.collectClipShapes(&pb, &rule, node, gfxgo.Identity(), cW, cH)
-	path := pb.Build()
+	if len(items) == 1 {
+		path = items[0].path
+		rule = items[0].rule
+	} else {
+		hasAcc := false
+		for _, it := range items {
+			p := it.path
+			if it.rule == gfxgo.FillEvenOdd {
+				if simp, err := gfxgo.Simplify(p, gfxgo.FillEvenOdd, 0.05); err == nil && !simp.Empty() {
+					p = simp
+				}
+			}
+			if !hasAcc {
+				path = p
+				hasAcc = true
+				continue
+			}
+			if uni, err := gfxgo.Combine(path, p, gfxgo.BoolUnion, 0.05); err == nil && !uni.Empty() {
+				path = uni
+			} else {
+				var pb gfxgo.PathBuilder
+				pb.AddPath(path, gfxgo.Identity())
+				pb.AddPath(p, gfxgo.Identity())
+				path = pb.Build()
+			}
+		}
+	}
 	if path.Empty() {
 		return gfxgo.Path{}, gfxgo.FillNonZero, false
 	}
 	if objBox {
 		path = path.Transform(gfxgo.Translate(bbox.Min.X, bbox.Min.Y).Mul(gfxgo.Scale(bbox.Width(), bbox.Height())))
 	}
-	if tr := strings.TrimSpace(node.attrs["transform"]); tr != "" {
+	if tr := strings.TrimSpace(cpStyle.transform); tr != "" {
 		path = path.Transform(parseTransform(tr))
 	}
-	if nested, _, ok := extractURLRef(node.attrs["clip-path"]); ok && nested != "" {
-		if outer, _, ook := e.resolveClipPath(nested, bbox, vpW, vpH); ook && !outer.Empty() {
-			if inter, err := gfxgo.Combine(path, outer, gfxgo.BoolIntersect, 0.01); err == nil {
+	if cpStyle.clipPath != "" {
+		if outer, outerRule, ook := e.resolveClipPath(cpStyle.clipPath, bbox, vpW, vpH); ook && !outer.Empty() {
+			left := path
+			if rule == gfxgo.FillEvenOdd {
+				if simp, err := gfxgo.Simplify(left, gfxgo.FillEvenOdd, 0.05); err == nil && !simp.Empty() {
+					left = simp
+				}
+			}
+			right := outer
+			if outerRule == gfxgo.FillEvenOdd {
+				if simp, err := gfxgo.Simplify(right, gfxgo.FillEvenOdd, 0.05); err == nil && !simp.Empty() {
+					right = simp
+				}
+			}
+			if inter, err := gfxgo.Combine(left, right, gfxgo.BoolIntersect, 0.05); err == nil {
 				path = inter
+				rule = gfxgo.FillNonZero
 			}
 		}
 	}
 	return path, rule, !path.Empty()
 }
 
-// collectClipShapes 递归收集<clipPath>内的基础图元与<use>引用路径
-// 入参: pb 路径构造器, rule 裁剪规则指针, parent 容器节点, mat 累计矩阵, vpW 视口宽, vpH 视口高
-func (e *evaluator) collectClipShapes(pb *gfxgo.PathBuilder, rule *gfxgo.FillRule, parent *svgNode, mat gfxgo.Matrix, vpW, vpH float64) {
+// collectClipShapes 递归收集<clipPath>内全部可见基础图元与<use>引用路径，过滤display=none并保留独立clip-rule与CSS变换
+// 入参: items 输出裁剪形状切片指针, parent 容器节点, parentStyle 父样式, mat 累计矩阵, vpW 视口宽, vpH 视口高
+func (e *evaluator) collectClipShapes(items *[]clipShapeItem, parent *svgNode, parentStyle computedStyle, mat gfxgo.Matrix, vpW, vpH float64) {
 	for _, ch := range parent.children {
-		m := mat
-		if tr := strings.TrimSpace(ch.attrs["transform"]); tr != "" {
-			m = m.Mul(parseTransform(tr))
+		if ch.tag == "#text" {
+			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(ch.attrs["clip-rule"]), "evenodd") || strings.EqualFold(strings.TrimSpace(ch.inline["clip-rule"]), "evenodd") {
-			*rule = gfxgo.FillEvenOdd
+		prevLen := len(e.chain)
+		e.chain = append(e.chain, ch)
+		chStyle := e.resolveStyle(ch, parentStyle, e.chain)
+		if chStyle.display == "none" {
+			e.chain = e.chain[:prevLen]
+			continue
+		}
+		m := mat
+		if tr := strings.TrimSpace(chStyle.transform); tr != "" {
+			m = m.Mul(parseTransform(tr))
 		}
 		if ch.tag == "use" {
 			ref := strings.TrimPrefix(strings.TrimSpace(ch.attrs["href"]), "#")
-			if ref == "" || e.activeIDs[ref] {
-				continue
-			}
-			if target := e.doc.defs[ref]; target != nil {
-				e.activeIDs[ref] = true
-				um := m
-				ux, _ := parseLength(ch.attrs["x"], vpW, 16, e.dpi)
-				uy, _ := parseLength(ch.attrs["y"], vpH, 16, e.dpi)
-				if ux != 0 || uy != 0 {
-					um = um.Mul(gfxgo.Translate(ux, uy))
-				}
-				if p, ok := e.buildShapePath(target, 16, vpW, vpH); ok && !p.Empty() {
-					if ttr := strings.TrimSpace(target.attrs["transform"]); ttr != "" {
-						um = um.Mul(parseTransform(ttr))
+			if ref != "" && !e.activeIDs[ref] {
+				if target := e.doc.defs[ref]; target != nil {
+					e.activeIDs[ref] = true
+					um := m
+					ux, _ := parseLength(ch.attrs["x"], vpW, chStyle.fontSize, e.dpi)
+					uy, _ := parseLength(ch.attrs["y"], vpH, chStyle.fontSize, e.dpi)
+					if ux != 0 || uy != 0 {
+						um = um.Mul(gfxgo.Translate(ux, uy))
 					}
-					pb.AddPath(p, um)
+					e.chain = append(e.chain, target)
+					tStyle := e.resolveStyle(target, chStyle, e.chain)
+					if tStyle.display != "none" {
+						if ttr := strings.TrimSpace(tStyle.transform); ttr != "" {
+							um = um.Mul(parseTransform(ttr))
+						}
+						if p, ok := e.buildShapePath(target, tStyle.fontSize, vpW, vpH); ok && !p.Empty() {
+							*items = append(*items, clipShapeItem{path: p.Transform(um), rule: tStyle.clipRule})
+						}
+					}
+					delete(e.activeIDs, ref)
 				}
-				delete(e.activeIDs, ref)
 			}
+			e.chain = e.chain[:prevLen]
 			continue
 		}
-		if p, ok := e.buildShapePath(ch, 16, vpW, vpH); ok && !p.Empty() {
-			pb.AddPath(p, m)
+		if p, ok := e.buildShapePath(ch, chStyle.fontSize, vpW, vpH); ok && !p.Empty() {
+			*items = append(*items, clipShapeItem{path: p.Transform(m), rule: chStyle.clipRule})
 		}
+		e.chain = e.chain[:prevLen]
 	}
 }
 
-// resolveSoftMask 解析<mask>定义（支持alpha与luminance模式及objectBoundingBox）为gfxgo.SoftMask
+// resolveSoftMask 解析<mask>定义（含maskUnits范围裁剪、maskContentUnits及alpha/luminance模式）为gfxgo.SoftMask
 // 入参: id mask定义ID, bbox 目标元素包围盒, vpW 视口宽, vpH 视口高
 // 返回: *gfxgo.SoftMask 软蒙版配置, error 求值错误
 func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64) (*gfxgo.SoftMask, error) {
@@ -1476,7 +1758,71 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 	if st.maskType == "alpha" {
 		mode = gfxgo.MaskAlpha
 	}
+	maskUserSpace := strings.EqualFold(strings.TrimSpace(node.attrs["maskunits"]), "userSpaceOnUse")
+	var clipRect gfxgo.Rect
+	hasClipRect := false
+	emptyMask := false
+	if maskUserSpace {
+		mx, hasX := parseLength(node.attrs["x"], vpW, st.fontSize, e.dpi)
+		if !hasX {
+			mx = -0.1 * vpW
+		}
+		my, hasY := parseLength(node.attrs["y"], vpH, st.fontSize, e.dpi)
+		if !hasY {
+			my = -0.1 * vpH
+		}
+		mw, hasW := parseLength(node.attrs["width"], vpW, st.fontSize, e.dpi)
+		if !hasW {
+			mw = 1.2 * vpW
+		}
+		mh, hasH := parseLength(node.attrs["height"], vpH, st.fontSize, e.dpi)
+		if !hasH {
+			mh = 1.2 * vpH
+		}
+		if mw <= 0 || mh <= 0 {
+			emptyMask = true
+		} else {
+			clipRect = gfxgo.RectXYWH(mx, my, mw, mh)
+			hasClipRect = true
+		}
+	} else if !bbox.Empty() {
+		mx, hasX := parseLength(node.attrs["x"], 1, st.fontSize, e.dpi)
+		if !hasX {
+			mx = -0.1
+		}
+		my, hasY := parseLength(node.attrs["y"], 1, st.fontSize, e.dpi)
+		if !hasY {
+			my = -0.1
+		}
+		mw, hasW := parseLength(node.attrs["width"], 1, st.fontSize, e.dpi)
+		if !hasW {
+			mw = 1.2
+		}
+		mh, hasH := parseLength(node.attrs["height"], 1, st.fontSize, e.dpi)
+		if !hasH {
+			mh = 1.2
+		}
+		if mw <= 0 || mh <= 0 {
+			emptyMask = true
+		} else {
+			clipRect = gfxgo.RectXYWH(bbox.Min.X+mx*bbox.Width(), bbox.Min.Y+my*bbox.Height(), mw*bbox.Width(), mh*bbox.Height())
+			hasClipRect = true
+		}
+	}
 	subRec := gfxgo.NewRecorder()
+	if emptyMask {
+		e.chain = savedChain
+		return &gfxgo.SoftMask{
+			Scene:  subRec.Finish(),
+			Mode:   mode,
+			Matrix: gfxgo.Identity(),
+		}, nil
+	}
+	if hasClipRect {
+		var cb gfxgo.PathBuilder
+		cb.AddRect(clipRect)
+		subRec.PushLayer(gfxgo.LayerSpec{Clip: cb.Build(), ClipRule: gfxgo.FillNonZero})
+	}
 	cW, cH := vpW, vpH
 	if strings.EqualFold(strings.TrimSpace(node.attrs["maskcontentunits"]), "objectBoundingBox") && !bbox.Empty() {
 		subRec.Concat(gfxgo.Translate(bbox.Min.X, bbox.Min.Y).Mul(gfxgo.Scale(bbox.Width(), bbox.Height())))
@@ -1487,6 +1833,9 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 		if maskErr = e.evalNode(subRec, ch, st, cW, cH); maskErr != nil {
 			break
 		}
+	}
+	if hasClipRect {
+		subRec.PopLayer()
 	}
 	e.chain = savedChain
 	if maskErr != nil {

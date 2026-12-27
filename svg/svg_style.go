@@ -257,7 +257,7 @@ func computeViewBoxMatrix(vb, dst gfxgo.Rect, par string) gfxgo.Matrix {
 	return gfxgo.Translate(tx, ty).Mul(gfxgo.Scale(scale, scale))
 }
 
-// parseTransform 解析SVG transform属性中的全部变换函数并按序累乘
+// parseTransform 解析SVG与CSS transform属性中的全部变换函数并按序累乘
 // 入参: raw transform属性文本
 // 返回: gfxgo.Matrix 组合仿射矩阵
 func parseTransform(raw string) gfxgo.Matrix {
@@ -276,10 +276,32 @@ func parseTransform(raw string) gfxgo.Matrix {
 		if sep := strings.LastIndexAny(name, " \t\r\n,"); sep >= 0 {
 			name = name[sep+1:]
 		}
-		var argBuf [6]float64
-		args := parseNumbersInto(argBuf[:0], s[open+1:open+1+closeIdx])
+		argStr := s[open+1 : open+1+closeIdx]
 		s = s[open+1+closeIdx+1:]
-		switch strings.ToLower(name) {
+		lowerName := strings.ToLower(name)
+		if lowerName == "rotate" || lowerName == "skewx" || lowerName == "skewy" {
+			args := parseTransformAngleArgs(argStr)
+			switch lowerName {
+			case "rotate":
+				if len(args) == 1 {
+					m = m.Mul(gfxgo.Rotate(args[0]))
+				} else if len(args) >= 3 {
+					m = m.Mul(gfxgo.Translate(args[1], args[2])).Mul(gfxgo.Rotate(args[0])).Mul(gfxgo.Translate(-args[1], -args[2]))
+				}
+			case "skewx":
+				if len(args) >= 1 {
+					m = m.Mul(gfxgo.Skew(math.Tan(args[0]), 0))
+				}
+			case "skewy":
+				if len(args) >= 1 {
+					m = m.Mul(gfxgo.Skew(0, math.Tan(args[0])))
+				}
+			}
+			continue
+		}
+		var argBuf [6]float64
+		args := parseNumbersInto(argBuf[:0], argStr)
+		switch lowerName {
 		case "matrix":
 			if len(args) == 6 {
 				m = m.Mul(gfxgo.Affine(args[0], args[1], args[2], args[3], args[4], args[5]))
@@ -290,44 +312,125 @@ func parseTransform(raw string) gfxgo.Matrix {
 			} else if len(args) >= 2 {
 				m = m.Mul(gfxgo.Translate(args[0], args[1]))
 			}
+		case "translatex":
+			if len(args) >= 1 {
+				m = m.Mul(gfxgo.Translate(args[0], 0))
+			}
+		case "translatey":
+			if len(args) >= 1 {
+				m = m.Mul(gfxgo.Translate(0, args[0]))
+			}
 		case "scale":
 			if len(args) == 1 {
 				m = m.Mul(gfxgo.Scale(args[0], args[0]))
 			} else if len(args) >= 2 {
 				m = m.Mul(gfxgo.Scale(args[0], args[1]))
 			}
-		case "rotate":
-			if len(args) == 1 {
-				m = m.Mul(gfxgo.Rotate(args[0] * math.Pi / 180.0))
-			} else if len(args) >= 3 {
-				rad := args[0] * math.Pi / 180.0
-				m = m.Mul(gfxgo.Translate(args[1], args[2])).Mul(gfxgo.Rotate(rad)).Mul(gfxgo.Translate(-args[1], -args[2]))
-			}
-		case "skewx":
+		case "scalex":
 			if len(args) >= 1 {
-				m = m.Mul(gfxgo.Skew(math.Tan(args[0]*math.Pi/180.0), 0))
+				m = m.Mul(gfxgo.Scale(args[0], 1))
 			}
-		case "skewy":
+		case "scaley":
 			if len(args) >= 1 {
-				m = m.Mul(gfxgo.Skew(0, math.Tan(args[0]*math.Pi/180.0)))
+				m = m.Mul(gfxgo.Scale(1, args[0]))
 			}
 		}
 	}
 	return m
 }
 
-// parseInlineStyle 解析内联CSS style声明串为小写属性键值对
+// parseTransformAngleArgs 解析rotate/skew函数参数，首个参数支持deg/rad/grad/turn角度单位并转为弧度
+// 入参: raw 括号内参数文本
+// 返回: []float64 首元素为弧度的参数切片
+func parseTransformAngleArgs(raw string) []float64 {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]float64, 0, len(fields))
+	for i, tok := range fields {
+		if i == 0 {
+			low := strings.ToLower(tok)
+			scale := math.Pi / 180.0
+			switch {
+			case strings.HasSuffix(low, "deg"):
+				low = strings.TrimSuffix(low, "deg")
+			case strings.HasSuffix(low, "grad"):
+				low = strings.TrimSuffix(low, "grad")
+				scale = math.Pi / 200.0
+			case strings.HasSuffix(low, "rad"):
+				low = strings.TrimSuffix(low, "rad")
+				scale = 1.0
+			case strings.HasSuffix(low, "turn"):
+				low = strings.TrimSuffix(low, "turn")
+				scale = 2 * math.Pi
+			}
+			v, err := strconv.ParseFloat(low, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil
+			}
+			out = append(out, v*scale)
+			continue
+		}
+		v, ok := parseLength(tok, 0, 16, 96)
+		if !ok {
+			return out
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// parseInlineStyle 以引号与括号词法感知方式解析内联CSS style声明串，避免截断data URI或字符串内分号
 // 入参: raw style属性文本
-// 返回: map[string]string 属性映射
+// 返回: map[string]string 小写属性映射
 func parseInlineStyle(raw string) map[string]string {
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
 	out := make(map[string]string)
-	for decl := range strings.SplitSeq(raw, ";") {
-		colon := strings.IndexByte(decl, ':')
+	n := len(raw)
+	start := 0
+	var quote byte
+	parenDepth := 0
+	addDecl := func(decl string) {
+		colon := -1
+		var q byte
+		pd := 0
+		for i := 0; i < len(decl); i++ {
+			ch := decl[i]
+			if q != 0 {
+				if ch == '\\' && i+1 < len(decl) {
+					i++
+					continue
+				}
+				if ch == q {
+					q = 0
+				}
+				continue
+			}
+			switch ch {
+			case '\'', '"':
+				q = ch
+			case '(':
+				pd++
+			case ')':
+				if pd > 0 {
+					pd--
+				}
+			case ':':
+				if pd == 0 {
+					colon = i
+				}
+			}
+			if colon >= 0 {
+				break
+			}
+		}
 		if colon < 0 {
-			continue
+			return
 		}
 		k := strings.ToLower(strings.TrimSpace(decl[:colon]))
 		v := strings.TrimSpace(decl[colon+1:])
@@ -338,10 +441,77 @@ func parseInlineStyle(raw string) map[string]string {
 			out[k] = v
 		}
 	}
+	for i := 0; i < n; i++ {
+		ch := raw[i]
+		if quote != 0 {
+			if ch == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '\'', '"':
+			quote = ch
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case ';':
+			if parenDepth == 0 {
+				addDecl(raw[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if start < n {
+		addDecl(raw[start:])
+	}
 	if len(out) == 0 {
 		return nil
 	}
 	return out
+}
+
+// findCSSDelim 在跳过引号字符串与括号内容的前提下查找目标分隔字符位置
+// 入参: s CSS文本, target 目标分隔字节
+// 返回: int 匹配偏移，未找到返回-1
+func findCSSDelim(s string, target byte) int {
+	var quote byte
+	parenDepth := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if quote != 0 {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '\'', '"':
+			quote = ch
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		default:
+			if ch == target && parenDepth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // parseCSSBlock 解析<style>块内的基础CSS规则（支持标签、类、ID、后代组合与逗号分组）
@@ -364,13 +534,13 @@ func parseCSSBlock(text string, startOrder int) []cssRule {
 			i = skipAtRule(clean, i)
 			continue
 		}
-		open := strings.IndexByte(clean[i:], '{')
+		open := findCSSDelim(clean[i:], '{')
 		if open < 0 {
 			break
 		}
 		selText := strings.TrimSpace(clean[i : i+open])
 		i += open + 1
-		closeIdx := strings.IndexByte(clean[i:], '}')
+		closeIdx := findCSSDelim(clean[i:], '}')
 		if closeIdx < 0 {
 			break
 		}

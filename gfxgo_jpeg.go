@@ -352,358 +352,6 @@ func NewJPEGStreamEncoder(w io.Writer, width, height int, opts JPEGEncodeOptions
 	}, nil
 }
 
-// WriteSurfaceBand 将单个水平条带Surface顺序编码写入JPEG流
-// 入参: ctx 取消Context, band 水平条带表面
-// 返回: error 编码、写入或取消错误
-func (e *JPEGStreamEncoder) WriteSurfaceBand(ctx context.Context, band *Surface) error {
-	if e == nil || e.closed || band == nil || !band.valid() || band.Width != e.width {
-		return ErrInvalid
-	}
-	if band.Format == PixelRGBA8Premul {
-		return e.WriteRGBARows(ctx, band.Data, band.Stride, band.Height, true)
-	}
-	if band.Format == PixelGray8 {
-		return e.WriteGrayRows(ctx, band.Data, band.Stride, band.Height)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	rowBuf := make([]byte, e.width*4)
-	for y := range band.Height {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				e.err = err
-				return err
-			}
-		}
-		for x := range e.width {
-			pm := band.PixelPremulAt(x, y)
-			o := x * 4
-			rowBuf[o] = clampByte(float64(pm.R) * 255.0)
-			rowBuf[o+1] = clampByte(float64(pm.G) * 255.0)
-			rowBuf[o+2] = clampByte(float64(pm.B) * 255.0)
-			rowBuf[o+3] = clampByte(float64(pm.A) * 255.0)
-		}
-		if err := e.WriteRGBARows(ctx, rowBuf, e.width*4, 1, true); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// WriteRGBARows 将连续RGBA或NRGBA像素行按16行MCU边界流式编码写入JPEG流
-// 入参: ctx 取消Context, pix 像素缓冲起始切片, stride 行跨度, rows 行数, premul 是否预乘
-// 返回: error 编码、写入或取消错误
-func (e *JPEGStreamEncoder) WriteRGBARows(ctx context.Context, pix []byte, stride, rows int, premul bool) error {
-	if e == nil || e.closed || rows < 0 {
-		return ErrInvalid
-	}
-	if rows == 0 {
-		return nil
-	}
-	if e.err != nil {
-		return e.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.writtenY+rows > e.height || !validImagePixBuffer(pix, 0, stride, e.width*4, rows) {
-		return ErrInvalid
-	}
-	if err := e.initHeader(false); err != nil {
-		return err
-	}
-	if e.isGray {
-		return ErrInvalid
-	}
-	if e.remRows > 0 && e.remPremul != premul {
-		return ErrInvalid
-	}
-	rowBytes := e.width * 4
-	y := 0
-	if e.remRows > 0 {
-		need := min(16-e.remRows, rows)
-		for k := range need {
-			dstOff := (e.remRows + k) * rowBytes
-			srcOff := k * stride
-			copy(e.remPix[dstOff:dstOff+rowBytes], pix[srcOff:srcOff+rowBytes])
-		}
-		e.remRows += need
-		y += need
-		e.writtenY += need
-		if e.remRows == 16 || e.writtenY == e.height {
-			if err := e.encodeStreamRGBAMCUSlice(ctx, e.remPix, rowBytes, e.remRows, e.remPremul); err != nil {
-				return err
-			}
-			e.remRows = 0
-		}
-	}
-	for y+16 <= rows {
-		if err := ctx.Err(); err != nil {
-			e.err = err
-			return err
-		}
-		availRows := rows - y
-		fullStrips := availRows / 16
-		if err := e.encodeStreamRGBAMCUSlice(ctx, pix[y*stride:], stride, fullStrips*16, premul); err != nil {
-			return err
-		}
-		step := fullStrips * 16
-		y += step
-		e.writtenY += step
-	}
-	if rem := rows - y; rem > 0 {
-		if e.writtenY+rem == e.height {
-			if err := e.encodeStreamRGBAMCUSlice(ctx, pix[y*stride:], stride, rem, premul); err != nil {
-				return err
-			}
-			e.writtenY += rem
-			return nil
-		}
-		if cap(e.remPix) < 16*rowBytes {
-			e.remPix = make([]byte, 16*rowBytes)
-		}
-		e.remPix = e.remPix[:16*rowBytes]
-		for k := range rem {
-			copy(e.remPix[k*rowBytes:(k+1)*rowBytes], pix[(y+k)*stride:(y+k)*stride+rowBytes])
-		}
-		e.remRows = rem
-		e.remPremul = premul
-		e.writtenY += rem
-	}
-	return nil
-}
-
-// WriteGrayRows 将连续单字节灰度行按8行MCU边界流式编码写入单通道灰度JPEG流
-// 入参: ctx 取消Context, pix 灰度像素缓冲, stride 行跨度, rows 行数
-// 返回: error 编码、写入或取消错误
-func (e *JPEGStreamEncoder) WriteGrayRows(ctx context.Context, pix []byte, stride, rows int) error {
-	if e == nil || e.closed || rows < 0 {
-		return ErrInvalid
-	}
-	if rows == 0 {
-		return nil
-	}
-	if e.err != nil {
-		return e.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.writtenY+rows > e.height || !validImagePixBuffer(pix, 0, stride, e.width, rows) {
-		return ErrInvalid
-	}
-	if err := e.initHeader(true); err != nil {
-		return err
-	}
-	if !e.isGray {
-		return ErrInvalid
-	}
-	if e.remRows > 0 && e.remGrayRGBA {
-		return ErrInvalid
-	}
-	y := 0
-	if e.remRows > 0 {
-		need := min(8-e.remRows, rows)
-		for k := range need {
-			copy(e.remPix[(e.remRows+k)*e.width:(e.remRows+k+1)*e.width], pix[k*stride:k*stride+e.width])
-		}
-		e.remRows += need
-		y += need
-		e.writtenY += need
-		if e.remRows == 8 || e.writtenY == e.height {
-			if err := e.encodeStreamGrayMCUSlice(ctx, e.remPix, e.width, e.remRows); err != nil {
-				return err
-			}
-			e.remRows = 0
-		}
-	}
-	for y+8 <= rows {
-		if err := ctx.Err(); err != nil {
-			e.err = err
-			return err
-		}
-		fullStrips := (rows - y) / 8
-		if err := e.encodeStreamGrayMCUSlice(ctx, pix[y*stride:], stride, fullStrips*8); err != nil {
-			return err
-		}
-		step := fullStrips * 8
-		y += step
-		e.writtenY += step
-	}
-	if rem := rows - y; rem > 0 {
-		if e.writtenY+rem == e.height {
-			if err := e.encodeStreamGrayMCUSlice(ctx, pix[y*stride:], stride, rem); err != nil {
-				return err
-			}
-			e.writtenY += rem
-			return nil
-		}
-		if cap(e.remPix) < 8*e.width {
-			e.remPix = make([]byte, 8*e.width)
-		}
-		e.remPix = e.remPix[:8*e.width]
-		for k := range rem {
-			copy(e.remPix[k*e.width:(k+1)*e.width], pix[(y+k)*stride:(y+k)*stride+e.width])
-		}
-		e.remRows = rem
-		e.remGrayRGBA = false
-		e.writtenY += rem
-	}
-	return nil
-}
-
-// WriteRGBAGrayRows 将已知纯灰度的连续RGBA或NRGBA像素行按8行MCU边界流式直出为标准单通道灰度JPEG
-// 入参: ctx 取消Context, pix 像素缓冲起始切片, stride 行跨度, rows 行数, premul 是否预乘
-// 返回: error 编码、写入或取消错误
-func (e *JPEGStreamEncoder) WriteRGBAGrayRows(ctx context.Context, pix []byte, stride, rows int, premul bool) error {
-	if e == nil || e.closed || rows < 0 {
-		return ErrInvalid
-	}
-	if rows == 0 {
-		return nil
-	}
-	if e.err != nil {
-		return e.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.writtenY+rows > e.height || !validImagePixBuffer(pix, 0, stride, e.width*4, rows) {
-		return ErrInvalid
-	}
-	if err := e.initHeader(true); err != nil {
-		return err
-	}
-	if !e.isGray {
-		return ErrInvalid
-	}
-	if e.remRows > 0 && (!e.remGrayRGBA || e.remPremul != premul) {
-		return ErrInvalid
-	}
-	rowBytes := e.width * 4
-	y := 0
-	if e.remRows > 0 {
-		need := min(8-e.remRows, rows)
-		for k := range need {
-			dstOff := (e.remRows + k) * rowBytes
-			srcOff := k * stride
-			copy(e.remPix[dstOff:dstOff+rowBytes], pix[srcOff:srcOff+rowBytes])
-		}
-		e.remRows += need
-		y += need
-		e.writtenY += need
-		if e.remRows == 8 || e.writtenY == e.height {
-			if err := e.encodeStreamRGBAGrayMCUSlice(ctx, e.remPix, rowBytes, e.remRows, e.remPremul); err != nil {
-				return err
-			}
-			e.remRows = 0
-		}
-	}
-	for y+8 <= rows {
-		if err := ctx.Err(); err != nil {
-			e.err = err
-			return err
-		}
-		fullStrips := (rows - y) / 8
-		if err := e.encodeStreamRGBAGrayMCUSlice(ctx, pix[y*stride:], stride, fullStrips*8, premul); err != nil {
-			return err
-		}
-		step := fullStrips * 8
-		y += step
-		e.writtenY += step
-	}
-	if rem := rows - y; rem > 0 {
-		if e.writtenY+rem == e.height {
-			if err := e.encodeStreamRGBAGrayMCUSlice(ctx, pix[y*stride:], stride, rem, premul); err != nil {
-				return err
-			}
-			e.writtenY += rem
-			return nil
-		}
-		if cap(e.remPix) < 8*rowBytes {
-			e.remPix = make([]byte, 8*rowBytes)
-		}
-		e.remPix = e.remPix[:8*rowBytes]
-		for k := range rem {
-			copy(e.remPix[k*rowBytes:(k+1)*rowBytes], pix[(y+k)*stride:(y+k)*stride+rowBytes])
-		}
-		e.remRows = rem
-		e.remPremul = premul
-		e.remGrayRGBA = true
-		e.writtenY += rem
-	}
-	return nil
-}
-
-// Close 结束流式JPEG编码，写出最优Huffman流（若启用）与EOI标记并归还池化资源
-// 返回: error 编码或写入错误
-func (e *JPEGStreamEncoder) Close() error {
-	if e == nil || e.closed {
-		return nil
-	}
-	e.closed = true
-	defer func() {
-		if e.bw != nil {
-			releaseJPEGBitWriter(e.bw)
-			e.bw = nil
-		}
-		if e.coeffBuf != nil {
-			e.coeffBuf.data = e.tokens
-			releaseJPEGCoeffBuf(e.coeffBuf)
-			e.coeffBuf = nil
-			e.tokens = nil
-		}
-	}()
-	if e.err != nil {
-		return e.err
-	}
-	if e.writtenY != e.height || !e.headerDone {
-		return ErrInvalid
-	}
-	if !e.opts.OptimizeCoding {
-		e.bw.flushPadOnes()
-		if err := e.bw.flushBuf(); err != nil {
-			return err
-		}
-		_, err := e.dst.Write([]byte{0xFF, 0xD9})
-		return err
-	}
-	dcLumSpec := buildOptimalJPEGHuffSpec(e.optFreq.dcLum[:])
-	acLumSpec := buildOptimalJPEGHuffSpec(e.optFreq.acLum[:])
-	dcLumLUT := buildJPEGHuffLUT(dcLumSpec)
-	acLumLUT := buildJPEGHuffLUT(acLumSpec)
-	var dcChromSpec, acChromSpec jpegHuffSpec
-	var dcChromLUT, acChromLUT jpegHuffLUT
-	if !e.isGray {
-		dcChromSpec = buildOptimalJPEGHuffSpec(e.optFreq.dcChrom[:])
-		acChromSpec = buildOptimalJPEGHuffSpec(e.optFreq.acChrom[:])
-		dcChromLUT = buildJPEGHuffLUT(dcChromSpec)
-		acChromLUT = buildJPEGHuffLUT(acChromSpec)
-	}
-	if err := writeJPEGHeaders(e.dst, e.width, e.height, e.isGray, e.opts.ExtraSegments, &e.lumQ, &e.chromQ, 0,
-		dcLumSpec, acLumSpec, dcChromSpec, acChromSpec); err != nil {
-		return err
-	}
-	var huff4 [1024]uint32
-	copy(huff4[0:256], dcLumLUT[:])
-	copy(huff4[256:512], acLumLUT[:])
-	copy(huff4[512:768], dcChromLUT[:])
-	copy(huff4[768:1024], acChromLUT[:])
-	bw := acquireJPEGBitWriter(e.dst)
-	defer releaseJPEGBitWriter(bw)
-	emitJPEGTokenStream(bw, e.tokens, &huff4)
-	if bw.err != nil {
-		return bw.err
-	}
-	bw.flushPadOnes()
-	if err := bw.flushBuf(); err != nil {
-		return err
-	}
-	_, err := e.dst.Write([]byte{0xFF, 0xD9})
-	return err
-}
-
 // EncodeJPEG 按ITU-T T.81标准编码基线JPEG图像（彩色4:2:0，纯灰自动直出单通道灰度）
 // 入参: w 输出流, img 源图像, opts 编码选项
 // 返回: error 编码或写入错误
@@ -1004,50 +652,6 @@ func jpegImageIsGray(pix []byte, width, height, stride int, premul bool, bg jpeg
 		}
 	}
 	return true
-}
-
-// initHeader 在首带写入时按像素格式确定单通道灰度或4:2:0彩色配置并写出或准备编码状态
-// 入参: isGray 是否单通道灰度
-// 返回: error 写入错误
-func (e *JPEGStreamEncoder) initHeader(isGray bool) error {
-	if e.headerDone {
-		return nil
-	}
-	e.headerDone = true
-	e.isGray = isGray
-	if isGray {
-		e.mcuW, e.mcuH = 8, 8
-	} else {
-		e.mcuW, e.mcuH = 16, 16
-		e.chromQ = buildJPEGQuantTable(&jpegStdChromQuant, e.quality)
-	}
-	e.mcuCols = (e.width + e.mcuW - 1) / e.mcuW
-	e.mcuRows = (e.height + e.mcuH - 1) / e.mcuH
-	if e.opts.OptimizeCoding {
-		blocksPerMCU := 6
-		if isGray {
-			blocksPerMCU = 1
-		}
-		e.coeffBuf, e.tokens = acquireJPEGCoeffBuf(e.mcuRows * e.mcuCols * blocksPerMCU * 16)
-		return nil
-	}
-	if err := writeJPEGHeaders(e.dst, e.width, e.height, isGray, e.opts.ExtraSegments, &e.lumQ, &e.chromQ, 0,
-		jpegStdDCLumSpec, jpegStdACLumSpec, jpegStdDCChromSpec, jpegStdACChromSpec); err != nil {
-		e.err = err
-		return err
-	}
-	e.bw = acquireJPEGBitWriter(e.dst)
-	return nil
-}
-
-// ensureParBufs 按worker数量复用流式并行编码缓冲区切片
-// 入参: n 并发worker数量
-// 返回: []jpegStreamWorkerState 复用缓冲区切片
-func (e *JPEGStreamEncoder) ensureParBufs(n int) []jpegStreamWorkerState {
-	if cap(e.parBufs) < n {
-		e.parBufs = make([]jpegStreamWorkerState, n)
-	}
-	return e.parBufs[:n]
 }
 
 // encodeJPEGBlockACTokens 对单个8x8块执行FDCT、量化并产出不含DC的紧凑AC RLE Token
@@ -1463,568 +1067,6 @@ func emitJPEGStreamGrayChunksDirect(bw *jpegBitWriter, chunks []jpegStreamWorker
 	return prevY
 }
 
-// mergeJPEGStreamColorChunksTokens 按序合并多核产出的彩色MCU Token并累加最优Huffman频次
-// 入参: chunks 多核产出块切片
-func (e *JPEGStreamEncoder) mergeJPEGStreamColorChunksTokens(chunks []jpegStreamWorkerState) {
-	sf := &e.optFreq
-	prevY, prevCb, prevCr := e.prevY, e.prevCb, e.prevCr
-	tokens := e.tokens
-	for ci := range chunks {
-		ch := &chunks[ci]
-		for k := range 256 {
-			sf.acLum[k] += ch.acLum[k]
-			sf.acChrom[k] += ch.acChrom[k]
-		}
-		acToks := ch.acTokens
-		acPos := 0
-		for mi := range ch.colorMCUs {
-			m := &ch.colorMCUs[mi]
-			if m.flags != 0 {
-				dcY, dcCb, dcCr := int32(m.dc[0]), int32(m.dc[4]), int32(m.dc[5])
-				var tDCY uint32
-				if diff := dcY - prevY; diff == 0 {
-					sf.dcLum[0]++
-				} else {
-					sign := diff >> 31
-					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
-					sf.dcLum[cat]++
-					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
-					tDCY = cat | (cat << 10) | (bitsVal << 14)
-				}
-				sf.dcLum[0] += 3
-				sf.acLum[0x00] += 4
-				tDCCb := uint32(512)
-				if diff := dcCb - prevCb; diff == 0 {
-					sf.dcChrom[0]++
-				} else {
-					sign := diff >> 31
-					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
-					sf.dcChrom[cat]++
-					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
-					tDCCb = (512 | cat) | (cat << 10) | (bitsVal << 14)
-				}
-				tDCCr := uint32(512)
-				if diff := dcCr - prevCr; diff == 0 {
-					sf.dcChrom[0]++
-				} else {
-					sign := diff >> 31
-					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
-					sf.dcChrom[cat]++
-					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
-					tDCCr = (512 | cat) | (cat << 10) | (bitsVal << 14)
-				}
-				sf.acChrom[0x00] += 2
-				tokens = append(tokens, tDCY, 256, 0, 256, 0, 256, 0, 256, tDCCb, 768, tDCCr, 768)
-				prevY, prevCb, prevCr = dcY, dcCb, dcCr
-				continue
-			}
-			for bi := range 6 {
-				dc := int32(m.dc[bi])
-				var diff int32
-				var dcBase, acBase uint32
-				var dcFreq *[16]uint32
-				var acFreq *[256]uint32
-				if bi < 4 {
-					diff = dc - prevY
-					prevY = dc
-					dcBase, acBase = 0, 256
-					dcFreq, acFreq = &sf.dcLum, &sf.acLum
-				} else if bi == 4 {
-					diff = dc - prevCb
-					prevCb = dc
-					dcBase, acBase = 512, 768
-					dcFreq, acFreq = &sf.dcChrom, &sf.acChrom
-				} else {
-					diff = dc - prevCr
-					prevCr = dc
-					dcBase, acBase = 512, 768
-					dcFreq, acFreq = &sf.dcChrom, &sf.acChrom
-				}
-				if diff == 0 {
-					dcFreq[0]++
-					tokens = append(tokens, dcBase)
-				} else {
-					sign := diff >> 31
-					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
-					dcFreq[cat]++
-					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
-					tokens = append(tokens, (dcBase|cat)|(cat<<10)|(bitsVal<<14))
-				}
-				nAC := int(m.acLen[bi])
-				if nAC == 0 {
-					acFreq[0x00]++
-					tokens = append(tokens, acBase)
-				} else {
-					tokens = append(tokens, acToks[acPos:acPos+nAC]...)
-					acPos += nAC
-				}
-			}
-		}
-	}
-	e.tokens = tokens
-	e.prevY, e.prevCb, e.prevCr = prevY, prevCb, prevCr
-}
-
-// mergeJPEGStreamGrayChunksTokens 按序合并多核产出的灰度8x8块Token并累加最优Huffman频次
-// 入参: chunks 多核产出块切片
-func (e *JPEGStreamEncoder) mergeJPEGStreamGrayChunksTokens(chunks []jpegStreamWorkerState) {
-	sf := &e.optFreq
-	prevY := e.prevY
-	tokens := e.tokens
-	for ci := range chunks {
-		ch := &chunks[ci]
-		for k := range 256 {
-			sf.acLum[k] += ch.acLum[k]
-		}
-		acToks := ch.acTokens
-		acPos := 0
-		for bi := range ch.grayBlocks {
-			dc := int32(ch.grayBlocks[bi].dc)
-			if diff := dc - prevY; diff == 0 {
-				sf.dcLum[0]++
-				tokens = append(tokens, 0)
-			} else {
-				sign := diff >> 31
-				cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
-				sf.dcLum[cat]++
-				bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
-				tokens = append(tokens, cat|(cat<<10)|(bitsVal<<14))
-			}
-			prevY = dc
-			nAC := int(ch.grayBlocks[bi].acLen)
-			if nAC == 0 {
-				sf.acLum[0x00]++
-				tokens = append(tokens, 256)
-			} else {
-				tokens = append(tokens, acToks[acPos:acPos+nAC]...)
-				acPos += nAC
-			}
-		}
-	}
-	e.tokens = tokens
-	e.prevY = prevY
-}
-
-// encodeStreamRGBAMCUSlice 编码条带内完整或末尾残余的4:2:0彩色MCU行，支持多核并发色空间转换、FDCT与量化
-// 入参: ctx 取消Context, pix 像素起点, stride 行跨度, sliceH 本段高度, premul 是否预乘
-// 返回: error 编码或取消错误
-func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []byte, stride, sliceH int, premul bool) error {
-	nMR := (sliceH + 15) / 16
-	if e.workers > 1 && nMR >= 2 && nMR*e.mcuCols >= 16 {
-		nW := min(e.workers, nMR)
-		chunks := e.ensureParBufs(nW)
-		optCoding := e.opts.OptimizeCoding
-		var wg sync.WaitGroup
-		wg.Add(nW)
-		for wi := range nW {
-			r0 := wi * nMR / nW
-			r1 := (wi + 1) * nMR / nW
-			st := &chunks[wi]
-			go func() {
-				defer wg.Done()
-				st.err = nil
-				if optCoding {
-					clear(st.acLum[:])
-					clear(st.acChrom[:])
-				}
-				needMCUs := (r1 - r0) * e.mcuCols
-				if cap(st.colorMCUs) < needMCUs {
-					st.colorMCUs = make([]jpegStreamColorMCU, needMCUs)
-				} else {
-					st.colorMCUs = st.colorMCUs[:needMCUs]
-				}
-				st.acTokens = st.acTokens[:0]
-				var yBlocks [4][64]int32
-				var cb, cr [64]int32
-				var acLumFreq, acChromFreq *[256]uint32
-				if optCoding {
-					acLumFreq = &st.acLum
-					acChromFreq = &st.acChrom
-				}
-				outIdx := 0
-				for localMR := r0; localMR < r1; localMR++ {
-					if (localMR-r0)&3 == 0 {
-						if err := ctx.Err(); err != nil {
-							st.err = err
-							return
-						}
-					}
-					my := localMR * 16
-					for mc := range e.mcuCols {
-						mx := mc * 16
-						full := mx+16 <= e.width && my+16 <= sliceH
-						m := &st.colorMCUs[outIdx]
-						outIdx++
-						if p0, ok := detectUniformRGBA16x16(pix, stride, e.width, sliceH, mx, my, full); ok {
-							dcY, dcCb, dcCr := uniformPixelDCs(p0, premul, e.bg, &e.lumQ, &e.chromQ)
-							m.dc[0] = int16(dcY)
-							m.dc[4] = int16(dcCb)
-							m.dc[5] = int16(dcCr)
-							m.flags = 1
-							continue
-						}
-						m.flags = 0
-						if premul {
-							extractRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
-						} else {
-							extractNRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
-						}
-						for bi := range 4 {
-							m.dc[bi], m.acLen[bi], st.acTokens = encodeJPEGBlockACTokens(&yBlocks[bi], &e.lumQ, 256, acLumFreq, st.acTokens)
-						}
-						m.dc[4], m.acLen[4], st.acTokens = encodeJPEGBlockACTokens(&cb, &e.chromQ, 768, acChromFreq, st.acTokens)
-						m.dc[5], m.acLen[5], st.acTokens = encodeJPEGBlockACTokens(&cr, &e.chromQ, 768, acChromFreq, st.acTokens)
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		for wi := range nW {
-			if chunks[wi].err != nil {
-				e.err = chunks[wi].err
-				return e.err
-			}
-		}
-		if optCoding {
-			e.mergeJPEGStreamColorChunksTokens(chunks)
-		} else {
-			e.prevY, e.prevCb, e.prevCr = emitJPEGStreamColorChunksDirect(e.bw, chunks, e.prevY, e.prevCb, e.prevCr)
-			if e.bw.err != nil {
-				e.err = e.bw.err
-				return e.err
-			}
-		}
-		e.mcuRowIdx += nMR
-		return nil
-	}
-	var yBlocks [4][64]int32
-	var cb, cr [64]int32
-	for localMR := range nMR {
-		if localMR&7 == 0 {
-			if err := ctx.Err(); err != nil {
-				e.err = err
-				return err
-			}
-		}
-		my := localMR * 16
-		if e.opts.OptimizeCoding {
-			for mc := range e.mcuCols {
-				mx := mc * 16
-				full := mx+16 <= e.width && my+16 <= sliceH
-				if p0, ok := detectUniformRGBA16x16(pix, stride, e.width, sliceH, mx, my, full); ok {
-					e.tokens, e.prevY, e.prevCb, e.prevCr = encodeUniformColorMCUTokens(p0, premul, e.bg, &e.lumQ, &e.chromQ, &e.optFreq, e.prevY, e.prevCb, e.prevCr, e.tokens)
-					continue
-				}
-				if premul {
-					extractRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
-				} else {
-					extractNRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
-				}
-				for bi := range 4 {
-					e.tokens, e.prevY = encodeJPEGBlockToTokens(&yBlocks[bi], &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
-				}
-				e.tokens, e.prevCb = encodeJPEGBlockToTokens(&cb, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCb, 512, 768, e.tokens)
-				e.tokens, e.prevCr = encodeJPEGBlockToTokens(&cr, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCr, 512, 768, e.tokens)
-			}
-			e.mcuRowIdx++
-			continue
-		}
-		for mc := range e.mcuCols {
-			mx := mc * 16
-			full := mx+16 <= e.width && my+16 <= sliceH
-			if p0, ok := detectUniformRGBA16x16(pix, stride, e.width, sliceH, mx, my, full); ok {
-				e.prevY, e.prevCb, e.prevCr = writeUniformColorMCUDirect(e.bw, p0, premul, e.bg, &e.lumQ, &e.chromQ,
-					&jpegStdDCLumLUT, &jpegStdACLumLUT, &jpegStdDCChromLUT, &jpegStdACChromLUT, e.prevY, e.prevCb, e.prevCr)
-				if e.bw.err != nil {
-					e.err = e.bw.err
-					return e.err
-				}
-				continue
-			}
-			if premul {
-				extractRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
-			} else {
-				extractNRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
-			}
-			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[0], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[1], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[2], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[3], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-			e.prevCb = writeJPEGBlockDirect(e.bw, &cb, &e.chromQ, &jpegStdDCChromLUT, &jpegStdACChromLUT, e.prevCb)
-			e.prevCr = writeJPEGBlockDirect(e.bw, &cr, &e.chromQ, &jpegStdDCChromLUT, &jpegStdACChromLUT, e.prevCr)
-			if e.bw.err != nil {
-				e.err = e.bw.err
-				return e.err
-			}
-		}
-		e.mcuRowIdx++
-	}
-	return nil
-}
-
-// encodeStreamGrayMCUSlice 编码条带内单通道灰度8x8 MCU行，支持多核并发FDCT与量化
-// 入参: ctx 取消Context, pix 灰度像素起点, stride 行跨度, sliceH 本段高度
-// 返回: error 编码或取消错误
-func (e *JPEGStreamEncoder) encodeStreamGrayMCUSlice(ctx context.Context, pix []byte, stride, sliceH int) error {
-	nMR := (sliceH + 7) / 8
-	if e.workers > 1 && nMR >= 4 && nMR*e.mcuCols >= 64 {
-		nW := min(e.workers, nMR/2)
-		chunks := e.ensureParBufs(nW)
-		optCoding := e.opts.OptimizeCoding
-		var wg sync.WaitGroup
-		wg.Add(nW)
-		for wi := range nW {
-			r0 := wi * nMR / nW
-			r1 := (wi + 1) * nMR / nW
-			st := &chunks[wi]
-			go func() {
-				defer wg.Done()
-				st.err = nil
-				if optCoding {
-					clear(st.acLum[:])
-				}
-				needBlks := (r1 - r0) * e.mcuCols
-				if cap(st.grayBlocks) < needBlks {
-					st.grayBlocks = make([]jpegStreamGrayBlock, needBlks)
-				} else {
-					st.grayBlocks = st.grayBlocks[:needBlks]
-				}
-				st.acTokens = st.acTokens[:0]
-				var blk [64]int32
-				var acLumFreq *[256]uint32
-				if optCoding {
-					acLumFreq = &st.acLum
-				}
-				outIdx := 0
-				for localMR := r0; localMR < r1; localMR++ {
-					if (localMR-r0)&7 == 0 {
-						if err := ctx.Err(); err != nil {
-							st.err = err
-							return
-						}
-					}
-					my := localMR * 8
-					for mc := range e.mcuCols {
-						mx := mc * 8
-						gb := &st.grayBlocks[outIdx]
-						outIdx++
-						if v, ok := detectUniformGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
-							gb.dc = int16(quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ))
-							gb.acLen = 0
-							continue
-						}
-						extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
-						gb.dc, gb.acLen, st.acTokens = encodeJPEGBlockACTokens(&blk, &e.lumQ, 256, acLumFreq, st.acTokens)
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		for wi := range nW {
-			if chunks[wi].err != nil {
-				e.err = chunks[wi].err
-				return e.err
-			}
-		}
-		if optCoding {
-			e.mergeJPEGStreamGrayChunksTokens(chunks)
-		} else {
-			e.prevY = emitJPEGStreamGrayChunksDirect(e.bw, chunks, e.prevY)
-			if e.bw.err != nil {
-				e.err = e.bw.err
-				return e.err
-			}
-		}
-		e.mcuRowIdx += nMR
-		return nil
-	}
-	var blk [64]int32
-	for localMR := range nMR {
-		if localMR&15 == 0 {
-			if err := ctx.Err(); err != nil {
-				e.err = err
-				return err
-			}
-		}
-		my := localMR * 8
-		if e.opts.OptimizeCoding {
-			for mc := range e.mcuCols {
-				mx := mc * 8
-				if v, ok := detectUniformGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
-					e.tokens, e.prevY = encodeUniformGrayBlockTokens(v, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, e.tokens)
-					continue
-				}
-				extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
-				e.tokens, e.prevY = encodeJPEGBlockToTokens(&blk, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
-			}
-			e.mcuRowIdx++
-			continue
-		}
-		for mc := range e.mcuCols {
-			mx := mc * 8
-			if v, ok := detectUniformGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
-				dc := quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ)
-				e.prevY = writeJPEGConstBlock(e.bw, dc, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-				if e.bw.err != nil {
-					e.err = e.bw.err
-					return e.err
-				}
-				continue
-			}
-			extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
-			e.prevY = writeJPEGBlockDirect(e.bw, &blk, &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-			if e.bw.err != nil {
-				e.err = e.bw.err
-				return e.err
-			}
-		}
-		e.mcuRowIdx++
-	}
-	return nil
-}
-
-// encodeStreamRGBAGrayMCUSlice 将纯灰RGBA或NRGBA条带编码为标准单通道灰度8x8 MCU行，支持多核并发FDCT与量化
-// 入参: ctx 取消Context, pix RGBA/NRGBA像素起点, stride 行跨度, sliceH 本段高度, premul 是否预乘
-// 返回: error 编码或取消错误
-func (e *JPEGStreamEncoder) encodeStreamRGBAGrayMCUSlice(ctx context.Context, pix []byte, stride, sliceH int, premul bool) error {
-	nMR := (sliceH + 7) / 8
-	if e.workers > 1 && nMR >= 4 && nMR*e.mcuCols >= 64 {
-		nW := min(e.workers, nMR/2)
-		chunks := e.ensureParBufs(nW)
-		optCoding := e.opts.OptimizeCoding
-		var wg sync.WaitGroup
-		wg.Add(nW)
-		for wi := range nW {
-			r0 := wi * nMR / nW
-			r1 := (wi + 1) * nMR / nW
-			st := &chunks[wi]
-			go func() {
-				defer wg.Done()
-				st.err = nil
-				if optCoding {
-					clear(st.acLum[:])
-				}
-				needBlks := (r1 - r0) * e.mcuCols
-				if cap(st.grayBlocks) < needBlks {
-					st.grayBlocks = make([]jpegStreamGrayBlock, needBlks)
-				} else {
-					st.grayBlocks = st.grayBlocks[:needBlks]
-				}
-				st.acTokens = st.acTokens[:0]
-				var blk [64]int32
-				var acLumFreq *[256]uint32
-				if optCoding {
-					acLumFreq = &st.acLum
-				}
-				outIdx := 0
-				for localMR := r0; localMR < r1; localMR++ {
-					if (localMR-r0)&7 == 0 {
-						if err := ctx.Err(); err != nil {
-							st.err = err
-							return
-						}
-					}
-					my := localMR * 8
-					for mc := range e.mcuCols {
-						mx := mc * 8
-						gb := &st.grayBlocks[outIdx]
-						outIdx++
-						if p0, ok := detectUniformRGBAGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
-							r, a := byte(p0), byte(p0>>24)
-							var v byte
-							if premul {
-								v, _, _ = blendPremulRGBWithBg(r, r, r, a, e.bg)
-							} else {
-								v, _, _ = blendNRGBAPixelWithBg(r, r, r, a, e.bg)
-							}
-							gb.dc = int16(quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ))
-							gb.acLen = 0
-							continue
-						}
-						extractRGBAGrayBlock8x8(pix, stride, e.width, sliceH, mx, my, premul, e.bg, &blk)
-						gb.dc, gb.acLen, st.acTokens = encodeJPEGBlockACTokens(&blk, &e.lumQ, 256, acLumFreq, st.acTokens)
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		for wi := range nW {
-			if chunks[wi].err != nil {
-				e.err = chunks[wi].err
-				return e.err
-			}
-		}
-		if optCoding {
-			e.mergeJPEGStreamGrayChunksTokens(chunks)
-		} else {
-			e.prevY = emitJPEGStreamGrayChunksDirect(e.bw, chunks, e.prevY)
-			if e.bw.err != nil {
-				e.err = e.bw.err
-				return e.err
-			}
-		}
-		e.mcuRowIdx += nMR
-		return nil
-	}
-	var blk [64]int32
-	for localMR := range nMR {
-		if localMR&15 == 0 {
-			if err := ctx.Err(); err != nil {
-				e.err = err
-				return err
-			}
-		}
-		my := localMR * 8
-		if e.opts.OptimizeCoding {
-			for mc := range e.mcuCols {
-				mx := mc * 8
-				if p0, ok := detectUniformRGBAGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
-					r, a := byte(p0), byte(p0>>24)
-					var v byte
-					if premul {
-						v, _, _ = blendPremulRGBWithBg(r, r, r, a, e.bg)
-					} else {
-						v, _, _ = blendNRGBAPixelWithBg(r, r, r, a, e.bg)
-					}
-					e.tokens, e.prevY = encodeUniformGrayBlockTokens(v, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, e.tokens)
-					continue
-				}
-				extractRGBAGrayBlock8x8(pix, stride, e.width, sliceH, mx, my, premul, e.bg, &blk)
-				e.tokens, e.prevY = encodeJPEGBlockToTokens(&blk, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
-			}
-			e.mcuRowIdx++
-			continue
-		}
-		for mc := range e.mcuCols {
-			mx := mc * 8
-			if p0, ok := detectUniformRGBAGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
-				r, a := byte(p0), byte(p0>>24)
-				var v byte
-				if premul {
-					v, _, _ = blendPremulRGBWithBg(r, r, r, a, e.bg)
-				} else {
-					v, _, _ = blendNRGBAPixelWithBg(r, r, r, a, e.bg)
-				}
-				dc := quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ)
-				e.prevY = writeJPEGConstBlock(e.bw, dc, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-				if e.bw.err != nil {
-					e.err = e.bw.err
-					return e.err
-				}
-				continue
-			}
-			extractRGBAGrayBlock8x8(pix, stride, e.width, sliceH, mx, my, premul, e.bg, &blk)
-			e.prevY = writeJPEGBlockDirect(e.bw, &blk, &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
-			if e.bw.err != nil {
-				e.err = e.bw.err
-				return e.err
-			}
-		}
-		e.mcuRowIdx++
-	}
-	return nil
-}
-
 // buildJPEGQuantTable 按标准IJG质量曲线计算量化表及其无除法倒数查找表
 // 入参: base Annex K.1基础量化表, quality 质量等级(1..100)
 // 返回: jpegQuantTable 预计算量化表
@@ -2279,21 +1321,6 @@ func releaseJPEGBitWriter(bw *jpegBitWriter) {
 	jpegBitWriterPool.Put(bw)
 }
 
-// flushBuf 将位写入器内部缓冲写出至底层io.Writer
-// 返回: error 写入错误
-func (bw *jpegBitWriter) flushBuf() error {
-	if bw.err != nil {
-		bw.n = 0
-		return bw.err
-	}
-	if bw.n == 0 {
-		return nil
-	}
-	_, bw.err = bw.dst.Write(bw.buf[:bw.n])
-	bw.n = 0
-	return bw.err
-}
-
 // writeJPEGStuffed64 使用精确无借位SWAR掩码与零循环单0xFF快路执行ITU-T T.81 0xFF00字节填充写出
 // 入参: buf 目标字节切片, pos 当前写偏移, w 待写出64位大端字
 // 返回: int 更新后的写偏移
@@ -2327,62 +1354,6 @@ func writeJPEGStuffed64(buf []byte, pos int, w uint64) int {
 		}
 	}
 	return pos + (8 - done)
-}
-
-// putBits 以MSB-first顺序写入低n位比特并使用64-bit无0xFF SWAR批量写出8字节
-// 入参: bitsVal 待写入比特值, n 有效比特数(1..32)
-func (bw *jpegBitWriter) putBits(bitsVal uint64, n uint) {
-	nb := bw.nbits
-	if nb+n < 64 {
-		bw.acc = (bw.acc << n) | bitsVal
-		bw.nbits = nb + n
-		return
-	}
-	rem := nb + n - 64
-	w64 := (bw.acc << (64 - nb)) | (bitsVal >> rem)
-	if rem == 0 {
-		bw.acc = 0
-	} else {
-		bw.acc = bitsVal & ((uint64(1) << rem) - 1)
-	}
-	bw.nbits = rem
-	pos := bw.n
-	if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
-		binary.BigEndian.PutUint64(bw.buf[pos:], w64)
-		pos += 8
-	} else {
-		pos = writeJPEGStuffed64(bw.buf[:], pos, w64)
-	}
-	bw.n = pos
-	if pos >= 16384 {
-		_ = bw.flushBuf()
-	}
-}
-
-// flushPadOnes 按ITU-T T.81规范用1比特补齐末字节并执行0xFF字节填充
-func (bw *jpegBitWriter) flushPadOnes() {
-	for bw.nbits >= 8 {
-		bw.nbits -= 8
-		b := byte(bw.acc >> bw.nbits)
-		bw.buf[bw.n] = b
-		bw.n++
-		if b == 0xFF {
-			bw.buf[bw.n] = 0
-			bw.n++
-		}
-	}
-	if bw.nbits > 0 {
-		pad := 8 - bw.nbits
-		b := byte((bw.acc << pad) | ((uint64(1) << pad) - 1))
-		bw.buf[bw.n] = b
-		bw.n++
-		if b == 0xFF {
-			bw.buf[bw.n] = 0
-			bw.n++
-		}
-		bw.nbits = 0
-		bw.acc = 0
-	}
 }
 
 // quantizeJPEGDC 对放大8倍的FDCT直流分量执行无除法精确四舍五入量化并夹紧至[-1024,1023]
@@ -3649,4 +2620,1033 @@ func encodeJPEGOptimized(ctx context.Context, w io.Writer, img image.Image, boun
 			emitJPEGTokenStream(bw, stripeTokens[si], &huff4)
 			return bw.err
 		})
+}
+
+// WriteSurfaceBand 将单个水平条带Surface顺序编码写入JPEG流
+// 入参: ctx 取消Context, band 水平条带表面
+// 返回: error 编码、写入或取消错误
+func (e *JPEGStreamEncoder) WriteSurfaceBand(ctx context.Context, band *Surface) error {
+	if e == nil || e.closed || band == nil || !band.valid() || band.Width != e.width {
+		return ErrInvalid
+	}
+	if band.Format == PixelRGBA8Premul {
+		return e.WriteRGBARows(ctx, band.Data, band.Stride, band.Height, true)
+	}
+	if band.Format == PixelGray8 {
+		return e.WriteGrayRows(ctx, band.Data, band.Stride, band.Height)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rowBuf := make([]byte, e.width*4)
+	for y := range band.Height {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				e.err = err
+				return err
+			}
+		}
+		for x := range e.width {
+			pm := band.PixelPremulAt(x, y)
+			o := x * 4
+			rowBuf[o] = clampByte(float64(pm.R) * 255.0)
+			rowBuf[o+1] = clampByte(float64(pm.G) * 255.0)
+			rowBuf[o+2] = clampByte(float64(pm.B) * 255.0)
+			rowBuf[o+3] = clampByte(float64(pm.A) * 255.0)
+		}
+		if err := e.WriteRGBARows(ctx, rowBuf, e.width*4, 1, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WriteRGBARows 将连续RGBA或NRGBA像素行按16行MCU边界流式编码写入JPEG流
+// 入参: ctx 取消Context, pix 像素缓冲起始切片, stride 行跨度, rows 行数, premul 是否预乘
+// 返回: error 编码、写入或取消错误
+func (e *JPEGStreamEncoder) WriteRGBARows(ctx context.Context, pix []byte, stride, rows int, premul bool) error {
+	if e == nil || e.closed || rows < 0 {
+		return ErrInvalid
+	}
+	if rows == 0 {
+		return nil
+	}
+	if e.err != nil {
+		return e.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.writtenY+rows > e.height || !validImagePixBuffer(pix, 0, stride, e.width*4, rows) {
+		return ErrInvalid
+	}
+	if err := e.initHeader(false); err != nil {
+		return err
+	}
+	if e.isGray {
+		return ErrInvalid
+	}
+	if e.remRows > 0 && e.remPremul != premul {
+		return ErrInvalid
+	}
+	rowBytes := e.width * 4
+	y := 0
+	if e.remRows > 0 {
+		need := min(16-e.remRows, rows)
+		for k := range need {
+			dstOff := (e.remRows + k) * rowBytes
+			srcOff := k * stride
+			copy(e.remPix[dstOff:dstOff+rowBytes], pix[srcOff:srcOff+rowBytes])
+		}
+		e.remRows += need
+		y += need
+		e.writtenY += need
+		if e.remRows == 16 || e.writtenY == e.height {
+			if err := e.encodeStreamRGBAMCUSlice(ctx, e.remPix, rowBytes, e.remRows, e.remPremul); err != nil {
+				return err
+			}
+			e.remRows = 0
+		}
+	}
+	for y+16 <= rows {
+		if err := ctx.Err(); err != nil {
+			e.err = err
+			return err
+		}
+		availRows := rows - y
+		fullStrips := availRows / 16
+		if err := e.encodeStreamRGBAMCUSlice(ctx, pix[y*stride:], stride, fullStrips*16, premul); err != nil {
+			return err
+		}
+		step := fullStrips * 16
+		y += step
+		e.writtenY += step
+	}
+	if rem := rows - y; rem > 0 {
+		if e.writtenY+rem == e.height {
+			if err := e.encodeStreamRGBAMCUSlice(ctx, pix[y*stride:], stride, rem, premul); err != nil {
+				return err
+			}
+			e.writtenY += rem
+			return nil
+		}
+		if cap(e.remPix) < 16*rowBytes {
+			e.remPix = make([]byte, 16*rowBytes)
+		}
+		e.remPix = e.remPix[:16*rowBytes]
+		for k := range rem {
+			copy(e.remPix[k*rowBytes:(k+1)*rowBytes], pix[(y+k)*stride:(y+k)*stride+rowBytes])
+		}
+		e.remRows = rem
+		e.remPremul = premul
+		e.writtenY += rem
+	}
+	return nil
+}
+
+// WriteGrayRows 将连续单字节灰度行按8行MCU边界流式编码写入单通道灰度JPEG流
+// 入参: ctx 取消Context, pix 灰度像素缓冲, stride 行跨度, rows 行数
+// 返回: error 编码、写入或取消错误
+func (e *JPEGStreamEncoder) WriteGrayRows(ctx context.Context, pix []byte, stride, rows int) error {
+	if e == nil || e.closed || rows < 0 {
+		return ErrInvalid
+	}
+	if rows == 0 {
+		return nil
+	}
+	if e.err != nil {
+		return e.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.writtenY+rows > e.height || !validImagePixBuffer(pix, 0, stride, e.width, rows) {
+		return ErrInvalid
+	}
+	if err := e.initHeader(true); err != nil {
+		return err
+	}
+	if !e.isGray {
+		return ErrInvalid
+	}
+	if e.remRows > 0 && e.remGrayRGBA {
+		return ErrInvalid
+	}
+	y := 0
+	if e.remRows > 0 {
+		need := min(8-e.remRows, rows)
+		for k := range need {
+			copy(e.remPix[(e.remRows+k)*e.width:(e.remRows+k+1)*e.width], pix[k*stride:k*stride+e.width])
+		}
+		e.remRows += need
+		y += need
+		e.writtenY += need
+		if e.remRows == 8 || e.writtenY == e.height {
+			if err := e.encodeStreamGrayMCUSlice(ctx, e.remPix, e.width, e.remRows); err != nil {
+				return err
+			}
+			e.remRows = 0
+		}
+	}
+	for y+8 <= rows {
+		if err := ctx.Err(); err != nil {
+			e.err = err
+			return err
+		}
+		fullStrips := (rows - y) / 8
+		if err := e.encodeStreamGrayMCUSlice(ctx, pix[y*stride:], stride, fullStrips*8); err != nil {
+			return err
+		}
+		step := fullStrips * 8
+		y += step
+		e.writtenY += step
+	}
+	if rem := rows - y; rem > 0 {
+		if e.writtenY+rem == e.height {
+			if err := e.encodeStreamGrayMCUSlice(ctx, pix[y*stride:], stride, rem); err != nil {
+				return err
+			}
+			e.writtenY += rem
+			return nil
+		}
+		if cap(e.remPix) < 8*e.width {
+			e.remPix = make([]byte, 8*e.width)
+		}
+		e.remPix = e.remPix[:8*e.width]
+		for k := range rem {
+			copy(e.remPix[k*e.width:(k+1)*e.width], pix[(y+k)*stride:(y+k)*stride+e.width])
+		}
+		e.remRows = rem
+		e.remGrayRGBA = false
+		e.writtenY += rem
+	}
+	return nil
+}
+
+// WriteRGBAGrayRows 将已知纯灰度的连续RGBA或NRGBA像素行按8行MCU边界流式直出为标准单通道灰度JPEG
+// 入参: ctx 取消Context, pix 像素缓冲起始切片, stride 行跨度, rows 行数, premul 是否预乘
+// 返回: error 编码、写入或取消错误
+func (e *JPEGStreamEncoder) WriteRGBAGrayRows(ctx context.Context, pix []byte, stride, rows int, premul bool) error {
+	if e == nil || e.closed || rows < 0 {
+		return ErrInvalid
+	}
+	if rows == 0 {
+		return nil
+	}
+	if e.err != nil {
+		return e.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.writtenY+rows > e.height || !validImagePixBuffer(pix, 0, stride, e.width*4, rows) {
+		return ErrInvalid
+	}
+	if err := e.initHeader(true); err != nil {
+		return err
+	}
+	if !e.isGray {
+		return ErrInvalid
+	}
+	if e.remRows > 0 && (!e.remGrayRGBA || e.remPremul != premul) {
+		return ErrInvalid
+	}
+	rowBytes := e.width * 4
+	y := 0
+	if e.remRows > 0 {
+		need := min(8-e.remRows, rows)
+		for k := range need {
+			dstOff := (e.remRows + k) * rowBytes
+			srcOff := k * stride
+			copy(e.remPix[dstOff:dstOff+rowBytes], pix[srcOff:srcOff+rowBytes])
+		}
+		e.remRows += need
+		y += need
+		e.writtenY += need
+		if e.remRows == 8 || e.writtenY == e.height {
+			if err := e.encodeStreamRGBAGrayMCUSlice(ctx, e.remPix, rowBytes, e.remRows, e.remPremul); err != nil {
+				return err
+			}
+			e.remRows = 0
+		}
+	}
+	for y+8 <= rows {
+		if err := ctx.Err(); err != nil {
+			e.err = err
+			return err
+		}
+		fullStrips := (rows - y) / 8
+		if err := e.encodeStreamRGBAGrayMCUSlice(ctx, pix[y*stride:], stride, fullStrips*8, premul); err != nil {
+			return err
+		}
+		step := fullStrips * 8
+		y += step
+		e.writtenY += step
+	}
+	if rem := rows - y; rem > 0 {
+		if e.writtenY+rem == e.height {
+			if err := e.encodeStreamRGBAGrayMCUSlice(ctx, pix[y*stride:], stride, rem, premul); err != nil {
+				return err
+			}
+			e.writtenY += rem
+			return nil
+		}
+		if cap(e.remPix) < 8*rowBytes {
+			e.remPix = make([]byte, 8*rowBytes)
+		}
+		e.remPix = e.remPix[:8*rowBytes]
+		for k := range rem {
+			copy(e.remPix[k*rowBytes:(k+1)*rowBytes], pix[(y+k)*stride:(y+k)*stride+rowBytes])
+		}
+		e.remRows = rem
+		e.remPremul = premul
+		e.remGrayRGBA = true
+		e.writtenY += rem
+	}
+	return nil
+}
+
+// Close 结束流式JPEG编码，写出最优Huffman流（若启用）与EOI标记并归还池化资源
+// 返回: error 编码或写入错误
+func (e *JPEGStreamEncoder) Close() error {
+	if e == nil || e.closed {
+		return nil
+	}
+	e.closed = true
+	defer func() {
+		if e.bw != nil {
+			releaseJPEGBitWriter(e.bw)
+			e.bw = nil
+		}
+		if e.coeffBuf != nil {
+			e.coeffBuf.data = e.tokens
+			releaseJPEGCoeffBuf(e.coeffBuf)
+			e.coeffBuf = nil
+			e.tokens = nil
+		}
+	}()
+	if e.err != nil {
+		return e.err
+	}
+	if e.writtenY != e.height || !e.headerDone {
+		return ErrInvalid
+	}
+	if !e.opts.OptimizeCoding {
+		e.bw.flushPadOnes()
+		if err := e.bw.flushBuf(); err != nil {
+			return err
+		}
+		_, err := e.dst.Write([]byte{0xFF, 0xD9})
+		return err
+	}
+	dcLumSpec := buildOptimalJPEGHuffSpec(e.optFreq.dcLum[:])
+	acLumSpec := buildOptimalJPEGHuffSpec(e.optFreq.acLum[:])
+	dcLumLUT := buildJPEGHuffLUT(dcLumSpec)
+	acLumLUT := buildJPEGHuffLUT(acLumSpec)
+	var dcChromSpec, acChromSpec jpegHuffSpec
+	var dcChromLUT, acChromLUT jpegHuffLUT
+	if !e.isGray {
+		dcChromSpec = buildOptimalJPEGHuffSpec(e.optFreq.dcChrom[:])
+		acChromSpec = buildOptimalJPEGHuffSpec(e.optFreq.acChrom[:])
+		dcChromLUT = buildJPEGHuffLUT(dcChromSpec)
+		acChromLUT = buildJPEGHuffLUT(acChromSpec)
+	}
+	if err := writeJPEGHeaders(e.dst, e.width, e.height, e.isGray, e.opts.ExtraSegments, &e.lumQ, &e.chromQ, 0,
+		dcLumSpec, acLumSpec, dcChromSpec, acChromSpec); err != nil {
+		return err
+	}
+	var huff4 [1024]uint32
+	copy(huff4[0:256], dcLumLUT[:])
+	copy(huff4[256:512], acLumLUT[:])
+	copy(huff4[512:768], dcChromLUT[:])
+	copy(huff4[768:1024], acChromLUT[:])
+	bw := acquireJPEGBitWriter(e.dst)
+	defer releaseJPEGBitWriter(bw)
+	emitJPEGTokenStream(bw, e.tokens, &huff4)
+	if bw.err != nil {
+		return bw.err
+	}
+	bw.flushPadOnes()
+	if err := bw.flushBuf(); err != nil {
+		return err
+	}
+	_, err := e.dst.Write([]byte{0xFF, 0xD9})
+	return err
+}
+
+// initHeader 在首带写入时按像素格式确定单通道灰度或4:2:0彩色配置并写出或准备编码状态
+// 入参: isGray 是否单通道灰度
+// 返回: error 写入错误
+func (e *JPEGStreamEncoder) initHeader(isGray bool) error {
+	if e.headerDone {
+		return nil
+	}
+	e.headerDone = true
+	e.isGray = isGray
+	if isGray {
+		e.mcuW, e.mcuH = 8, 8
+	} else {
+		e.mcuW, e.mcuH = 16, 16
+		e.chromQ = buildJPEGQuantTable(&jpegStdChromQuant, e.quality)
+	}
+	e.mcuCols = (e.width + e.mcuW - 1) / e.mcuW
+	e.mcuRows = (e.height + e.mcuH - 1) / e.mcuH
+	if e.opts.OptimizeCoding {
+		blocksPerMCU := 6
+		if isGray {
+			blocksPerMCU = 1
+		}
+		e.coeffBuf, e.tokens = acquireJPEGCoeffBuf(e.mcuRows * e.mcuCols * blocksPerMCU * 16)
+		return nil
+	}
+	if err := writeJPEGHeaders(e.dst, e.width, e.height, isGray, e.opts.ExtraSegments, &e.lumQ, &e.chromQ, 0,
+		jpegStdDCLumSpec, jpegStdACLumSpec, jpegStdDCChromSpec, jpegStdACChromSpec); err != nil {
+		e.err = err
+		return err
+	}
+	e.bw = acquireJPEGBitWriter(e.dst)
+	return nil
+}
+
+// ensureParBufs 按worker数量复用流式并行编码缓冲区切片
+// 入参: n 并发worker数量
+// 返回: []jpegStreamWorkerState 复用缓冲区切片
+func (e *JPEGStreamEncoder) ensureParBufs(n int) []jpegStreamWorkerState {
+	if cap(e.parBufs) < n {
+		e.parBufs = make([]jpegStreamWorkerState, n)
+	}
+	return e.parBufs[:n]
+}
+
+// mergeJPEGStreamColorChunksTokens 按序合并多核产出的彩色MCU Token并累加最优Huffman频次
+// 入参: chunks 多核产出块切片
+func (e *JPEGStreamEncoder) mergeJPEGStreamColorChunksTokens(chunks []jpegStreamWorkerState) {
+	sf := &e.optFreq
+	prevY, prevCb, prevCr := e.prevY, e.prevCb, e.prevCr
+	tokens := e.tokens
+	for ci := range chunks {
+		ch := &chunks[ci]
+		for k := range 256 {
+			sf.acLum[k] += ch.acLum[k]
+			sf.acChrom[k] += ch.acChrom[k]
+		}
+		acToks := ch.acTokens
+		acPos := 0
+		for mi := range ch.colorMCUs {
+			m := &ch.colorMCUs[mi]
+			if m.flags != 0 {
+				dcY, dcCb, dcCr := int32(m.dc[0]), int32(m.dc[4]), int32(m.dc[5])
+				var tDCY uint32
+				if diff := dcY - prevY; diff == 0 {
+					sf.dcLum[0]++
+				} else {
+					sign := diff >> 31
+					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+					sf.dcLum[cat]++
+					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+					tDCY = cat | (cat << 10) | (bitsVal << 14)
+				}
+				sf.dcLum[0] += 3
+				sf.acLum[0x00] += 4
+				tDCCb := uint32(512)
+				if diff := dcCb - prevCb; diff == 0 {
+					sf.dcChrom[0]++
+				} else {
+					sign := diff >> 31
+					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+					sf.dcChrom[cat]++
+					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+					tDCCb = (512 | cat) | (cat << 10) | (bitsVal << 14)
+				}
+				tDCCr := uint32(512)
+				if diff := dcCr - prevCr; diff == 0 {
+					sf.dcChrom[0]++
+				} else {
+					sign := diff >> 31
+					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+					sf.dcChrom[cat]++
+					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+					tDCCr = (512 | cat) | (cat << 10) | (bitsVal << 14)
+				}
+				sf.acChrom[0x00] += 2
+				tokens = append(tokens, tDCY, 256, 0, 256, 0, 256, 0, 256, tDCCb, 768, tDCCr, 768)
+				prevY, prevCb, prevCr = dcY, dcCb, dcCr
+				continue
+			}
+			for bi := range 6 {
+				dc := int32(m.dc[bi])
+				var diff int32
+				var dcBase, acBase uint32
+				var dcFreq *[16]uint32
+				var acFreq *[256]uint32
+				if bi < 4 {
+					diff = dc - prevY
+					prevY = dc
+					dcBase, acBase = 0, 256
+					dcFreq, acFreq = &sf.dcLum, &sf.acLum
+				} else if bi == 4 {
+					diff = dc - prevCb
+					prevCb = dc
+					dcBase, acBase = 512, 768
+					dcFreq, acFreq = &sf.dcChrom, &sf.acChrom
+				} else {
+					diff = dc - prevCr
+					prevCr = dc
+					dcBase, acBase = 512, 768
+					dcFreq, acFreq = &sf.dcChrom, &sf.acChrom
+				}
+				if diff == 0 {
+					dcFreq[0]++
+					tokens = append(tokens, dcBase)
+				} else {
+					sign := diff >> 31
+					cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+					dcFreq[cat]++
+					bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+					tokens = append(tokens, (dcBase|cat)|(cat<<10)|(bitsVal<<14))
+				}
+				nAC := int(m.acLen[bi])
+				if nAC == 0 {
+					acFreq[0x00]++
+					tokens = append(tokens, acBase)
+				} else {
+					tokens = append(tokens, acToks[acPos:acPos+nAC]...)
+					acPos += nAC
+				}
+			}
+		}
+	}
+	e.tokens = tokens
+	e.prevY, e.prevCb, e.prevCr = prevY, prevCb, prevCr
+}
+
+// mergeJPEGStreamGrayChunksTokens 按序合并多核产出的灰度8x8块Token并累加最优Huffman频次
+// 入参: chunks 多核产出块切片
+func (e *JPEGStreamEncoder) mergeJPEGStreamGrayChunksTokens(chunks []jpegStreamWorkerState) {
+	sf := &e.optFreq
+	prevY := e.prevY
+	tokens := e.tokens
+	for ci := range chunks {
+		ch := &chunks[ci]
+		for k := range 256 {
+			sf.acLum[k] += ch.acLum[k]
+		}
+		acToks := ch.acTokens
+		acPos := 0
+		for bi := range ch.grayBlocks {
+			dc := int32(ch.grayBlocks[bi].dc)
+			if diff := dc - prevY; diff == 0 {
+				sf.dcLum[0]++
+				tokens = append(tokens, 0)
+			} else {
+				sign := diff >> 31
+				cat := uint32(bits.Len32(uint32((diff ^ sign) - sign)))
+				sf.dcLum[cat]++
+				bitsVal := uint32(diff+sign) & ((uint32(1) << cat) - 1)
+				tokens = append(tokens, cat|(cat<<10)|(bitsVal<<14))
+			}
+			prevY = dc
+			nAC := int(ch.grayBlocks[bi].acLen)
+			if nAC == 0 {
+				sf.acLum[0x00]++
+				tokens = append(tokens, 256)
+			} else {
+				tokens = append(tokens, acToks[acPos:acPos+nAC]...)
+				acPos += nAC
+			}
+		}
+	}
+	e.tokens = tokens
+	e.prevY = prevY
+}
+
+// encodeStreamRGBAMCUSlice 编码条带内完整或末尾残余的4:2:0彩色MCU行，支持多核并发色空间转换、FDCT与量化
+// 入参: ctx 取消Context, pix 像素起点, stride 行跨度, sliceH 本段高度, premul 是否预乘
+// 返回: error 编码或取消错误
+func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []byte, stride, sliceH int, premul bool) error {
+	nMR := (sliceH + 15) / 16
+	if e.workers > 1 && nMR >= 2 && nMR*e.mcuCols >= 16 {
+		nW := min(e.workers, nMR)
+		chunks := e.ensureParBufs(nW)
+		optCoding := e.opts.OptimizeCoding
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for wi := range nW {
+			r0 := wi * nMR / nW
+			r1 := (wi + 1) * nMR / nW
+			st := &chunks[wi]
+			go func() {
+				defer wg.Done()
+				st.err = nil
+				if optCoding {
+					clear(st.acLum[:])
+					clear(st.acChrom[:])
+				}
+				needMCUs := (r1 - r0) * e.mcuCols
+				if cap(st.colorMCUs) < needMCUs {
+					st.colorMCUs = make([]jpegStreamColorMCU, needMCUs)
+				} else {
+					st.colorMCUs = st.colorMCUs[:needMCUs]
+				}
+				st.acTokens = st.acTokens[:0]
+				var yBlocks [4][64]int32
+				var cb, cr [64]int32
+				var acLumFreq, acChromFreq *[256]uint32
+				if optCoding {
+					acLumFreq = &st.acLum
+					acChromFreq = &st.acChrom
+				}
+				outIdx := 0
+				for localMR := r0; localMR < r1; localMR++ {
+					if (localMR-r0)&3 == 0 {
+						if err := ctx.Err(); err != nil {
+							st.err = err
+							return
+						}
+					}
+					my := localMR * 16
+					for mc := range e.mcuCols {
+						mx := mc * 16
+						full := mx+16 <= e.width && my+16 <= sliceH
+						m := &st.colorMCUs[outIdx]
+						outIdx++
+						if p0, ok := detectUniformRGBA16x16(pix, stride, e.width, sliceH, mx, my, full); ok {
+							dcY, dcCb, dcCr := uniformPixelDCs(p0, premul, e.bg, &e.lumQ, &e.chromQ)
+							m.dc[0] = int16(dcY)
+							m.dc[4] = int16(dcCb)
+							m.dc[5] = int16(dcCr)
+							m.flags = 1
+							continue
+						}
+						m.flags = 0
+						if premul {
+							extractRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
+						} else {
+							extractNRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
+						}
+						for bi := range 4 {
+							m.dc[bi], m.acLen[bi], st.acTokens = encodeJPEGBlockACTokens(&yBlocks[bi], &e.lumQ, 256, acLumFreq, st.acTokens)
+						}
+						m.dc[4], m.acLen[4], st.acTokens = encodeJPEGBlockACTokens(&cb, &e.chromQ, 768, acChromFreq, st.acTokens)
+						m.dc[5], m.acLen[5], st.acTokens = encodeJPEGBlockACTokens(&cr, &e.chromQ, 768, acChromFreq, st.acTokens)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for wi := range nW {
+			if chunks[wi].err != nil {
+				e.err = chunks[wi].err
+				return e.err
+			}
+		}
+		if optCoding {
+			e.mergeJPEGStreamColorChunksTokens(chunks)
+		} else {
+			e.prevY, e.prevCb, e.prevCr = emitJPEGStreamColorChunksDirect(e.bw, chunks, e.prevY, e.prevCb, e.prevCr)
+			if e.bw.err != nil {
+				e.err = e.bw.err
+				return e.err
+			}
+		}
+		e.mcuRowIdx += nMR
+		return nil
+	}
+	var yBlocks [4][64]int32
+	var cb, cr [64]int32
+	for localMR := range nMR {
+		if localMR&7 == 0 {
+			if err := ctx.Err(); err != nil {
+				e.err = err
+				return err
+			}
+		}
+		my := localMR * 16
+		if e.opts.OptimizeCoding {
+			for mc := range e.mcuCols {
+				mx := mc * 16
+				full := mx+16 <= e.width && my+16 <= sliceH
+				if p0, ok := detectUniformRGBA16x16(pix, stride, e.width, sliceH, mx, my, full); ok {
+					e.tokens, e.prevY, e.prevCb, e.prevCr = encodeUniformColorMCUTokens(p0, premul, e.bg, &e.lumQ, &e.chromQ, &e.optFreq, e.prevY, e.prevCb, e.prevCr, e.tokens)
+					continue
+				}
+				if premul {
+					extractRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
+				} else {
+					extractNRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
+				}
+				for bi := range 4 {
+					e.tokens, e.prevY = encodeJPEGBlockToTokens(&yBlocks[bi], &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
+				}
+				e.tokens, e.prevCb = encodeJPEGBlockToTokens(&cb, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCb, 512, 768, e.tokens)
+				e.tokens, e.prevCr = encodeJPEGBlockToTokens(&cr, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCr, 512, 768, e.tokens)
+			}
+			e.mcuRowIdx++
+			continue
+		}
+		for mc := range e.mcuCols {
+			mx := mc * 16
+			full := mx+16 <= e.width && my+16 <= sliceH
+			if p0, ok := detectUniformRGBA16x16(pix, stride, e.width, sliceH, mx, my, full); ok {
+				e.prevY, e.prevCb, e.prevCr = writeUniformColorMCUDirect(e.bw, p0, premul, e.bg, &e.lumQ, &e.chromQ,
+					&jpegStdDCLumLUT, &jpegStdACLumLUT, &jpegStdDCChromLUT, &jpegStdACChromLUT, e.prevY, e.prevCb, e.prevCr)
+				if e.bw.err != nil {
+					e.err = e.bw.err
+					return e.err
+				}
+				continue
+			}
+			if premul {
+				extractRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
+			} else {
+				extractNRGBABytesMCU420(pix, stride, e.width, sliceH, mx, my, full, e.bg, &yBlocks, &cb, &cr)
+			}
+			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[0], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[1], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[2], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+			e.prevY = writeJPEGBlockDirect(e.bw, &yBlocks[3], &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+			e.prevCb = writeJPEGBlockDirect(e.bw, &cb, &e.chromQ, &jpegStdDCChromLUT, &jpegStdACChromLUT, e.prevCb)
+			e.prevCr = writeJPEGBlockDirect(e.bw, &cr, &e.chromQ, &jpegStdDCChromLUT, &jpegStdACChromLUT, e.prevCr)
+			if e.bw.err != nil {
+				e.err = e.bw.err
+				return e.err
+			}
+		}
+		e.mcuRowIdx++
+	}
+	return nil
+}
+
+// encodeStreamGrayMCUSlice 编码条带内单通道灰度8x8 MCU行，支持多核并发FDCT与量化
+// 入参: ctx 取消Context, pix 灰度像素起点, stride 行跨度, sliceH 本段高度
+// 返回: error 编码或取消错误
+func (e *JPEGStreamEncoder) encodeStreamGrayMCUSlice(ctx context.Context, pix []byte, stride, sliceH int) error {
+	nMR := (sliceH + 7) / 8
+	if e.workers > 1 && nMR >= 4 && nMR*e.mcuCols >= 64 {
+		nW := min(e.workers, nMR/2)
+		chunks := e.ensureParBufs(nW)
+		optCoding := e.opts.OptimizeCoding
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for wi := range nW {
+			r0 := wi * nMR / nW
+			r1 := (wi + 1) * nMR / nW
+			st := &chunks[wi]
+			go func() {
+				defer wg.Done()
+				st.err = nil
+				if optCoding {
+					clear(st.acLum[:])
+				}
+				needBlks := (r1 - r0) * e.mcuCols
+				if cap(st.grayBlocks) < needBlks {
+					st.grayBlocks = make([]jpegStreamGrayBlock, needBlks)
+				} else {
+					st.grayBlocks = st.grayBlocks[:needBlks]
+				}
+				st.acTokens = st.acTokens[:0]
+				var blk [64]int32
+				var acLumFreq *[256]uint32
+				if optCoding {
+					acLumFreq = &st.acLum
+				}
+				outIdx := 0
+				for localMR := r0; localMR < r1; localMR++ {
+					if (localMR-r0)&7 == 0 {
+						if err := ctx.Err(); err != nil {
+							st.err = err
+							return
+						}
+					}
+					my := localMR * 8
+					for mc := range e.mcuCols {
+						mx := mc * 8
+						gb := &st.grayBlocks[outIdx]
+						outIdx++
+						if v, ok := detectUniformGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
+							gb.dc = int16(quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ))
+							gb.acLen = 0
+							continue
+						}
+						extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
+						gb.dc, gb.acLen, st.acTokens = encodeJPEGBlockACTokens(&blk, &e.lumQ, 256, acLumFreq, st.acTokens)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for wi := range nW {
+			if chunks[wi].err != nil {
+				e.err = chunks[wi].err
+				return e.err
+			}
+		}
+		if optCoding {
+			e.mergeJPEGStreamGrayChunksTokens(chunks)
+		} else {
+			e.prevY = emitJPEGStreamGrayChunksDirect(e.bw, chunks, e.prevY)
+			if e.bw.err != nil {
+				e.err = e.bw.err
+				return e.err
+			}
+		}
+		e.mcuRowIdx += nMR
+		return nil
+	}
+	var blk [64]int32
+	for localMR := range nMR {
+		if localMR&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				e.err = err
+				return err
+			}
+		}
+		my := localMR * 8
+		if e.opts.OptimizeCoding {
+			for mc := range e.mcuCols {
+				mx := mc * 8
+				if v, ok := detectUniformGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
+					e.tokens, e.prevY = encodeUniformGrayBlockTokens(v, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, e.tokens)
+					continue
+				}
+				extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
+				e.tokens, e.prevY = encodeJPEGBlockToTokens(&blk, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
+			}
+			e.mcuRowIdx++
+			continue
+		}
+		for mc := range e.mcuCols {
+			mx := mc * 8
+			if v, ok := detectUniformGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
+				dc := quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ)
+				e.prevY = writeJPEGConstBlock(e.bw, dc, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+				if e.bw.err != nil {
+					e.err = e.bw.err
+					return e.err
+				}
+				continue
+			}
+			extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
+			e.prevY = writeJPEGBlockDirect(e.bw, &blk, &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+			if e.bw.err != nil {
+				e.err = e.bw.err
+				return e.err
+			}
+		}
+		e.mcuRowIdx++
+	}
+	return nil
+}
+
+// encodeStreamRGBAGrayMCUSlice 将纯灰RGBA或NRGBA条带编码为标准单通道灰度8x8 MCU行，支持多核并发FDCT与量化
+// 入参: ctx 取消Context, pix RGBA/NRGBA像素起点, stride 行跨度, sliceH 本段高度, premul 是否预乘
+// 返回: error 编码或取消错误
+func (e *JPEGStreamEncoder) encodeStreamRGBAGrayMCUSlice(ctx context.Context, pix []byte, stride, sliceH int, premul bool) error {
+	nMR := (sliceH + 7) / 8
+	if e.workers > 1 && nMR >= 4 && nMR*e.mcuCols >= 64 {
+		nW := min(e.workers, nMR/2)
+		chunks := e.ensureParBufs(nW)
+		optCoding := e.opts.OptimizeCoding
+		var wg sync.WaitGroup
+		wg.Add(nW)
+		for wi := range nW {
+			r0 := wi * nMR / nW
+			r1 := (wi + 1) * nMR / nW
+			st := &chunks[wi]
+			go func() {
+				defer wg.Done()
+				st.err = nil
+				if optCoding {
+					clear(st.acLum[:])
+				}
+				needBlks := (r1 - r0) * e.mcuCols
+				if cap(st.grayBlocks) < needBlks {
+					st.grayBlocks = make([]jpegStreamGrayBlock, needBlks)
+				} else {
+					st.grayBlocks = st.grayBlocks[:needBlks]
+				}
+				st.acTokens = st.acTokens[:0]
+				var blk [64]int32
+				var acLumFreq *[256]uint32
+				if optCoding {
+					acLumFreq = &st.acLum
+				}
+				outIdx := 0
+				for localMR := r0; localMR < r1; localMR++ {
+					if (localMR-r0)&7 == 0 {
+						if err := ctx.Err(); err != nil {
+							st.err = err
+							return
+						}
+					}
+					my := localMR * 8
+					for mc := range e.mcuCols {
+						mx := mc * 8
+						gb := &st.grayBlocks[outIdx]
+						outIdx++
+						if p0, ok := detectUniformRGBAGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
+							r, a := byte(p0), byte(p0>>24)
+							var v byte
+							if premul {
+								v, _, _ = blendPremulRGBWithBg(r, r, r, a, e.bg)
+							} else {
+								v, _, _ = blendNRGBAPixelWithBg(r, r, r, a, e.bg)
+							}
+							gb.dc = int16(quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ))
+							gb.acLen = 0
+							continue
+						}
+						extractRGBAGrayBlock8x8(pix, stride, e.width, sliceH, mx, my, premul, e.bg, &blk)
+						gb.dc, gb.acLen, st.acTokens = encodeJPEGBlockACTokens(&blk, &e.lumQ, 256, acLumFreq, st.acTokens)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for wi := range nW {
+			if chunks[wi].err != nil {
+				e.err = chunks[wi].err
+				return e.err
+			}
+		}
+		if optCoding {
+			e.mergeJPEGStreamGrayChunksTokens(chunks)
+		} else {
+			e.prevY = emitJPEGStreamGrayChunksDirect(e.bw, chunks, e.prevY)
+			if e.bw.err != nil {
+				e.err = e.bw.err
+				return e.err
+			}
+		}
+		e.mcuRowIdx += nMR
+		return nil
+	}
+	var blk [64]int32
+	for localMR := range nMR {
+		if localMR&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				e.err = err
+				return err
+			}
+		}
+		my := localMR * 8
+		if e.opts.OptimizeCoding {
+			for mc := range e.mcuCols {
+				mx := mc * 8
+				if p0, ok := detectUniformRGBAGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
+					r, a := byte(p0), byte(p0>>24)
+					var v byte
+					if premul {
+						v, _, _ = blendPremulRGBWithBg(r, r, r, a, e.bg)
+					} else {
+						v, _, _ = blendNRGBAPixelWithBg(r, r, r, a, e.bg)
+					}
+					e.tokens, e.prevY = encodeUniformGrayBlockTokens(v, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, e.tokens)
+					continue
+				}
+				extractRGBAGrayBlock8x8(pix, stride, e.width, sliceH, mx, my, premul, e.bg, &blk)
+				e.tokens, e.prevY = encodeJPEGBlockToTokens(&blk, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
+			}
+			e.mcuRowIdx++
+			continue
+		}
+		for mc := range e.mcuCols {
+			mx := mc * 8
+			if p0, ok := detectUniformRGBAGray8x8(pix, stride, e.width, sliceH, mx, my); ok {
+				r, a := byte(p0), byte(p0>>24)
+				var v byte
+				if premul {
+					v, _, _ = blendPremulRGBWithBg(r, r, r, a, e.bg)
+				} else {
+					v, _, _ = blendNRGBAPixelWithBg(r, r, r, a, e.bg)
+				}
+				dc := quantizeJPEGDC((int32(v)-128)<<6, &e.lumQ)
+				e.prevY = writeJPEGConstBlock(e.bw, dc, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+				if e.bw.err != nil {
+					e.err = e.bw.err
+					return e.err
+				}
+				continue
+			}
+			extractRGBAGrayBlock8x8(pix, stride, e.width, sliceH, mx, my, premul, e.bg, &blk)
+			e.prevY = writeJPEGBlockDirect(e.bw, &blk, &e.lumQ, &jpegStdDCLumLUT, &jpegStdACLumLUT, e.prevY)
+			if e.bw.err != nil {
+				e.err = e.bw.err
+				return e.err
+			}
+		}
+		e.mcuRowIdx++
+	}
+	return nil
+}
+
+// flushBuf 将位写入器内部缓冲写出至底层io.Writer
+// 返回: error 写入错误
+func (bw *jpegBitWriter) flushBuf() error {
+	if bw.err != nil {
+		bw.n = 0
+		return bw.err
+	}
+	if bw.n == 0 {
+		return nil
+	}
+	_, bw.err = bw.dst.Write(bw.buf[:bw.n])
+	bw.n = 0
+	return bw.err
+}
+
+// putBits 以MSB-first顺序写入低n位比特并使用64-bit无0xFF SWAR批量写出8字节
+// 入参: bitsVal 待写入比特值, n 有效比特数(1..32)
+func (bw *jpegBitWriter) putBits(bitsVal uint64, n uint) {
+	nb := bw.nbits
+	if nb+n < 64 {
+		bw.acc = (bw.acc << n) | bitsVal
+		bw.nbits = nb + n
+		return
+	}
+	rem := nb + n - 64
+	w64 := (bw.acc << (64 - nb)) | (bitsVal >> rem)
+	if rem == 0 {
+		bw.acc = 0
+	} else {
+		bw.acc = bitsVal & ((uint64(1) << rem) - 1)
+	}
+	bw.nbits = rem
+	pos := bw.n
+	if ((^w64 - 0x0101010101010101) & w64 & 0x8080808080808080) == 0 {
+		binary.BigEndian.PutUint64(bw.buf[pos:], w64)
+		pos += 8
+	} else {
+		pos = writeJPEGStuffed64(bw.buf[:], pos, w64)
+	}
+	bw.n = pos
+	if pos >= 16384 {
+		_ = bw.flushBuf()
+	}
+}
+
+// flushPadOnes 按ITU-T T.81规范用1比特补齐末字节并执行0xFF字节填充
+func (bw *jpegBitWriter) flushPadOnes() {
+	for bw.nbits >= 8 {
+		bw.nbits -= 8
+		b := byte(bw.acc >> bw.nbits)
+		bw.buf[bw.n] = b
+		bw.n++
+		if b == 0xFF {
+			bw.buf[bw.n] = 0
+			bw.n++
+		}
+	}
+	if bw.nbits > 0 {
+		pad := 8 - bw.nbits
+		b := byte((bw.acc << pad) | ((uint64(1) << pad) - 1))
+		bw.buf[bw.n] = b
+		bw.n++
+		if b == 0xFF {
+			bw.buf[bw.n] = 0
+			bw.n++
+		}
+		bw.nbits = 0
+		bw.acc = 0
+	}
 }

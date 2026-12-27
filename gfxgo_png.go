@@ -174,23 +174,25 @@ type PNGStreamOptions struct {
 
 // PNGStreamEncoder 支持按行或按水平条带流式编码标准RFC 2083无损PNG图像，无需整页像素缓冲与4B中转
 type PNGStreamEncoder struct {
-	dst        io.Writer
-	enc        *PNGEncoder
-	iw         *pngIDATWriter
-	st         *pngStripeState
-	width      int
-	height     int
-	writtenY   int
-	colorType  byte
-	bitDepth   byte
-	bpp        int
-	rowLen     int
-	level      int
-	adler      uint32
-	hasPrev    bool
-	closed     bool
-	err        error
-	prevSrcRow []byte
+	dst           io.Writer
+	enc           *PNGEncoder
+	iw            *pngIDATWriter
+	st            *pngStripeState
+	width         int
+	height        int
+	writtenY      int
+	colorType     byte
+	bitDepth      byte
+	bpp           int
+	rowLen        int
+	level         int
+	adler         uint32
+	hasPrev       bool
+	hasPrevSrc    bool
+	prevSrcPremul bool
+	closed        bool
+	err           error
+	prevSrcRow    []byte
 }
 
 // pngScanResult 保存单遍像素分析所得的位深、透明性、灰度性与256色无损调色板查找表
@@ -387,21 +389,6 @@ func pngAdler32UpdateNoneRow(adler uint32, row []byte) uint32 {
 	return simdAdler32Update(s2<<16|s1, row)
 }
 
-// Encode 按标准RFC 1950/1951/2083无损编码PNG图像并复用内部压缩器与行缓冲
-// 入参: w 输出流, img 源图像, opts 编码选项
-// 返回: error 编码或写入错误
-func (e *PNGEncoder) Encode(w io.Writer, img image.Image, opts PNGEncodeOptions) error {
-	return e.EncodeContext(context.Background(), w, img, opts)
-}
-
-// EncodeContext 按标准RFC 1950/1951/2083无损编码PNG图像、响应Context取消并复用内部工作状态
-// 入参: ctx 取消Context, w 输出流, img 源图像, opts 编码选项
-// 返回: error 编码、写入或取消错误
-func (e *PNGEncoder) EncodeContext(ctx context.Context, w io.Writer, img image.Image, opts PNGEncodeOptions) error {
-	opts.Encoder = e
-	return EncodePNGContext(ctx, w, img, opts)
-}
-
 // NewPNGStreamEncoder 创建支持全RFC 2083色彩类型、位深、辅助块与直接紧凑行写入的无损流式PNG编码器
 // 入参: w 目标输出流, opts 流式编码配置
 // 返回: *PNGStreamEncoder 流式编码器, error 参数或写入错误
@@ -468,246 +455,6 @@ func NewPNGStreamEncoder(w io.Writer, opts PNGStreamOptions) (*PNGStreamEncoder,
 		level:     level,
 		adler:     1,
 	}, nil
-}
-
-// RowBytes 返回当前流式PNG编码器单行紧凑像素数据的精确字节长度
-// 返回: int 单行紧凑字节数
-func (e *PNGStreamEncoder) RowBytes() int {
-	if e == nil {
-		return 0
-	}
-	return e.rowLen
-}
-
-// WritePackedRow 直接将单行已按目标ColorType与BitDepth打包的紧凑源字节流式写入PNG
-// 入参: row 单行紧凑源字节（长度不少于RowBytes()）
-// 返回: error 编码或写入错误
-func (e *PNGStreamEncoder) WritePackedRow(row []byte) error {
-	if e == nil || e.closed || len(row) < e.rowLen {
-		return ErrInvalid
-	}
-	return e.WritePackedRows(context.Background(), row[:e.rowLen], e.rowLen, 1)
-}
-
-// WritePackedRows 直接将连续多行已按目标ColorType与BitDepth打包的紧凑源字节流式写入PNG
-// 入参: ctx 取消Context, src 源字节切片, stride 行字节跨度, rows 行数
-// 返回: error 编码、写入或取消错误
-func (e *PNGStreamEncoder) WritePackedRows(ctx context.Context, src []byte, stride, rows int) error {
-	if e == nil || e.closed || rows < 0 {
-		return ErrInvalid
-	}
-	if rows == 0 {
-		return nil
-	}
-	if e.err != nil {
-		return e.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.writtenY+rows > e.height || !validImagePixBuffer(src, 0, stride, e.rowLen, rows) {
-		return ErrInvalid
-	}
-	st := e.st
-	var prev []byte
-	if e.hasPrev {
-		prev = st.prev[:e.rowLen]
-	}
-	for y := range rows {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				e.err = err
-				return err
-			}
-		}
-		cur := src[y*stride : y*stride+e.rowLen]
-		if e.hasPrev && bytes.Equal(cur, prev) {
-			if err := st.fw.writeZeroUpRow(e.rowLen); err != nil {
-				e.err = err
-				return err
-			}
-			e.adler = pngAdler32UpdateZeroUpRow(e.adler, e.rowLen)
-			e.writtenY++
-			prev = cur
-			continue
-		}
-		if err := e.emitPackedRow(cur, prev); err != nil {
-			return err
-		}
-		prev = cur
-		e.hasPrev = true
-		e.writtenY++
-	}
-	if e.writtenY < e.height {
-		copy(st.prev[:e.rowLen], src[(rows-1)*stride:(rows-1)*stride+e.rowLen])
-	}
-	return nil
-}
-
-// WriteRGBRows 直接将紧凑3字节RGB24像素行流式滤波压缩写入PNG，免去4B RGBA中转
-// 入参: ctx 取消Context, src RGB24像素切片, stride 行字节跨度, rows 行数
-// 返回: error 编码、写入或取消错误
-func (e *PNGStreamEncoder) WriteRGBRows(ctx context.Context, src []byte, stride, rows int) error {
-	if e == nil || e.colorType != 2 || e.bitDepth != 8 {
-		return ErrInvalid
-	}
-	return e.WritePackedRows(ctx, src, stride, rows)
-}
-
-// WriteSurfaceBand 将单个水平条带Surface顺序编码写入PNG流
-// 入参: ctx 取消Context, band 水平条带像素表面
-// 返回: error 编码、写入或取消错误
-func (e *PNGStreamEncoder) WriteSurfaceBand(ctx context.Context, band *Surface) error {
-	if e == nil || e.closed || band == nil || !band.valid() || band.Width != e.width {
-		return ErrInvalid
-	}
-	if band.Format == PixelRGBA8Premul && e.bitDepth == 8 && e.colorType != 3 {
-		return e.WriteRGBARows(ctx, band.Data, band.Stride, band.Height, true)
-	}
-	if band.Format == PixelGray8 && e.colorType == 0 && e.bitDepth == 8 {
-		return e.WritePackedRows(ctx, band.Data, band.Stride, band.Height)
-	}
-	if e.bitDepth != 8 || e.colorType == 3 {
-		return ErrInvalid
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.writtenY+band.Height > e.height {
-		return ErrInvalid
-	}
-	rowBuf := make([]byte, e.width*4)
-	for y := range band.Height {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				e.err = err
-				return err
-			}
-		}
-		for x := range e.width {
-			pm := band.PixelPremulAt(x, y)
-			o := x * 4
-			if pm.A <= 0 {
-				rowBuf[o], rowBuf[o+1], rowBuf[o+2], rowBuf[o+3] = 0, 0, 0, 0
-			} else {
-				inv := 255.0 / float64(pm.A)
-				rowBuf[o] = clampByte(float64(pm.R) * inv)
-				rowBuf[o+1] = clampByte(float64(pm.G) * inv)
-				rowBuf[o+2] = clampByte(float64(pm.B) * inv)
-				rowBuf[o+3] = clampByte(float64(pm.A) * 255.0)
-			}
-		}
-		if err := e.WriteRGBARows(ctx, rowBuf, e.width*4, 1, false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// WriteRGBARows 将连续8位RGBA或NRGBA像素行流式打包、滤波并压缩写入PNG流
-// 入参: ctx 取消Context, pix 像素缓冲起始切片, stride 行字节跨度, rows 行数, premul 源像素是否为预乘Alpha
-// 返回: error 编码、写入或取消错误
-func (e *PNGStreamEncoder) WriteRGBARows(ctx context.Context, pix []byte, stride, rows int, premul bool) error {
-	if e == nil || e.closed || rows < 0 || e.bitDepth != 8 || e.colorType == 3 {
-		return ErrInvalid
-	}
-	if rows == 0 {
-		return nil
-	}
-	if e.err != nil {
-		return e.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e.writtenY+rows > e.height {
-		return ErrInvalid
-	}
-	srcRowBytes := e.width * 4
-	if !validImagePixBuffer(pix, 0, stride, srcRowBytes, rows) {
-		return ErrInvalid
-	}
-	st := e.st
-	var prevSrc []byte
-	if e.hasPrev {
-		prevSrc = e.prevSrcRow[:srcRowBytes]
-	}
-	raw := st.raw[:e.rowLen]
-	prev := st.prev[:e.rowLen]
-	for y := range rows {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				e.err = err
-				return err
-			}
-		}
-		curSrc := pix[y*stride : y*stride+srcRowBytes]
-		if e.hasPrev && bytes.Equal(curSrc, prevSrc) {
-			if err := st.fw.writeZeroUpRow(e.rowLen); err != nil {
-				e.err = err
-				return err
-			}
-			e.adler = pngAdler32UpdateZeroUpRow(e.adler, e.rowLen)
-			e.writtenY++
-			prevSrc = curSrc
-			continue
-		}
-		packPNGRow(raw, curSrc, e.colorType, e.bitDepth, premul, nil)
-		if err := e.emitPackedRow(raw, prev); err != nil {
-			return err
-		}
-		raw, prev = prev, raw
-		prevSrc = curSrc
-		e.hasPrev = true
-		e.writtenY++
-	}
-	st.raw, st.prev = raw, prev
-	if e.writtenY < e.height {
-		if cap(e.prevSrcRow) < srcRowBytes {
-			e.prevSrcRow = make([]byte, srcRowBytes)
-		}
-		copy(e.prevSrcRow[:srcRowBytes], pix[(rows-1)*stride:(rows-1)*stride+srcRowBytes])
-	}
-	return nil
-}
-
-// Close 结束流式PNG编码，写出DEFLATE终结块、Adler-32、末IDAT与IEND并归还池化资源
-// 返回: error 编码或写入错误
-func (e *PNGStreamEncoder) Close() error {
-	if e == nil || e.closed {
-		return nil
-	}
-	e.closed = true
-	defer func() {
-		if e.st != nil {
-			e.enc.release(e.st)
-			e.st = nil
-		}
-		if e.iw != nil {
-			releasePNGIDATWriter(e.iw)
-			e.iw = nil
-		}
-	}()
-	if e.err != nil {
-		return e.err
-	}
-	if e.writtenY != e.height {
-		return ErrInvalid
-	}
-	if err := e.st.fw.close(); err != nil {
-		return err
-	}
-	var adlerBuf [4]byte
-	binary.BigEndian.PutUint32(adlerBuf[:], e.adler)
-	if _, err := e.iw.Write(adlerBuf[:]); err != nil {
-		return err
-	}
-	if err := e.iw.flush(); err != nil {
-		return err
-	}
-	iend := [12]byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
-	_, err := e.dst.Write(iend[:])
-	return err
 }
 
 // UnfilterPNGRow 按RFC 2083第6节对单行PNG滤波数据执行原地无损逆滤波还原（prev为nil表示首行）
@@ -1476,116 +1223,6 @@ func writePNGPaletteChunks(w io.Writer, pal []color.NRGBA) error {
 	return nil
 }
 
-// acquire 从编码器有界热槽或sync.Pool借用条带工作状态并绑定目标流与压缩级别
-// 入参: level 压缩级别, dst 压缩器输出目标（为nil时写入st.buf）
-// 返回: *pngStripeState 条带状态
-func (e *PNGEncoder) acquire(level int, dst io.Writer) *pngStripeState {
-	var st *pngStripeState
-	if e != nil {
-		e.mu.Lock()
-		if n := len(e.slots); n > 0 {
-			st = e.slots[n-1]
-			e.slots[n-1] = nil
-			e.slots = e.slots[:n-1]
-		}
-		e.mu.Unlock()
-	}
-	if st == nil {
-		if v := pngStripePool.Get(); v != nil {
-			st = v.(*pngStripeState)
-		}
-	}
-	if st == nil {
-		st = &pngStripeState{}
-	}
-	st.buf.Reset()
-	st.preset = st.preset[:0]
-	st.tailByte = 0
-	st.tailBits = 0
-	st.usedStored = false
-	if dst == nil {
-		dst = &st.buf
-	}
-	if st.fw == nil {
-		st.fw = acquirePNGFlateWriter(dst, level)
-	} else {
-		st.fw.setLevel(level)
-		st.fw.reset(dst)
-	}
-	return st
-}
-
-// release 归还条带工作状态，超过512KB的大缓冲立即截断释放以严控常驻RSS
-// 入参: st 条带状态
-func (e *PNGEncoder) release(st *pngStripeState) {
-	if st == nil {
-		return
-	}
-	if st.buf.Cap() > pngEncoderMaxBufCap {
-		st.buf = bytes.Buffer{}
-	} else {
-		st.buf.Reset()
-	}
-	if cap(st.raw) > pngEncoderMaxBufCap {
-		st.raw = nil
-	}
-	if cap(st.prev) > pngEncoderMaxBufCap {
-		st.prev = nil
-	}
-	if cap(st.preset) > pngFlateWindowSize*2 {
-		st.preset = nil
-	} else {
-		st.preset = st.preset[:0]
-	}
-	for i := range st.cand {
-		if cap(st.cand[i]) > pngEncoderMaxBufCap {
-			st.cand[i] = nil
-		}
-	}
-	if e != nil {
-		if st.fw != nil {
-			st.fw.reset(io.Discard)
-		}
-		e.mu.Lock()
-		if len(e.slots) < pngEncoderMaxSlots {
-			e.slots = append(e.slots, st)
-			e.mu.Unlock()
-			return
-		}
-		e.mu.Unlock()
-	}
-	if st.fw != nil {
-		releasePNGFlateWriter(st.fw)
-		st.fw = nil
-	}
-	pngStripePool.Put(st)
-}
-
-// ensureWorkBuffers 按目标模式与压缩级别按需确保行缓冲与5路滤波候选缓冲
-// 入参: rowLen 每行原始像素字节数, level 压缩级别, needPack 是否需要中间打包行缓冲
-func (st *pngStripeState) ensureWorkBuffers(rowLen, level int, needPack bool) {
-	if needPack {
-		if cap(st.raw) < rowLen {
-			st.raw = make([]byte, rowLen)
-		}
-		if cap(st.prev) < rowLen {
-			st.prev = make([]byte, rowLen)
-		}
-	}
-	needCand := rowLen + 1
-	candCount := 1
-	if level >= 5 {
-		candCount = 5
-	} else if level >= 2 {
-		candCount = 3
-	}
-	for i := range candCount {
-		if cap(st.cand[i]) < needCand {
-			st.cand[i] = make([]byte, needCand)
-		}
-	}
-}
-
 // acquirePNGIDATWriter 从复用池借出流式IDAT写入器
 // 入参: dst 目标输出流
 // 返回: *pngIDATWriter IDAT写入器
@@ -1618,13 +1255,6 @@ func acquirePNGTailWindow(fw *FlateWriter) pngTailWindow {
 	b := pngTailWinPool.Get().(*[pngFlateWindowSize]byte)
 	copy(b[:n], fw.win[fw.filled-n:fw.filled])
 	return pngTailWindow{buf: b, n: n}
-}
-
-// release 将池化32KB窗口归还对象池
-func (tw pngTailWindow) release() {
-	if tw.buf != nil {
-		pngTailWinPool.Put(tw.buf)
-	}
 }
 
 // acquirePNGSameSlab 从对象池借用长度为n的相邻行相等标记切片缓冲
@@ -1679,46 +1309,6 @@ func releasePNGPrevRow(rb *pngPrevRowBuf) {
 	pngPrevRowPool.Put(rb)
 }
 
-// Write 将zlib字节追加到256KB流式缓冲，满块时立即写出标准IDAT数据块
-// 入参: p 待写入字节切片
-// 返回: int 写入字节数, error 写入错误
-func (iw *pngIDATWriter) Write(p []byte) (int, error) {
-	total := len(p)
-	for len(p) > 0 {
-		avail := len(iw.buf) - iw.n
-		if len(p) < avail {
-			copy(iw.buf[iw.n:], p)
-			iw.n += len(p)
-			return total, nil
-		}
-		if iw.n == 0 && len(p) >= len(iw.buf) {
-			if err := writePNGChunk(iw.dst, "IDAT", p[:len(iw.buf)]); err != nil {
-				return total - len(p), err
-			}
-			p = p[len(iw.buf):]
-			continue
-		}
-		copy(iw.buf[iw.n:], p[:avail])
-		iw.n = len(iw.buf)
-		p = p[avail:]
-		if err := iw.flush(); err != nil {
-			return total - len(p), err
-		}
-	}
-	return total, nil
-}
-
-// flush 将缓冲内累积数据写出为单个标准IDAT数据块
-// 返回: error 写入错误
-func (iw *pngIDATWriter) flush() error {
-	if iw.n == 0 {
-		return nil
-	}
-	err := writePNGChunk(iw.dst, "IDAT", iw.buf[:iw.n])
-	iw.n = 0
-	return err
-}
-
 // normalizePNGLevel 将用户压缩级别规范至[0..9]，PNGNoCompression映射为0，其余非正值默认取级别5
 // 入参: level 原始压缩级别
 // 返回: int 规范压缩级别
@@ -1756,29 +1346,6 @@ func writePNGSignatureAndIHDR(w io.Writer, width, height int, bitDepth, colorTyp
 	}
 	if len(chunks) > 0 {
 		return writePNGTextChunks(w, chunks)
-	}
-	return nil
-}
-
-// emitPackedRow 对单行已打包像素按压缩档位执行SIMD快速滤波或全5路早停精准滤波、Adler-32更新并零拷贝直接写入压缩窗口
-// 入参: raw 当前打包行, prev 上一打包行
-// 返回: error 写入错误
-func (e *PNGStreamEncoder) emitPackedRow(raw, prev []byte) error {
-	st := e.st
-	var pSlice []byte
-	if e.hasPrev {
-		pSlice = prev
-	}
-	var filtered []byte
-	if e.level >= 5 {
-		filtered = filterPNGRowBest(raw, pSlice, e.bpp, e.colorType, e.bitDepth, &st.cand)
-	} else {
-		filtered = filterPNGRowFast(raw, pSlice, &st.cand, e.bpp, e.colorType, e.bitDepth, e.level)
-	}
-	e.adler = pngAdler32Update(e.adler, filtered)
-	if err := st.fw.writeRow(filtered); err != nil {
-		e.err = err
-		return err
 	}
 	return nil
 }
@@ -1889,365 +1456,6 @@ func scanPNGGrayInfo(pix []byte, width, height, stride int) pngScanResult {
 	return pngScanResult{colorType: 0, bitDepth: 8, bpp: 1}
 }
 
-// init 初始化增量PNG无损像素探测器
-// 入参: premul 源像素是否为预乘RGBA, knownOpaque 是否已知全不透明
-func (sc *pngStreamScanner) init(premul, knownOpaque bool) {
-	sc.premul = premul
-	sc.knownOpaque = knownOpaque
-	sc.opaque = true
-	sc.gray = true
-	sc.gray1 = true
-	sc.gray2 = true
-	sc.gray4 = true
-	sc.tooMany = false
-	sc.palCount = 0
-	sc.lastRaw = 0
-	sc.lastPair = 0
-	sc.lastIdx = -1
-	sc.hasLast = false
-	clear(sc.vals[:])
-}
-
-// mergeFrom 将分块子扫描器的透明、灰度与调色板状态无损归并至主扫描器，遇非灰度且色数>256返回true
-// 入参: other 已完成的子扫描器
-// 返回: bool 是否触发非灰度超256色早退
-func (sc *pngStreamScanner) mergeFrom(other *pngStreamScanner) bool {
-	if !other.opaque {
-		sc.opaque = false
-	}
-	if !other.gray {
-		sc.gray = false
-	}
-	if !other.gray1 {
-		sc.gray1 = false
-	}
-	if !other.gray2 {
-		sc.gray2 = false
-	}
-	if !other.gray4 {
-		sc.gray4 = false
-	}
-	if !sc.tooMany {
-		if other.tooMany {
-			sc.tooMany = true
-		} else {
-			for i := range other.palCount {
-				ent := other.colors[i]
-				key := ent.color
-				slot := ((key * 0x9e3779b1) >> 23) & pngPalHashMask
-				for {
-					v := sc.vals[slot]
-					if v == 0 {
-						if sc.palCount >= 256 {
-							sc.tooMany = true
-						} else {
-							sc.colors[sc.palCount] = ent
-							sc.palCount++
-							sc.vals[slot] = uint16(sc.palCount)
-							sc.keys[slot] = key
-						}
-						break
-					}
-					if sc.keys[slot] == key {
-						sc.colors[v-1].freq += ent.freq
-						break
-					}
-					slot = (slot + 1) & pngPalHashMask
-				}
-				if sc.tooMany {
-					break
-				}
-			}
-		}
-	}
-	return !sc.gray && sc.tooMany
-}
-
-// scanRowsRange 扫描条带内[y0,y1)行区间，同步记录sameRows相邻行相等标记并响应原子早退信号
-// 入参: pix 条带像素切片, width 宽度, stride 行字节跨度, y0 起始行, y1 结束行, initPrevRow y0前一行切片(可nil), sameRows 输出相邻行相等切片(可nil), aborted 共享早退标记(可nil)
-// 返回: bool 是否触发早退
-func (sc *pngStreamScanner) scanRowsRange(pix []byte, width, stride, y0, y1 int, initPrevRow []byte, sameRows []bool, aborted *atomic.Bool) bool {
-	if !sc.gray && sc.tooMany {
-		return true
-	}
-	rowBytes := width * 4
-	opaque := sc.opaque
-	gray := sc.gray
-	gray1, gray2, gray4 := sc.gray1, sc.gray2, sc.gray4
-	tooMany := sc.tooMany
-	palCount := sc.palCount
-	lastRaw := sc.lastRaw
-	lastPair := sc.lastPair
-	lastIdx := sc.lastIdx
-	hasLast := sc.hasLast
-	premul := sc.premul
-	knownOpaque := sc.knownOpaque
-	directKey := !premul || knownOpaque
-	prevRow := initPrevRow
-	hasPrevRow := len(prevRow) == rowBytes
-	for y := y0; y < y1; y++ {
-		if aborted != nil && (y-y0)&15 == 0 && aborted.Load() {
-			return true
-		}
-		row := pix[y*stride : y*stride+rowBytes]
-		if hasPrevRow && bytes.Equal(row, prevRow) {
-			if sameRows != nil {
-				sameRows[y] = true
-			}
-			continue
-		}
-		if sameRows != nil {
-			sameRows[y] = false
-		}
-		prevRow = row
-		hasPrevRow = true
-		for i := 0; i < rowBytes; {
-			if hasLast {
-				runStart := i
-				for i+16 <= rowBytes && binary.LittleEndian.Uint64(row[i:]) == lastPair && binary.LittleEndian.Uint64(row[i+8:]) == lastPair {
-					i += 16
-				}
-				for i+8 <= rowBytes && binary.LittleEndian.Uint64(row[i:]) == lastPair {
-					i += 8
-				}
-				if i > runStart && lastIdx >= 0 && !tooMany {
-					sc.colors[lastIdx].freq += uint32((i - runStart) >> 2)
-				}
-				if i >= rowBytes {
-					break
-				}
-			}
-			raw := binary.LittleEndian.Uint32(row[i:])
-			i += 4
-			if hasLast && raw == lastRaw {
-				if lastIdx >= 0 && !tooMany {
-					sc.colors[lastIdx].freq++
-				}
-				continue
-			}
-			lastRaw = raw
-			lastPair = uint64(raw) | uint64(raw)<<32
-			hasLast = true
-			var key uint32
-			if directKey {
-				if !knownOpaque && raw>>24 != 255 {
-					opaque = false
-				}
-				key = raw
-			} else {
-				a := byte(raw >> 24)
-				if a == 255 {
-					key = raw
-				} else {
-					opaque = false
-					key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), a, true)
-				}
-			}
-			if gray {
-				if (key^(key>>8))&0xFFFF != 0 {
-					gray = false
-				} else {
-					r := byte(key)
-					if gray1 && r != 0 && r != 255 {
-						gray1 = false
-					}
-					if gray2 && (r&3)*0x55 != r {
-						gray2 = false
-					}
-					if gray4 && (r>>4)*17 != r {
-						gray4 = false
-					}
-				}
-			}
-			if !tooMany {
-				slot := ((key * 0x9e3779b1) >> 23) & pngPalHashMask
-				for {
-					v := sc.vals[slot]
-					if v == 0 {
-						if palCount >= 256 {
-							tooMany = true
-							lastIdx = -1
-						} else {
-							sc.colors[palCount] = pngPalEntry{color: key, freq: 1}
-							lastIdx = palCount
-							palCount++
-							sc.vals[slot] = uint16(palCount)
-							sc.keys[slot] = key
-						}
-						break
-					}
-					if sc.keys[slot] == key {
-						idx := int(v - 1)
-						sc.colors[idx].freq++
-						lastIdx = idx
-						break
-					}
-					slot = (slot + 1) & pngPalHashMask
-				}
-			}
-			if !gray && tooMany {
-				if aborted != nil {
-					aborted.Store(true)
-				}
-				sc.opaque = opaque
-				sc.gray = false
-				sc.gray1, sc.gray2, sc.gray4 = gray1, gray2, gray4
-				sc.tooMany = true
-				sc.palCount = palCount
-				sc.lastRaw, sc.lastPair, sc.lastIdx, sc.hasLast = lastRaw, lastPair, lastIdx, hasLast
-				return true
-			}
-		}
-	}
-	sc.opaque = opaque
-	sc.gray = gray
-	sc.gray1, sc.gray2, sc.gray4 = gray1, gray2, gray4
-	sc.tooMany = tooMany
-	sc.palCount = palCount
-	sc.lastRaw, sc.lastPair, sc.lastIdx, sc.hasLast = lastRaw, lastPair, lastIdx, hasLast
-	return false
-}
-
-// scanBandSame 按并发度并行扫描单个RGBA/NRGBA条带并输出每行与前一行相等标记，避免编码期重复memeq遍历
-// 入参: pix 条带像素切片, width 宽度, height 行数, stride 行字节跨度, prevTailRow 上一条带末行切片(可nil), sameRows 输出相邻行相等切片, workers 并发扫描度
-// 返回: bool 是否早退(非灰度且色数超256)
-func (sc *pngStreamScanner) scanBandSame(pix []byte, width, height, stride int, prevTailRow []byte, sameRows []bool, workers int) bool {
-	if !sc.gray && sc.tooMany {
-		return true
-	}
-	if height <= 0 {
-		return false
-	}
-	if workers <= 1 || height < 128 || width < 256 {
-		return sc.scanRowsRange(pix, width, stride, 0, height, prevTailRow, sameRows, nil)
-	}
-	chunks := min(workers, min(8, height/64))
-	if chunks <= 1 {
-		return sc.scanRowsRange(pix, width, stride, 0, height, prevTailRow, sameRows, nil)
-	}
-	subs := pngScanSubsPool.Get().(*[8]pngStreamScanner)
-	defer pngScanSubsPool.Put(subs)
-	var aborted atomic.Bool
-	var wg sync.WaitGroup
-	rowBytes := width * 4
-	wg.Add(chunks)
-	for k := range chunks {
-		y0 := k * height / chunks
-		y1 := (k + 1) * height / chunks
-		var initPrev []byte
-		if y0 == 0 {
-			initPrev = prevTailRow
-		} else {
-			initPrev = pix[(y0-1)*stride : (y0-1)*stride+rowBytes]
-		}
-		subs[k].init(sc.premul, sc.knownOpaque)
-		go func(idx, sy0, sy1 int, pRow []byte) {
-			defer wg.Done()
-			subs[idx].scanRowsRange(pix, width, stride, sy0, sy1, pRow, sameRows, &aborted)
-		}(k, y0, y1, initPrev)
-	}
-	wg.Wait()
-	if aborted.Load() {
-		for k := range chunks {
-			if !subs[k].opaque {
-				sc.opaque = false
-			}
-		}
-		sc.gray = false
-		sc.tooMany = true
-		return true
-	}
-	for k := range chunks {
-		if sc.mergeFrom(&subs[k]) {
-			return true
-		}
-	}
-	return false
-}
-
-// finish 根据全页增量探测结果生成最优无损RFC 2083颜色类型、位深与调色板查找表
-// 入参: totalPixels 图像总像素数
-// 返回: pngScanResult 无损编码格式与调色板查找表
-func (sc *pngStreamScanner) finish(totalPixels int64) pngScanResult {
-	opaque := sc.opaque || sc.knownOpaque
-	if sc.gray && opaque {
-		if sc.gray1 {
-			return pngScanResult{colorType: 0, bitDepth: 1, bpp: 1}
-		}
-		if sc.gray2 {
-			return pngScanResult{colorType: 0, bitDepth: 2, bpp: 1}
-		}
-		if sc.gray4 {
-			return pngScanResult{colorType: 0, bitDepth: 4, bpp: 1}
-		}
-		if sc.tooMany || sc.palCount > 16 || int64(sc.palCount)*3+24 >= totalPixels/2 {
-			return pngScanResult{colorType: 0, bitDepth: 8, bpp: 1}
-		}
-	}
-	fallbackBPP := int64(4)
-	if sc.gray && opaque {
-		fallbackBPP = 2
-	} else if opaque {
-		fallbackBPP = 3
-	}
-	if !sc.tooMany && sc.palCount > 0 && int64(sc.palCount)*3+16 < totalPixels*(fallbackBPP-1) {
-		sorted := sc.colors[:sc.palCount]
-		slices.SortFunc(sorted, func(a, b pngPalEntry) int {
-			aa, ba := a.color>>24, b.color>>24
-			if aa < 255 && ba == 255 {
-				return -1
-			}
-			if aa == 255 && ba < 255 {
-				return 1
-			}
-			if c := cmp.Compare(b.freq, a.freq); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.color, b.color)
-		})
-		bitDepth := byte(8)
-		switch {
-		case sc.palCount <= 2:
-			bitDepth = 1
-		case sc.palCount <= 4:
-			bitDepth = 2
-		case sc.palCount <= 16:
-			bitDepth = 4
-		}
-		res := pngScanResult{
-			colorType: 3,
-			bitDepth:  bitDepth,
-			bpp:       1,
-			palCount:  sc.palCount,
-		}
-		for idx, e := range sorted {
-			c := e.color
-			r, g, b, a := byte(c), byte(c>>8), byte(c>>16), byte(c>>24)
-			res.palRGB[idx*3] = r
-			res.palRGB[idx*3+1] = g
-			res.palRGB[idx*3+2] = b
-			res.palAlpha[idx] = a
-			if a < 255 {
-				res.trnsCount = idx + 1
-			}
-			slot := ((c * 0x9e3779b1) >> 23) & pngPalHashMask
-			for res.hashVals[slot] != 0 {
-				slot = (slot + 1) & pngPalHashMask
-			}
-			res.hashKeys[slot] = c
-			res.hashVals[slot] = uint16(idx + 1)
-		}
-		return res
-	}
-	if sc.gray && !opaque {
-		return pngScanResult{colorType: 4, bitDepth: 8, bpp: 2}
-	}
-	if opaque {
-		return pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}
-	}
-	return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
-}
-
 // scanPNGOpaqueOnly 跳过调色板扫描仅通过SIMD高速判定RGB24或RGBA32无损色彩类型
 // 入参: pix 像素切片, width 宽度, height 高度, stride 行跨度, knownOpaque 是否已知全不透明
 // 返回: pngScanResult RGB24或RGBA32编码格式
@@ -2277,19 +1485,6 @@ func scanPNGImageInfo(pix []byte, width, height, stride int, premul, knownOpaque
 		return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
 	}
 	return sc.finish(int64(width) * int64(height))
-}
-
-// lookupPaletteIndex 在预建512槽开放寻址哈希表中O(1)查找打包RGBA对应的调色板索引
-// 入参: key 打包非预乘RGBA键
-// 返回: byte 调色板索引
-func (s *pngScanResult) lookupPaletteIndex(key uint32) byte {
-	slot := ((key * 0x9e3779b1) >> 23) & pngPalHashMask
-	for {
-		if s.hashKeys[slot] == key && s.hashVals[slot] != 0 {
-			return byte(s.hashVals[slot] - 1)
-		}
-		slot = (slot + 1) & pngPalHashMask
-	}
 }
 
 // packPNGGrayLowBit 将8位灰度行无损打包为1/2/4-bit高位优先紧凑字节行
@@ -2952,132 +2147,6 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 	return err
 }
 
-// flush 将位流拼接缓冲内累积字节写出到底层io.Writer
-// 返回: error 写入错误
-func (s *pngBitStitcher) flush() error {
-	if s.n == 0 {
-		return nil
-	}
-	_, err := s.dst.Write(s.buf[:s.n])
-	s.n = 0
-	return err
-}
-
-// alignForStored 仅在后续条带包含Stored块且当前非字节对齐时写入标准空Stored同步块以归零位偏移
-// 返回: error 写入错误
-func (s *pngBitStitcher) alignForStored() error {
-	if s.nb == 0 {
-		return nil
-	}
-	if s.n+8 > len(s.buf) {
-		if err := s.flush(); err != nil {
-			return err
-		}
-	}
-	s.nb += 3
-	if s.nb >= 8 {
-		s.buf[s.n] = byte(s.acc)
-		s.n++
-		s.acc >>= 8
-		s.nb -= 8
-	}
-	if s.nb > 0 {
-		s.buf[s.n] = byte(s.acc)
-		s.n++
-		s.acc = 0
-		s.nb = 0
-	}
-	s.buf[s.n] = 0x00
-	s.buf[s.n+1] = 0x00
-	s.buf[s.n+2] = 0xFF
-	s.buf[s.n+3] = 0xFF
-	s.n += 4
-	return nil
-}
-
-// append 按64-bit移位快路将单个条带的完整字节与尾部残留比特无Z_SYNC_FLUSH拼接写入位流
-// 入参: data 条带已编码整字节切片, tailByte 尾部低位残留比特, tailBits 尾部有效比特数(0..7), usedStored 该条带是否含Stored块
-// 返回: error 写入错误
-func (s *pngBitStitcher) append(data []byte, tailByte byte, tailBits uint, usedStored bool) error {
-	if usedStored && s.nb > 0 {
-		if err := s.alignForStored(); err != nil {
-			return err
-		}
-	}
-	if s.nb == 0 {
-		if len(data) > 0 {
-			if s.n > 0 {
-				if err := s.flush(); err != nil {
-					return err
-				}
-			}
-			if _, err := s.dst.Write(data); err != nil {
-				return err
-			}
-		}
-		if tailBits > 0 {
-			s.acc = uint64(tailByte) & ((uint64(1) << tailBits) - 1)
-			s.nb = tailBits
-		}
-		return nil
-	}
-	shift := s.nb
-	rshift := 64 - shift
-	i := 0
-	lim := len(data)
-	for i+8 <= lim {
-		if s.n+16 > len(s.buf) {
-			if err := s.flush(); err != nil {
-				return err
-			}
-		}
-		v := binary.LittleEndian.Uint64(data[i:])
-		binary.LittleEndian.PutUint64(s.buf[s.n:], s.acc|(v<<shift))
-		s.n += 8
-		s.acc = v >> rshift
-		i += 8
-	}
-	if s.n+16 > len(s.buf) {
-		if err := s.flush(); err != nil {
-			return err
-		}
-	}
-	for ; i < lim; i++ {
-		s.acc |= uint64(data[i]) << shift
-		s.buf[s.n] = byte(s.acc)
-		s.n++
-		s.acc >>= 8
-	}
-	if tailBits > 0 {
-		s.acc |= (uint64(tailByte) & ((uint64(1) << tailBits) - 1)) << s.nb
-		s.nb += tailBits
-		if s.nb >= 8 {
-			s.buf[s.n] = byte(s.acc)
-			s.n++
-			s.acc >>= 8
-			s.nb -= 8
-		}
-	}
-	return nil
-}
-
-// finish 补零写出最后残留比特并刷出全部缓冲字节至底层io.Writer
-// 返回: error 写入错误
-func (s *pngBitStitcher) finish() error {
-	if s.nb > 0 {
-		if s.n+1 > len(s.buf) {
-			if err := s.flush(); err != nil {
-				return err
-			}
-		}
-		s.buf[s.n] = byte(s.acc)
-		s.n++
-		s.acc = 0
-		s.nb = 0
-	}
-	return s.flush()
-}
-
 // filterPNGRowBest 评估5种RFC 2083行滤波器，索引色与低位深强制使用None滤波，纯色行O(1)快速跳过，无Paeth惩罚且基于确定性纯局部最小SAD避免跨条带预热失配
 // 入参: cur 当前行, prev 上一行（首行为nil）, bpp 每像素字节数, colorType 颜色类型, bitDepth 位深, cand 5路复用候选缓冲
 // 返回: []byte 带1字节滤镜类型头的最佳滤波行切片
@@ -3414,4 +2483,944 @@ func packPNGRowAlpha(dst, src []byte, premul bool) {
 			dst[si+3] = a
 		}
 	}
+}
+
+// Encode 按标准RFC 1950/1951/2083无损编码PNG图像并复用内部压缩器与行缓冲
+// 入参: w 输出流, img 源图像, opts 编码选项
+// 返回: error 编码或写入错误
+func (e *PNGEncoder) Encode(w io.Writer, img image.Image, opts PNGEncodeOptions) error {
+	return e.EncodeContext(context.Background(), w, img, opts)
+}
+
+// EncodeContext 按标准RFC 1950/1951/2083无损编码PNG图像、响应Context取消并复用内部工作状态
+// 入参: ctx 取消Context, w 输出流, img 源图像, opts 编码选项
+// 返回: error 编码、写入或取消错误
+func (e *PNGEncoder) EncodeContext(ctx context.Context, w io.Writer, img image.Image, opts PNGEncodeOptions) error {
+	opts.Encoder = e
+	return EncodePNGContext(ctx, w, img, opts)
+}
+
+// RowBytes 返回当前流式PNG编码器单行紧凑像素数据的精确字节长度
+// 返回: int 单行紧凑字节数
+func (e *PNGStreamEncoder) RowBytes() int {
+	if e == nil {
+		return 0
+	}
+	return e.rowLen
+}
+
+// WritePackedRow 直接将单行已按目标ColorType与BitDepth打包的紧凑源字节流式写入PNG
+// 入参: row 单行紧凑源字节（长度不少于RowBytes()）
+// 返回: error 编码或写入错误
+func (e *PNGStreamEncoder) WritePackedRow(row []byte) error {
+	if e == nil || e.closed || len(row) < e.rowLen {
+		return ErrInvalid
+	}
+	return e.WritePackedRows(context.Background(), row[:e.rowLen], e.rowLen, 1)
+}
+
+// WritePackedRows 直接将连续多行已按目标ColorType与BitDepth打包的紧凑源字节流式写入PNG
+// 入参: ctx 取消Context, src 源字节切片, stride 行字节跨度, rows 行数
+// 返回: error 编码、写入或取消错误
+func (e *PNGStreamEncoder) WritePackedRows(ctx context.Context, src []byte, stride, rows int) error {
+	if e == nil || e.closed || rows < 0 {
+		return ErrInvalid
+	}
+	if rows == 0 {
+		return nil
+	}
+	if e.err != nil {
+		return e.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.writtenY+rows > e.height || !validImagePixBuffer(src, 0, stride, e.rowLen, rows) {
+		return ErrInvalid
+	}
+	st := e.st
+	var prev []byte
+	if e.hasPrev {
+		prev = st.prev[:e.rowLen]
+	}
+	for y := range rows {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				e.err = err
+				return err
+			}
+		}
+		cur := src[y*stride : y*stride+e.rowLen]
+		if e.hasPrev && bytes.Equal(cur, prev) {
+			if err := st.fw.writeZeroUpRow(e.rowLen); err != nil {
+				e.err = err
+				return err
+			}
+			e.adler = pngAdler32UpdateZeroUpRow(e.adler, e.rowLen)
+			e.writtenY++
+			prev = cur
+			continue
+		}
+		if err := e.emitPackedRow(cur, prev); err != nil {
+			return err
+		}
+		prev = cur
+		e.hasPrev = true
+		e.writtenY++
+	}
+	if e.writtenY < e.height {
+		copy(st.prev[:e.rowLen], src[(rows-1)*stride:(rows-1)*stride+e.rowLen])
+	}
+	e.hasPrevSrc = false
+	return nil
+}
+
+// WriteRGBRows 直接将紧凑3字节RGB24像素行流式滤波压缩写入PNG，免去4B RGBA中转
+// 入参: ctx 取消Context, src RGB24像素切片, stride 行字节跨度, rows 行数
+// 返回: error 编码、写入或取消错误
+func (e *PNGStreamEncoder) WriteRGBRows(ctx context.Context, src []byte, stride, rows int) error {
+	if e == nil || e.colorType != 2 || e.bitDepth != 8 {
+		return ErrInvalid
+	}
+	return e.WritePackedRows(ctx, src, stride, rows)
+}
+
+// WriteSurfaceBand 将单个水平条带Surface顺序编码写入PNG流
+// 入参: ctx 取消Context, band 水平条带像素表面
+// 返回: error 编码、写入或取消错误
+func (e *PNGStreamEncoder) WriteSurfaceBand(ctx context.Context, band *Surface) error {
+	if e == nil || e.closed || band == nil || !band.valid() || band.Width != e.width {
+		return ErrInvalid
+	}
+	if band.Format == PixelRGBA8Premul && e.bitDepth == 8 && e.colorType != 3 {
+		return e.WriteRGBARows(ctx, band.Data, band.Stride, band.Height, true)
+	}
+	if band.Format == PixelGray8 && e.colorType == 0 && e.bitDepth == 8 {
+		return e.WritePackedRows(ctx, band.Data, band.Stride, band.Height)
+	}
+	if e.bitDepth != 8 || e.colorType == 3 {
+		return ErrInvalid
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.writtenY+band.Height > e.height {
+		return ErrInvalid
+	}
+	rowBuf := make([]byte, e.width*4)
+	for y := range band.Height {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				e.err = err
+				return err
+			}
+		}
+		for x := range e.width {
+			pm := band.PixelPremulAt(x, y)
+			o := x * 4
+			if pm.A <= 0 {
+				rowBuf[o], rowBuf[o+1], rowBuf[o+2], rowBuf[o+3] = 0, 0, 0, 0
+			} else {
+				inv := 255.0 / float64(pm.A)
+				rowBuf[o] = clampByte(float64(pm.R) * inv)
+				rowBuf[o+1] = clampByte(float64(pm.G) * inv)
+				rowBuf[o+2] = clampByte(float64(pm.B) * inv)
+				rowBuf[o+3] = clampByte(float64(pm.A) * 255.0)
+			}
+		}
+		if err := e.WriteRGBARows(ctx, rowBuf, e.width*4, 1, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WriteRGBARows 将连续8位RGBA或NRGBA像素行流式打包、滤波并压缩写入PNG流
+// 入参: ctx 取消Context, pix 像素缓冲起始切片, stride 行字节跨度, rows 行数, premul 源像素是否为预乘Alpha
+// 返回: error 编码、写入或取消错误
+func (e *PNGStreamEncoder) WriteRGBARows(ctx context.Context, pix []byte, stride, rows int, premul bool) error {
+	if e == nil || e.closed || rows < 0 || e.bitDepth != 8 || e.colorType == 3 {
+		return ErrInvalid
+	}
+	if rows == 0 {
+		return nil
+	}
+	if e.err != nil {
+		return e.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.writtenY+rows > e.height {
+		return ErrInvalid
+	}
+	srcRowBytes := e.width * 4
+	if !validImagePixBuffer(pix, 0, stride, srcRowBytes, rows) {
+		return ErrInvalid
+	}
+	st := e.st
+	var prevSrc []byte
+	if e.hasPrev && e.hasPrevSrc && e.prevSrcPremul == premul && len(e.prevSrcRow) >= srcRowBytes {
+		prevSrc = e.prevSrcRow[:srcRowBytes]
+	}
+	raw := st.raw[:e.rowLen]
+	prev := st.prev[:e.rowLen]
+	for y := range rows {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				e.err = err
+				return err
+			}
+		}
+		curSrc := pix[y*stride : y*stride+srcRowBytes]
+		if prevSrc != nil && bytes.Equal(curSrc, prevSrc) {
+			if err := st.fw.writeZeroUpRow(e.rowLen); err != nil {
+				e.err = err
+				return err
+			}
+			e.adler = pngAdler32UpdateZeroUpRow(e.adler, e.rowLen)
+			e.writtenY++
+			prevSrc = curSrc
+			continue
+		}
+		packPNGRow(raw, curSrc, e.colorType, e.bitDepth, premul, nil)
+		if err := e.emitPackedRow(raw, prev); err != nil {
+			return err
+		}
+		raw, prev = prev, raw
+		prevSrc = curSrc
+		e.hasPrev = true
+		e.writtenY++
+	}
+	st.raw, st.prev = raw, prev
+	if e.writtenY < e.height {
+		if cap(e.prevSrcRow) < srcRowBytes {
+			e.prevSrcRow = make([]byte, srcRowBytes)
+		} else {
+			e.prevSrcRow = e.prevSrcRow[:srcRowBytes]
+		}
+		copy(e.prevSrcRow, pix[(rows-1)*stride:(rows-1)*stride+srcRowBytes])
+		e.hasPrevSrc = true
+		e.prevSrcPremul = premul
+	} else {
+		e.hasPrevSrc = false
+	}
+	return nil
+}
+
+// Close 结束流式PNG编码，写出DEFLATE终结块、Adler-32、末IDAT与IEND并归还池化资源
+// 返回: error 编码或写入错误
+func (e *PNGStreamEncoder) Close() error {
+	if e == nil || e.closed {
+		return nil
+	}
+	e.closed = true
+	defer func() {
+		if e.st != nil {
+			e.enc.release(e.st)
+			e.st = nil
+		}
+		if e.iw != nil {
+			releasePNGIDATWriter(e.iw)
+			e.iw = nil
+		}
+	}()
+	if e.err != nil {
+		return e.err
+	}
+	if e.writtenY != e.height {
+		return ErrInvalid
+	}
+	if err := e.st.fw.close(); err != nil {
+		return err
+	}
+	var adlerBuf [4]byte
+	binary.BigEndian.PutUint32(adlerBuf[:], e.adler)
+	if _, err := e.iw.Write(adlerBuf[:]); err != nil {
+		return err
+	}
+	if err := e.iw.flush(); err != nil {
+		return err
+	}
+	iend := [12]byte{0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
+	_, err := e.dst.Write(iend[:])
+	return err
+}
+
+// acquire 从编码器有界热槽或sync.Pool借用条带工作状态并绑定目标流与压缩级别
+// 入参: level 压缩级别, dst 压缩器输出目标（为nil时写入st.buf）
+// 返回: *pngStripeState 条带状态
+func (e *PNGEncoder) acquire(level int, dst io.Writer) *pngStripeState {
+	var st *pngStripeState
+	if e != nil {
+		e.mu.Lock()
+		if n := len(e.slots); n > 0 {
+			st = e.slots[n-1]
+			e.slots[n-1] = nil
+			e.slots = e.slots[:n-1]
+		}
+		e.mu.Unlock()
+	}
+	if st == nil {
+		if v := pngStripePool.Get(); v != nil {
+			st = v.(*pngStripeState)
+		}
+	}
+	if st == nil {
+		st = &pngStripeState{}
+	}
+	st.buf.Reset()
+	st.preset = st.preset[:0]
+	st.tailByte = 0
+	st.tailBits = 0
+	st.usedStored = false
+	if dst == nil {
+		dst = &st.buf
+	}
+	if st.fw == nil {
+		st.fw = acquirePNGFlateWriter(dst, level)
+	} else {
+		st.fw.setLevel(level)
+		st.fw.reset(dst)
+	}
+	return st
+}
+
+// release 归还条带工作状态，超过512KB的大缓冲立即截断释放以严控常驻RSS
+// 入参: st 条带状态
+func (e *PNGEncoder) release(st *pngStripeState) {
+	if st == nil {
+		return
+	}
+	if st.buf.Cap() > pngEncoderMaxBufCap {
+		st.buf = bytes.Buffer{}
+	} else {
+		st.buf.Reset()
+	}
+	if cap(st.raw) > pngEncoderMaxBufCap {
+		st.raw = nil
+	}
+	if cap(st.prev) > pngEncoderMaxBufCap {
+		st.prev = nil
+	}
+	if cap(st.preset) > pngFlateWindowSize*2 {
+		st.preset = nil
+	} else {
+		st.preset = st.preset[:0]
+	}
+	for i := range st.cand {
+		if cap(st.cand[i]) > pngEncoderMaxBufCap {
+			st.cand[i] = nil
+		}
+	}
+	if e != nil {
+		if st.fw != nil {
+			st.fw.reset(io.Discard)
+		}
+		e.mu.Lock()
+		if len(e.slots) < pngEncoderMaxSlots {
+			e.slots = append(e.slots, st)
+			e.mu.Unlock()
+			return
+		}
+		e.mu.Unlock()
+	}
+	if st.fw != nil {
+		releasePNGFlateWriter(st.fw)
+		st.fw = nil
+	}
+	pngStripePool.Put(st)
+}
+
+// ensureWorkBuffers 按目标模式与压缩级别按需确保行缓冲与5路滤波候选缓冲
+// 入参: rowLen 每行原始像素字节数, level 压缩级别, needPack 是否需要中间打包行缓冲
+func (st *pngStripeState) ensureWorkBuffers(rowLen, level int, needPack bool) {
+	if needPack {
+		if cap(st.raw) < rowLen {
+			st.raw = make([]byte, rowLen)
+		}
+		if cap(st.prev) < rowLen {
+			st.prev = make([]byte, rowLen)
+		}
+	}
+	needCand := rowLen + 1
+	candCount := 1
+	if level >= 5 {
+		candCount = 5
+	} else if level >= 2 {
+		candCount = 3
+	}
+	for i := range candCount {
+		if cap(st.cand[i]) < needCand {
+			st.cand[i] = make([]byte, needCand)
+		}
+	}
+}
+
+// release 将池化32KB窗口归还对象池
+func (tw pngTailWindow) release() {
+	if tw.buf != nil {
+		pngTailWinPool.Put(tw.buf)
+	}
+}
+
+// Write 将zlib字节追加到256KB流式缓冲，满块时立即写出标准IDAT数据块
+// 入参: p 待写入字节切片
+// 返回: int 写入字节数, error 写入错误
+func (iw *pngIDATWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		avail := len(iw.buf) - iw.n
+		if len(p) < avail {
+			copy(iw.buf[iw.n:], p)
+			iw.n += len(p)
+			return total, nil
+		}
+		if iw.n == 0 && len(p) >= len(iw.buf) {
+			if err := writePNGChunk(iw.dst, "IDAT", p[:len(iw.buf)]); err != nil {
+				return total - len(p), err
+			}
+			p = p[len(iw.buf):]
+			continue
+		}
+		copy(iw.buf[iw.n:], p[:avail])
+		iw.n = len(iw.buf)
+		p = p[avail:]
+		if err := iw.flush(); err != nil {
+			return total - len(p), err
+		}
+	}
+	return total, nil
+}
+
+// flush 将缓冲内累积数据写出为单个标准IDAT数据块
+// 返回: error 写入错误
+func (iw *pngIDATWriter) flush() error {
+	if iw.n == 0 {
+		return nil
+	}
+	err := writePNGChunk(iw.dst, "IDAT", iw.buf[:iw.n])
+	iw.n = 0
+	return err
+}
+
+// emitPackedRow 对单行已打包像素按压缩档位执行SIMD快速滤波或全5路早停精准滤波、Adler-32更新并零拷贝直接写入压缩窗口
+// 入参: raw 当前打包行, prev 上一打包行
+// 返回: error 写入错误
+func (e *PNGStreamEncoder) emitPackedRow(raw, prev []byte) error {
+	st := e.st
+	var pSlice []byte
+	if e.hasPrev {
+		pSlice = prev
+	}
+	var filtered []byte
+	if e.level >= 5 {
+		filtered = filterPNGRowBest(raw, pSlice, e.bpp, e.colorType, e.bitDepth, &st.cand)
+	} else {
+		filtered = filterPNGRowFast(raw, pSlice, &st.cand, e.bpp, e.colorType, e.bitDepth, e.level)
+	}
+	e.adler = pngAdler32Update(e.adler, filtered)
+	if err := st.fw.writeRow(filtered); err != nil {
+		e.err = err
+		return err
+	}
+	return nil
+}
+
+// init 初始化增量PNG无损像素探测器
+// 入参: premul 源像素是否为预乘RGBA, knownOpaque 是否已知全不透明
+func (sc *pngStreamScanner) init(premul, knownOpaque bool) {
+	sc.premul = premul
+	sc.knownOpaque = knownOpaque
+	sc.opaque = true
+	sc.gray = true
+	sc.gray1 = true
+	sc.gray2 = true
+	sc.gray4 = true
+	sc.tooMany = false
+	sc.palCount = 0
+	sc.lastRaw = 0
+	sc.lastPair = 0
+	sc.lastIdx = -1
+	sc.hasLast = false
+	clear(sc.vals[:])
+}
+
+// mergeFrom 将分块子扫描器的透明、灰度与调色板状态无损归并至主扫描器，遇非灰度且色数>256返回true
+// 入参: other 已完成的子扫描器
+// 返回: bool 是否触发非灰度超256色早退
+func (sc *pngStreamScanner) mergeFrom(other *pngStreamScanner) bool {
+	if !other.opaque {
+		sc.opaque = false
+	}
+	if !other.gray {
+		sc.gray = false
+	}
+	if !other.gray1 {
+		sc.gray1 = false
+	}
+	if !other.gray2 {
+		sc.gray2 = false
+	}
+	if !other.gray4 {
+		sc.gray4 = false
+	}
+	if !sc.tooMany {
+		if other.tooMany {
+			sc.tooMany = true
+		} else {
+			for i := range other.palCount {
+				ent := other.colors[i]
+				key := ent.color
+				slot := ((key * 0x9e3779b1) >> 23) & pngPalHashMask
+				for {
+					v := sc.vals[slot]
+					if v == 0 {
+						if sc.palCount >= 256 {
+							sc.tooMany = true
+						} else {
+							sc.colors[sc.palCount] = ent
+							sc.palCount++
+							sc.vals[slot] = uint16(sc.palCount)
+							sc.keys[slot] = key
+						}
+						break
+					}
+					if sc.keys[slot] == key {
+						sc.colors[v-1].freq += ent.freq
+						break
+					}
+					slot = (slot + 1) & pngPalHashMask
+				}
+				if sc.tooMany {
+					break
+				}
+			}
+		}
+	}
+	return !sc.gray && sc.tooMany
+}
+
+// scanRowsRange 扫描条带内[y0,y1)行区间，同步记录sameRows相邻行相等标记并响应原子早退信号
+// 入参: pix 条带像素切片, width 宽度, stride 行字节跨度, y0 起始行, y1 结束行, initPrevRow y0前一行切片(可nil), sameRows 输出相邻行相等切片(可nil), aborted 共享早退标记(可nil)
+// 返回: bool 是否触发早退
+func (sc *pngStreamScanner) scanRowsRange(pix []byte, width, stride, y0, y1 int, initPrevRow []byte, sameRows []bool, aborted *atomic.Bool) bool {
+	if !sc.gray && sc.tooMany {
+		return true
+	}
+	rowBytes := width * 4
+	opaque := sc.opaque
+	gray := sc.gray
+	gray1, gray2, gray4 := sc.gray1, sc.gray2, sc.gray4
+	tooMany := sc.tooMany
+	palCount := sc.palCount
+	lastRaw := sc.lastRaw
+	lastPair := sc.lastPair
+	lastIdx := sc.lastIdx
+	hasLast := sc.hasLast
+	premul := sc.premul
+	knownOpaque := sc.knownOpaque
+	directKey := !premul || knownOpaque
+	prevRow := initPrevRow
+	hasPrevRow := len(prevRow) == rowBytes
+	for y := y0; y < y1; y++ {
+		if aborted != nil && (y-y0)&15 == 0 && aborted.Load() {
+			return true
+		}
+		row := pix[y*stride : y*stride+rowBytes]
+		if hasPrevRow && bytes.Equal(row, prevRow) {
+			if sameRows != nil {
+				sameRows[y] = true
+			}
+			continue
+		}
+		if sameRows != nil {
+			sameRows[y] = false
+		}
+		prevRow = row
+		hasPrevRow = true
+		for i := 0; i < rowBytes; {
+			if hasLast {
+				runStart := i
+				for i+16 <= rowBytes && binary.LittleEndian.Uint64(row[i:]) == lastPair && binary.LittleEndian.Uint64(row[i+8:]) == lastPair {
+					i += 16
+				}
+				for i+8 <= rowBytes && binary.LittleEndian.Uint64(row[i:]) == lastPair {
+					i += 8
+				}
+				if i > runStart && lastIdx >= 0 && !tooMany {
+					sc.colors[lastIdx].freq += uint32((i - runStart) >> 2)
+				}
+				if i >= rowBytes {
+					break
+				}
+			}
+			raw := binary.LittleEndian.Uint32(row[i:])
+			i += 4
+			if hasLast && raw == lastRaw {
+				if lastIdx >= 0 && !tooMany {
+					sc.colors[lastIdx].freq++
+				}
+				continue
+			}
+			lastRaw = raw
+			lastPair = uint64(raw) | uint64(raw)<<32
+			hasLast = true
+			var key uint32
+			if directKey {
+				if !knownOpaque && raw>>24 != 255 {
+					opaque = false
+				}
+				key = raw
+			} else {
+				a := byte(raw >> 24)
+				if a == 255 {
+					key = raw
+				} else {
+					opaque = false
+					key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), a, true)
+				}
+			}
+			if gray {
+				if (key^(key>>8))&0xFFFF != 0 {
+					gray = false
+				} else {
+					r := byte(key)
+					if gray1 && r != 0 && r != 255 {
+						gray1 = false
+					}
+					if gray2 && (r&3)*0x55 != r {
+						gray2 = false
+					}
+					if gray4 && (r>>4)*17 != r {
+						gray4 = false
+					}
+				}
+			}
+			if !tooMany {
+				slot := ((key * 0x9e3779b1) >> 23) & pngPalHashMask
+				for {
+					v := sc.vals[slot]
+					if v == 0 {
+						if palCount >= 256 {
+							tooMany = true
+							lastIdx = -1
+						} else {
+							sc.colors[palCount] = pngPalEntry{color: key, freq: 1}
+							lastIdx = palCount
+							palCount++
+							sc.vals[slot] = uint16(palCount)
+							sc.keys[slot] = key
+						}
+						break
+					}
+					if sc.keys[slot] == key {
+						idx := int(v - 1)
+						sc.colors[idx].freq++
+						lastIdx = idx
+						break
+					}
+					slot = (slot + 1) & pngPalHashMask
+				}
+			}
+			if !gray && tooMany {
+				if aborted != nil {
+					aborted.Store(true)
+				}
+				sc.opaque = opaque
+				sc.gray = false
+				sc.gray1, sc.gray2, sc.gray4 = gray1, gray2, gray4
+				sc.tooMany = true
+				sc.palCount = palCount
+				sc.lastRaw, sc.lastPair, sc.lastIdx, sc.hasLast = lastRaw, lastPair, lastIdx, hasLast
+				return true
+			}
+		}
+	}
+	sc.opaque = opaque
+	sc.gray = gray
+	sc.gray1, sc.gray2, sc.gray4 = gray1, gray2, gray4
+	sc.tooMany = tooMany
+	sc.palCount = palCount
+	sc.lastRaw, sc.lastPair, sc.lastIdx, sc.hasLast = lastRaw, lastPair, lastIdx, hasLast
+	return false
+}
+
+// scanBandSame 按并发度并行扫描单个RGBA/NRGBA条带并输出每行与前一行相等标记，避免编码期重复memeq遍历
+// 入参: pix 条带像素切片, width 宽度, height 行数, stride 行字节跨度, prevTailRow 上一条带末行切片(可nil), sameRows 输出相邻行相等切片, workers 并发扫描度
+// 返回: bool 是否早退(非灰度且色数超256)
+func (sc *pngStreamScanner) scanBandSame(pix []byte, width, height, stride int, prevTailRow []byte, sameRows []bool, workers int) bool {
+	if !sc.gray && sc.tooMany {
+		return true
+	}
+	if height <= 0 {
+		return false
+	}
+	if workers <= 1 || height < 128 || width < 256 {
+		return sc.scanRowsRange(pix, width, stride, 0, height, prevTailRow, sameRows, nil)
+	}
+	chunks := min(workers, min(8, height/64))
+	if chunks <= 1 {
+		return sc.scanRowsRange(pix, width, stride, 0, height, prevTailRow, sameRows, nil)
+	}
+	subs := pngScanSubsPool.Get().(*[8]pngStreamScanner)
+	defer pngScanSubsPool.Put(subs)
+	var aborted atomic.Bool
+	var wg sync.WaitGroup
+	rowBytes := width * 4
+	wg.Add(chunks)
+	for k := range chunks {
+		y0 := k * height / chunks
+		y1 := (k + 1) * height / chunks
+		var initPrev []byte
+		if y0 == 0 {
+			initPrev = prevTailRow
+		} else {
+			initPrev = pix[(y0-1)*stride : (y0-1)*stride+rowBytes]
+		}
+		subs[k].init(sc.premul, sc.knownOpaque)
+		go func(idx, sy0, sy1 int, pRow []byte) {
+			defer wg.Done()
+			subs[idx].scanRowsRange(pix, width, stride, sy0, sy1, pRow, sameRows, &aborted)
+		}(k, y0, y1, initPrev)
+	}
+	wg.Wait()
+	if aborted.Load() {
+		for k := range chunks {
+			if !subs[k].opaque {
+				sc.opaque = false
+			}
+		}
+		sc.gray = false
+		sc.tooMany = true
+		return true
+	}
+	for k := range chunks {
+		if sc.mergeFrom(&subs[k]) {
+			return true
+		}
+	}
+	return false
+}
+
+// finish 根据全页增量探测结果生成最优无损RFC 2083颜色类型、位深与调色板查找表
+// 入参: totalPixels 图像总像素数
+// 返回: pngScanResult 无损编码格式与调色板查找表
+func (sc *pngStreamScanner) finish(totalPixels int64) pngScanResult {
+	opaque := sc.opaque || sc.knownOpaque
+	if sc.gray && opaque {
+		if sc.gray1 {
+			return pngScanResult{colorType: 0, bitDepth: 1, bpp: 1}
+		}
+		if sc.gray2 {
+			return pngScanResult{colorType: 0, bitDepth: 2, bpp: 1}
+		}
+		if sc.gray4 {
+			return pngScanResult{colorType: 0, bitDepth: 4, bpp: 1}
+		}
+		if sc.tooMany || sc.palCount > 16 || int64(sc.palCount)*3+24 >= totalPixels/2 {
+			return pngScanResult{colorType: 0, bitDepth: 8, bpp: 1}
+		}
+	}
+	fallbackBPP := int64(4)
+	if sc.gray && opaque {
+		fallbackBPP = 2
+	} else if opaque {
+		fallbackBPP = 3
+	}
+	if !sc.tooMany && sc.palCount > 0 && int64(sc.palCount)*3+16 < totalPixels*(fallbackBPP-1) {
+		sorted := sc.colors[:sc.palCount]
+		slices.SortFunc(sorted, func(a, b pngPalEntry) int {
+			aa, ba := a.color>>24, b.color>>24
+			if aa < 255 && ba == 255 {
+				return -1
+			}
+			if aa == 255 && ba < 255 {
+				return 1
+			}
+			if c := cmp.Compare(b.freq, a.freq); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.color, b.color)
+		})
+		bitDepth := byte(8)
+		switch {
+		case sc.palCount <= 2:
+			bitDepth = 1
+		case sc.palCount <= 4:
+			bitDepth = 2
+		case sc.palCount <= 16:
+			bitDepth = 4
+		}
+		res := pngScanResult{
+			colorType: 3,
+			bitDepth:  bitDepth,
+			bpp:       1,
+			palCount:  sc.palCount,
+		}
+		for idx, e := range sorted {
+			c := e.color
+			r, g, b, a := byte(c), byte(c>>8), byte(c>>16), byte(c>>24)
+			res.palRGB[idx*3] = r
+			res.palRGB[idx*3+1] = g
+			res.palRGB[idx*3+2] = b
+			res.palAlpha[idx] = a
+			if a < 255 {
+				res.trnsCount = idx + 1
+			}
+			slot := ((c * 0x9e3779b1) >> 23) & pngPalHashMask
+			for res.hashVals[slot] != 0 {
+				slot = (slot + 1) & pngPalHashMask
+			}
+			res.hashKeys[slot] = c
+			res.hashVals[slot] = uint16(idx + 1)
+		}
+		return res
+	}
+	if sc.gray && !opaque {
+		return pngScanResult{colorType: 4, bitDepth: 8, bpp: 2}
+	}
+	if opaque {
+		return pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}
+	}
+	return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
+}
+
+// lookupPaletteIndex 在预建512槽开放寻址哈希表中O(1)查找打包RGBA对应的调色板索引
+// 入参: key 打包非预乘RGBA键
+// 返回: byte 调色板索引
+func (s *pngScanResult) lookupPaletteIndex(key uint32) byte {
+	slot := ((key * 0x9e3779b1) >> 23) & pngPalHashMask
+	for {
+		if s.hashKeys[slot] == key && s.hashVals[slot] != 0 {
+			return byte(s.hashVals[slot] - 1)
+		}
+		slot = (slot + 1) & pngPalHashMask
+	}
+}
+
+// flush 将位流拼接缓冲内累积字节写出到底层io.Writer
+// 返回: error 写入错误
+func (s *pngBitStitcher) flush() error {
+	if s.n == 0 {
+		return nil
+	}
+	_, err := s.dst.Write(s.buf[:s.n])
+	s.n = 0
+	return err
+}
+
+// alignForStored 仅在后续条带包含Stored块且当前非字节对齐时写入标准空Stored同步块以归零位偏移
+// 返回: error 写入错误
+func (s *pngBitStitcher) alignForStored() error {
+	if s.nb == 0 {
+		return nil
+	}
+	if s.n+8 > len(s.buf) {
+		if err := s.flush(); err != nil {
+			return err
+		}
+	}
+	s.nb += 3
+	if s.nb >= 8 {
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc >>= 8
+		s.nb -= 8
+	}
+	if s.nb > 0 {
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc = 0
+		s.nb = 0
+	}
+	s.buf[s.n] = 0x00
+	s.buf[s.n+1] = 0x00
+	s.buf[s.n+2] = 0xFF
+	s.buf[s.n+3] = 0xFF
+	s.n += 4
+	return nil
+}
+
+// append 按64-bit移位快路将单个条带的完整字节与尾部残留比特无Z_SYNC_FLUSH拼接写入位流
+// 入参: data 条带已编码整字节切片, tailByte 尾部低位残留比特, tailBits 尾部有效比特数(0..7), usedStored 该条带是否含Stored块
+// 返回: error 写入错误
+func (s *pngBitStitcher) append(data []byte, tailByte byte, tailBits uint, usedStored bool) error {
+	if usedStored && s.nb > 0 {
+		if err := s.alignForStored(); err != nil {
+			return err
+		}
+	}
+	if s.nb == 0 {
+		if len(data) > 0 {
+			if s.n > 0 {
+				if err := s.flush(); err != nil {
+					return err
+				}
+			}
+			if _, err := s.dst.Write(data); err != nil {
+				return err
+			}
+		}
+		if tailBits > 0 {
+			s.acc = uint64(tailByte) & ((uint64(1) << tailBits) - 1)
+			s.nb = tailBits
+		}
+		return nil
+	}
+	shift := s.nb
+	rshift := 64 - shift
+	i := 0
+	lim := len(data)
+	for i+8 <= lim {
+		if s.n+16 > len(s.buf) {
+			if err := s.flush(); err != nil {
+				return err
+			}
+		}
+		v := binary.LittleEndian.Uint64(data[i:])
+		binary.LittleEndian.PutUint64(s.buf[s.n:], s.acc|(v<<shift))
+		s.n += 8
+		s.acc = v >> rshift
+		i += 8
+	}
+	if s.n+16 > len(s.buf) {
+		if err := s.flush(); err != nil {
+			return err
+		}
+	}
+	for ; i < lim; i++ {
+		s.acc |= uint64(data[i]) << shift
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc >>= 8
+	}
+	if tailBits > 0 {
+		s.acc |= (uint64(tailByte) & ((uint64(1) << tailBits) - 1)) << s.nb
+		s.nb += tailBits
+		if s.nb >= 8 {
+			s.buf[s.n] = byte(s.acc)
+			s.n++
+			s.acc >>= 8
+			s.nb -= 8
+		}
+	}
+	return nil
+}
+
+// finish 补零写出最后残留比特并刷出全部缓冲字节至底层io.Writer
+// 返回: error 写入错误
+func (s *pngBitStitcher) finish() error {
+	if s.nb > 0 {
+		if s.n+1 > len(s.buf) {
+			if err := s.flush(); err != nil {
+				return err
+			}
+		}
+		s.buf[s.n] = byte(s.acc)
+		s.n++
+		s.acc = 0
+		s.nb = 0
+	}
+	return s.flush()
 }

@@ -19,18 +19,12 @@ import (
 	"sync"
 )
 
-// LineCap 定义描边端点线帽样式
-type LineCap uint8
-
 // 线帽样式枚举
 const (
 	CapButt LineCap = iota
 	CapRound
 	CapSquare
 )
-
-// LineJoin 定义描边拐角连接样式（支持SVG 2 MiterClip与Arcs，JoinArcs展开按斜接裁剪近似）
-type LineJoin uint8
 
 // 拐角连接样式枚举
 const (
@@ -41,15 +35,38 @@ const (
 	JoinArcs
 )
 
-// StrokeAlign 定义描边相对路径轮廓的对齐方式
-type StrokeAlign uint8
-
 // 描边对齐方式枚举
 const (
 	AlignCenter StrokeAlign = iota
 	AlignInside
 	AlignOutside
 )
+
+// strokeScratchPool 复用描边临时工作区，大幅降低高密度矢量渲染堆分配与GC压力
+var strokeScratchPool = sync.Pool{
+	New: func() any {
+		return &strokeScratch{
+			flatPts:  make([]Point, 0, 256),
+			subs:     make([]flatSubpath, 0, 16),
+			dashPts:  make([]Point, 0, 512),
+			dashSubs: make([]flatSubpath, 0, 64),
+			compact:  make([]Point, 0, 128),
+			left:     make([]Point, 0, 256),
+			right:    make([]Point, 0, 256),
+			dirs:     make([]Point, 0, 128),
+			norms:    make([]Point, 0, 128),
+		}
+	},
+}
+
+// LineCap 定义描边端点线帽样式
+type LineCap uint8
+
+// LineJoin 定义描边拐角连接样式（支持SVG 2 MiterClip与Arcs，JoinArcs展开按斜接裁剪近似）
+type LineJoin uint8
+
+// StrokeAlign 定义描边相对路径轮廓的对齐方式
+type StrokeAlign uint8
 
 // StrokeStyle 描述高精度矢量描边样式，支持独立起止与虚线线帽、非缩放细线及可选非等比笔刷矩阵
 type StrokeStyle struct {
@@ -91,23 +108,6 @@ type strokeScratch struct {
 	right     []Point
 	dirs      []Point
 	norms     []Point
-}
-
-// strokeScratchPool 复用描边临时工作区，大幅降低高密度矢量渲染堆分配与GC压力
-var strokeScratchPool = sync.Pool{
-	New: func() any {
-		return &strokeScratch{
-			flatPts:  make([]Point, 0, 256),
-			subs:     make([]flatSubpath, 0, 16),
-			dashPts:  make([]Point, 0, 512),
-			dashSubs: make([]flatSubpath, 0, 64),
-			compact:  make([]Point, 0, 128),
-			left:     make([]Point, 0, 256),
-			right:    make([]Point, 0, 256),
-			dirs:     make([]Point, 0, 128),
-			norms:    make([]Point, 0, 128),
-		}
-	},
 }
 
 // DashPath 按虚线序列与起始偏移将路径切分为离散实线段路径，奇数长度虚线自动重复一遍
@@ -305,45 +305,6 @@ func releaseStrokeScratch(sc *strokeScratch) {
 		sc.norms = make([]Point, 0, 128)
 	}
 	strokeScratchPool.Put(sc)
-}
-
-// effectiveMiterLimit 返回有效斜接上限（未指定时默认4，非正值返回0）
-// 返回: float64 有效斜接比值
-func (s StrokeStyle) effectiveMiterLimit() float64 {
-	if s.MiterLimit == nil {
-		return 4
-	}
-	if *s.MiterLimit <= 0 || math.IsNaN(*s.MiterLimit) || math.IsInf(*s.MiterLimit, 0) {
-		return 0
-	}
-	return *s.MiterLimit
-}
-
-// effectiveStartCap 返回起点线帽样式
-// 返回: LineCap 起点线帽
-func (s StrokeStyle) effectiveStartCap() LineCap {
-	if s.StartCap != nil {
-		return *s.StartCap
-	}
-	return s.Cap
-}
-
-// effectiveEndCap 返回终点线帽样式
-// 返回: LineCap 终点线帽
-func (s StrokeStyle) effectiveEndCap() LineCap {
-	if s.EndCap != nil {
-		return *s.EndCap
-	}
-	return s.Cap
-}
-
-// effectiveDashCap 返回虚线断点线帽样式
-// 返回: LineCap 虚线线帽
-func (s StrokeStyle) effectiveDashCap() LineCap {
-	if s.DashCap != nil {
-		return *s.DashCap
-	}
-	return s.Cap
 }
 
 // dashSubpathsInto 在复用工作区中对离散子路径执行精确虚线切分，支持零长点画段与闭合接缝连续合并
@@ -714,17 +675,23 @@ func appendStrokeJoin(left, right *[]Point, pivot, d0, d1, n0, n1 Point, halfW, 
 			*right = append(*right, r0, pivot, r1)
 			return
 		}
+		if join == JoinMiterClip || join == JoinArcs {
+			ext := d0.Scale(miter * halfW)
+			*left = append(*left, l0, l0.Add(ext), l1.Add(ext), l1)
+			*right = append(*right, r0, pivot, r1)
+			return
+		}
 		*left = append(*left, l0, l1)
 		*right = append(*right, r0, r1)
 		return
 	}
 	if cross < 0 {
-		appendOuterJoin(left, pivot, d0, d1, n0, n1, l0, l1, halfW, miter, join, true, tol)
+		appendOuterJoin(left, pivot, d0, d1, n0, n1, l0, l1, halfW, miter, join, false, tol)
 		*right = append(*right, r0, pivot, r1)
 		return
 	}
 	*left = append(*left, l0, pivot, l1)
-	appendOuterJoin(right, pivot, d0, d1, n0.Scale(-1), n1.Scale(-1), r0, r1, halfW, miter, join, false, tol)
+	appendOuterJoin(right, pivot, d0, d1, n0.Scale(-1), n1.Scale(-1), r0, r1, halfW, miter, join, true, tol)
 }
 
 // appendOuterJoin 生成拐角外侧的Miter/MiterClip/Round/Bevel/Arcs顶点序列
@@ -749,7 +716,7 @@ func appendOuterJoin(dst *[]Point, pivot, d0, d1, n0, n1, p0, p1 Point, halfW, m
 				return
 			}
 			if join == JoinMiterClip || join == JoinArcs {
-				bis := n0.Add(n1).Norm()
+				bis := d0.Sub(d1).Norm()
 				if bis.LenSq() > 1e-12 {
 					clipOrigin := pivot.Add(bis.Scale(limit))
 					clipDir := Point{X: -bis.Y, Y: bis.X}
@@ -830,16 +797,15 @@ func computeArcSweep(n0, n1 Point, radius float64, cw bool, tol float64) (float6
 		for da <= 0 {
 			da += 2 * math.Pi
 		}
+		if da > 2*math.Pi-1e-9 {
+			da = 0
+		}
 	} else {
 		for da >= 0 {
 			da -= 2 * math.Pi
 		}
-	}
-	if math.Abs(da) > math.Pi+1e-6 && math.Abs(math.Abs(da)-math.Pi) > 1e-4 {
-		if cw {
-			da -= 2 * math.Pi
-		} else {
-			da += 2 * math.Pi
+		if da < -2*math.Pi+1e-9 {
+			da = 0
 		}
 	}
 	return a0, da, arcSteps(math.Abs(da), radius, tol)
@@ -902,4 +868,43 @@ func normalizeDashes(dashes []float64) []float64 {
 		return out
 	}
 	return dashes
+}
+
+// effectiveMiterLimit 返回有效斜接上限（未指定时默认4，非正值返回0）
+// 返回: float64 有效斜接比值
+func (s StrokeStyle) effectiveMiterLimit() float64 {
+	if s.MiterLimit == nil {
+		return 4
+	}
+	if *s.MiterLimit <= 0 || math.IsNaN(*s.MiterLimit) || math.IsInf(*s.MiterLimit, 0) {
+		return 0
+	}
+	return *s.MiterLimit
+}
+
+// effectiveStartCap 返回起点线帽样式
+// 返回: LineCap 起点线帽
+func (s StrokeStyle) effectiveStartCap() LineCap {
+	if s.StartCap != nil {
+		return *s.StartCap
+	}
+	return s.Cap
+}
+
+// effectiveEndCap 返回终点线帽样式
+// 返回: LineCap 终点线帽
+func (s StrokeStyle) effectiveEndCap() LineCap {
+	if s.EndCap != nil {
+		return *s.EndCap
+	}
+	return s.Cap
+}
+
+// effectiveDashCap 返回虚线断点线帽样式
+// 返回: LineCap 虚线线帽
+func (s StrokeStyle) effectiveDashCap() LineCap {
+	if s.DashCap != nil {
+		return *s.DashCap
+	}
+	return s.Cap
 }

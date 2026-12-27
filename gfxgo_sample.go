@@ -787,47 +787,6 @@ func buildMipmapRGBA8(src *Surface, scaleU, scaleV float64) (*Surface, float64, 
 	return cur, su, sv
 }
 
-// maxSrcSpan 返回采样计划中单个输出像素所需源坐标的最大跨度
-// 返回: int 最大源坐标跨度（至少为1）
-func (p *axisPlan) maxSrcSpan() int {
-	maxSpan := 1
-	for i := range p.dst {
-		off := p.tapOff[i]
-		n := p.tapLen[i]
-		if n <= 1 {
-			continue
-		}
-		lo, hi := p.taps[off].idx, p.taps[off].idx
-		for ti := off + 1; ti < off+n; ti++ {
-			idx := p.taps[ti].idx
-			if idx < lo {
-				lo = idx
-			}
-			if idx > hi {
-				hi = idx
-			}
-		}
-		if span := hi - lo + 1; span > maxSpan {
-			maxSpan = span
-		}
-	}
-	return maxSpan
-}
-
-// prepareRingSlots 为环形缓存准备指定槽位数的标签切片并重置为未命中状态
-// 入参: slots 环形槽位数
-// 返回: []int 已初始化为-1的槽位标签切片
-func (s *imageTileScratch) prepareRingSlots(slots int) []int {
-	if cap(s.slotTag) < slots {
-		s.slotTag = make([]int, slots)
-	}
-	tags := s.slotTag[:slots]
-	for i := range tags {
-		tags[i] = -1
-	}
-	return tags
-}
-
 // compileAxisAlignedImagePlan 在帧级预编译轴对齐图像的全图采样计划、按轴独立选核、可选2x mipmap与1:1对齐标记
 // 入参: img 图像冷数据, hasInv 逆矩阵是否有效, pxBounds 像素包围盒, region 帧渲染视口矩形
 // 返回: *compiledImagePlan 预编译计划（非轴对齐或完全裁剪在外时返回nil）
@@ -931,21 +890,6 @@ func compileAxisAlignedImagePlan(img *compiledImageData, hasInv bool, pxBounds, 
 	return plan
 }
 
-// release 归还预编译图像计划自有的池化mipmap表面与复用采样计划切片
-func (p *compiledImagePlan) release() {
-	if p == nil {
-		return
-	}
-	if p.ownedSrc && p.src != nil {
-		p.src.Release()
-	}
-	p.src = nil
-	p.ownedSrc = false
-	trimAxisPlan(&p.xPlan)
-	trimAxisPlan(&p.yPlan)
-	compiledImagePlanPool.Put(p)
-}
-
 // sliceAxisPlan 在帧级采样计划上零分配截取指定瓦片区间[clipMin,clipMax)的子视图
 // 入参: full 全图采样计划, clipMin 裁剪起点, clipMax 裁剪终点(不含)
 // 返回: axisPlan 瓦片子视图, bool 是否存在有效输出像素
@@ -1003,23 +947,6 @@ func sliceAxisPlan(full *axisPlan, clipMin, clipMax int) (axisPlan, bool) {
 	sub.minSrc = lo
 	sub.maxSrc = hi
 	return sub, true
-}
-
-// coversTile 判断帧级预编译图像计划是否严格覆盖指定瓦片的每一个像素
-// 入参: tileRect 瓦片像素矩形
-// 返回: bool 是否完整覆盖瓦片
-func (p *compiledImagePlan) coversTile(tileRect image.Rectangle) bool {
-	if p == nil || tileRect.Empty() {
-		return false
-	}
-	xd, yd := p.xPlan.dst, p.yPlan.dst
-	if len(xd) == 0 || len(yd) == 0 {
-		return false
-	}
-	if xd[len(xd)-1]-xd[0]+1 != len(xd) || yd[len(yd)-1]-yd[0]+1 != len(yd) {
-		return false
-	}
-	return xd[0] <= tileRect.Min.X && xd[len(xd)-1] >= tileRect.Max.X-1 && yd[0] <= tileRect.Min.Y && yd[len(yd)-1] >= tileRect.Max.Y-1
 }
 
 // sampleSurfacePremul 按指定重采样与延展模式在浮点图像坐标(u,v)处采样预乘颜色，FilterAuto下按X/Y轴独立选核
@@ -1157,17 +1084,18 @@ func build1DExactTaps(u, scale float64, srcLen int, spread SpreadMode, dstIdx *[
 		return 2
 	}
 	h := min(scale*0.5, 16.0)
-	if spread == SpreadRepeat {
-		h = min(h, float64(srcLen)*0.5)
-	}
-	lo, hi := u-h, u+h
-	i0 := int(math.Floor(lo))
-	i1 := int(math.Ceil(hi)) - 1
-	if i1 < i0 {
-		i1 = i0
-	}
-	if spread == SpreadRepeat && i1-i0+1 > srcLen {
+	var lo, hi float64
+	var i0, i1 int
+	if spread == SpreadRepeat && srcLen > 0 && h >= float64(srcLen)*0.5 {
+		lo, hi = 0, float64(srcLen)
 		i0, i1 = 0, srcLen-1
+	} else {
+		lo, hi = u-h, u+h
+		i0 = int(math.Floor(lo))
+		i1 = int(math.Ceil(hi)) - 1
+		if i1 < i0 {
+			i1 = i0
+		}
 	}
 	step := max(1, (i1-i0+len(dstIdx))/len(dstIdx))
 	n := 0
@@ -2386,7 +2314,7 @@ func drawAxisAlignedImage(img *compiledImageData, blend BlendMode, target *Surfa
 	fastSrcGray8 := src.Format == PixelGray8
 	fastSrcFixed := fastSrcRGBA8 || fastSrcGray1 || fastSrcGray8
 	fastSrcRGBA16 := src.Format == PixelRGBA16Premul
-	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && (src.Space.IsSRGB() || src.Space.IsLinear())
+	fastDstRGBA8 := ks == nil && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && src.Space.IsSRGB()
 	opacity := img.opacity
 	if copy11 && fastSrcGray1 && fastDstRGBA8 && blend == BlendNormal && clipMask == nil && opacity == 1 {
 		x0 := xPlan.dst[0]
@@ -3444,4 +3372,77 @@ func drawAxisAlignedMask(img *compiledImageData, blend BlendMode, target *Surfac
 		}
 	}
 	return true
+}
+
+// maxSrcSpan 返回采样计划中单个输出像素所需源坐标的最大跨度
+// 返回: int 最大源坐标跨度（至少为1）
+func (p *axisPlan) maxSrcSpan() int {
+	maxSpan := 1
+	for i := range p.dst {
+		off := p.tapOff[i]
+		n := p.tapLen[i]
+		if n <= 1 {
+			continue
+		}
+		lo, hi := p.taps[off].idx, p.taps[off].idx
+		for ti := off + 1; ti < off+n; ti++ {
+			idx := p.taps[ti].idx
+			if idx < lo {
+				lo = idx
+			}
+			if idx > hi {
+				hi = idx
+			}
+		}
+		if span := hi - lo + 1; span > maxSpan {
+			maxSpan = span
+		}
+	}
+	return maxSpan
+}
+
+// prepareRingSlots 为环形缓存准备指定槽位数的标签切片并重置为未命中状态
+// 入参: slots 环形槽位数
+// 返回: []int 已初始化为-1的槽位标签切片
+func (s *imageTileScratch) prepareRingSlots(slots int) []int {
+	if cap(s.slotTag) < slots {
+		s.slotTag = make([]int, slots)
+	}
+	tags := s.slotTag[:slots]
+	for i := range tags {
+		tags[i] = -1
+	}
+	return tags
+}
+
+// release 归还预编译图像计划自有的池化mipmap表面与复用采样计划切片
+func (p *compiledImagePlan) release() {
+	if p == nil {
+		return
+	}
+	if p.ownedSrc && p.src != nil {
+		p.src.Release()
+	}
+	p.src = nil
+	p.ownedSrc = false
+	trimAxisPlan(&p.xPlan)
+	trimAxisPlan(&p.yPlan)
+	compiledImagePlanPool.Put(p)
+}
+
+// coversTile 判断帧级预编译图像计划是否严格覆盖指定瓦片的每一个像素
+// 入参: tileRect 瓦片像素矩形
+// 返回: bool 是否完整覆盖瓦片
+func (p *compiledImagePlan) coversTile(tileRect image.Rectangle) bool {
+	if p == nil || tileRect.Empty() {
+		return false
+	}
+	xd, yd := p.xPlan.dst, p.yPlan.dst
+	if len(xd) == 0 || len(yd) == 0 {
+		return false
+	}
+	if xd[len(xd)-1]-xd[0]+1 != len(xd) || yd[len(yd)-1]-yd[0]+1 != len(yd) {
+		return false
+	}
+	return xd[0] <= tileRect.Min.X && xd[len(xd)-1] >= tileRect.Max.X-1 && yd[0] <= tileRect.Min.Y && yd[len(yd)-1] >= tileRect.Max.Y-1
 }

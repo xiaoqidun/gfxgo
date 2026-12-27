@@ -82,7 +82,7 @@ type FlateReader struct {
 	out       [flateDecOutBufSize + 16]byte
 	outRead   int
 	outWrite  int
-	histTotal int
+	histTotal uint64
 	step      int
 	finalBlk  bool
 	storedRem int
@@ -639,7 +639,7 @@ func (f *FlateReader) Reset(r io.Reader, dict []byte) error {
 		copy(f.out[:len(dict)], dict)
 		f.outRead = len(dict)
 		f.outWrite = len(dict)
-		f.histTotal = len(dict)
+		f.histTotal = uint64(len(dict))
 	}
 	return nil
 }
@@ -1099,7 +1099,7 @@ func (f *FlateReader) decodeStep() {
 				return
 			}
 			f.outWrite += need
-			f.histTotal += need
+			f.histTotal += uint64(need)
 			f.storedRem -= need
 			if f.storedRem == 0 {
 				if f.finalBlk {
@@ -1354,13 +1354,13 @@ func (f *FlateReader) decodeHuffStream() {
 				dist := int(de>>16) + int(bb&((uint64(1)<<dex)-1))
 				bb >>= dex
 				nb -= dex
-				if dist > hist || dist > w {
+				if uint64(dist) > hist || dist > w {
 					f.err = errFlateCorrupt
 					return
 				}
 				copyFlateMatchFast(out, w, dist, matchLen)
 				w += matchLen
-				hist += matchLen
+				hist += uint64(matchLen)
 			default:
 				f.err = errFlateCorrupt
 				return
@@ -1497,13 +1497,13 @@ func (f *FlateReader) decodeHuffStream() {
 			dist := int(de>>16) + int(bb&((uint64(1)<<dex)-1))
 			bb >>= dex
 			nb -= dex
-			if dist > hist || dist > w {
+			if uint64(dist) > hist || dist > w {
 				f.err = errFlateCorrupt
 				return
 			}
 			copyFlateMatchSafe(out, w, dist, matchLen)
 			w += matchLen
-			hist += matchLen
+			hist += uint64(matchLen)
 		default:
 			f.err = errFlateCorrupt
 			return

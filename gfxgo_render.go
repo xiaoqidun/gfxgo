@@ -90,7 +90,7 @@ type RenderOptions struct {
 	Limits      Limits
 }
 
-// Engine 定义可插拔图形执行后端Interface（内置CPU分块引擎，支持扩展GPU后端）
+// Engine 定义可插拔图形执行后端接口（内置CPU分块引擎，支持扩展GPU后端）
 type Engine interface {
 	Name() string
 	Render(ctx context.Context, scene *Scene, dst *Surface, opts RenderOptions) error
@@ -3848,23 +3848,25 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 							st.layerMask = curMask
 						}
 					}
-					st.outClip = curClip
-					offRect := curClip
+					parentBounds := image.Rect(st.prevOrigin.X, st.prevOrigin.Y, st.prevOrigin.X+st.prevTarget.Width, st.prevOrigin.Y+st.prevTarget.Height)
+					st.outClip = curClip.Intersect(parentBounds)
+					offRect := st.outClip
 					nonPointFilter := !isPointFilter(ld.layer.Filter) || ld.layer.BackdropFilter != nil
+					needsBackdrop := ld.layer.BackdropFilter != nil || (ld.layer.Knockout && !ld.layer.Isolated) || cmd.flags&opFlagNeedsBackdrop != 0
 					if ld.layer.BackdropFilter != nil {
 						bm, bOk := filterLocalMargin(ld.layer.BackdropFilter)
 						fm, fOk := filterLocalMargin(ld.layer.Filter)
 						if bOk && fOk {
-							offRect = expandPixelRect(curClip, max(bm, fm)).Intersect(frameRegion)
+							offRect = expandPixelRect(st.outClip, max(bm, fm)).Intersect(frameRegion).Intersect(parentBounds)
 						} else {
-							offRect = curTileRect
+							offRect = curTileRect.Intersect(parentBounds)
 						}
 					} else if !isPointFilter(ld.layer.Filter) {
 						if fm, ok := filterLocalMargin(ld.layer.Filter); ok {
-							if ld.layer.Blend == BlendNormal && isZeroPreservingLocalFilter(ld.layer.Filter) && curKnockout == nil && curNonIso == nil && curTracker == nil {
+							if ld.layer.Blend == BlendNormal && isZeroPreservingLocalFilter(ld.layer.Filter) && curKnockout == nil && curNonIso == nil && curTracker == nil && !needsBackdrop {
 								drawBounds := ld.contentPxBounds.Intersect(curFrameClip)
 								compactOff := expandPixelRect(drawBounds, fm).Intersect(frameRegion)
-								st.outClip = curClip.Intersect(compactOff)
+								st.outClip = st.outClip.Intersect(compactOff)
 								if st.outClip.Empty() {
 									releaseLayerBuffers(b, ws, &st)
 									curClip = st.clipRect
@@ -3884,13 +3886,16 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 								}
 								offRect = expandPixelRect(st.outClip, fm).Intersect(compactOff)
 							} else {
-								offRect = expandPixelRect(curClip, fm).Intersect(frameRegion)
+								offRect = expandPixelRect(st.outClip, fm).Intersect(frameRegion)
 							}
 						} else {
 							offRect = curTileRect
 						}
+						if needsBackdrop {
+							offRect = offRect.Intersect(parentBounds)
+						}
 					}
-					if offRect.Empty() {
+					if offRect.Empty() || st.outClip.Empty() {
 						releaseLayerBuffers(b, ws, &st)
 						curClip = st.clipRect
 						curFrameClip = st.prevFrameClip
@@ -3906,6 +3911,38 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 						st.skipped = true
 						stack = append(stack, st)
 						continue
+					}
+					if ld.layer.BackdropFilter != nil && !st.outClip.Empty() {
+						var softMask *Surface
+						maskLUT := st.maskLUT
+						if ld.layer.Mask != nil {
+							var smErr error
+							softMask, smErr = ws.lookupSoftMask(b, ld.layer.Mask, ld.matrix, st.outClip)
+							if smErr != nil {
+								releaseLayerBuffers(b, ws, &st)
+								return smErr
+							}
+							if maskLUT == nil && ld.layer.Mask.Transfer != nil {
+								maskLUT = compileSoftMaskLUT(ld.layer.Mask)
+								st.maskLUT = maskLUT
+							}
+						}
+						bdOutMem, bdScratchMem, bdOK := filterTempMemBytes(ld.layer.BackdropFilter, offRect.Dx(), offRect.Dy(), st.prevTarget.Format)
+						if !bdOK || bdOutMem > math.MaxInt64-bdScratchMem {
+							releaseLayerBuffers(b, ws, &st)
+							return ErrLimit
+						}
+						bdExtra := bdOutMem + bdScratchMem
+						if err := b.addMemory(bdExtra); err != nil {
+							releaseLayerBuffers(b, ws, &st)
+							return err
+						}
+						bdErr := applyBackdropFilter(b, ld.layer.BackdropFilter, st.prevTarget, st.prevOrigin, offRect, st.prevTileRect, st.outClip, softMask, st.outClip.Min, ld.layer.Mask, maskLUT, st.layerMask)
+						b.releaseMemory(bdExtra)
+						if bdErr != nil {
+							releaseLayerBuffers(b, ws, &st)
+							return bdErr
+						}
 					}
 					off, buf, offBytes, err := allocTileOffscreen(b, ws, offRect, dst.Format, dst.Space)
 					if err != nil {
@@ -4090,24 +4127,6 @@ func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledO
 							}
 						}
 						maskOrigin := outClip.Min
-						if st.spec.BackdropFilter != nil {
-							bdOutMem, bdScratchMem, bdOK := filterTempMemBytes(st.spec.BackdropFilter, st.offRect.Dx(), st.offRect.Dy(), st.prevTarget.Format)
-							if !bdOK || bdOutMem > math.MaxInt64-bdScratchMem {
-								releaseLayerBuffers(b, ws, &st)
-								return ErrLimit
-							}
-							bdExtra := bdOutMem + bdScratchMem
-							if err := b.addMemory(bdExtra); err != nil {
-								releaseLayerBuffers(b, ws, &st)
-								return err
-							}
-							err := applyBackdropFilter(b, st.spec.BackdropFilter, st.prevTarget, st.prevOrigin, st.offRect, prevTile, outClip, softMask, maskOrigin, st.spec.Mask, maskLUT, st.layerMask)
-							b.releaseMemory(bdExtra)
-							if err != nil {
-								releaseLayerBuffers(b, ws, &st)
-								return err
-							}
-						}
 						if st.prevKnockout != nil {
 							var childShape []float32
 							var childBackdrop *Surface
@@ -5427,7 +5446,12 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 			})
 			return
 		}
-		invSpan := 1.0 / span
+		reverse := span < 0
+		absSpan := span
+		if reverse {
+			absSpan = -span
+		}
+		invSpan := 1.0 / absSpan
 		scaleLUT := float64(lutMax) * invSpan
 		fastPad := affine && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
 		m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
@@ -5452,11 +5476,17 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 						ang := math.Atan2(ly, lx) - startAng
 						lx += m0
 						ly += m3
+						if reverse {
+							ang = -ang
+						}
 						if ang < 0 {
 							ang += twoPi
 							if ang < 0 {
 								ang += twoPi
 							}
+						}
+						if ang >= twoPi {
+							ang -= twoPi
 						}
 						idx := int(ang*scaleLUT + 0.5)
 						if idx < 0 {
@@ -5491,11 +5521,17 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 						}
 					}
 					ang := math.Atan2(ry, rx) - startAng
+					if reverse {
+						ang = -ang
+					}
 					if ang < 0 {
 						ang += twoPi
 						if ang < 0 {
 							ang += twoPi
 						}
+					}
+					if ang >= twoPi {
+						ang -= twoPi
 					}
 					mapped, ok := applySpread(ang*invSpan, g.Spread, g.Period, g.ExtendStart, g.ExtendEnd)
 					var px uint32
@@ -5817,6 +5853,10 @@ func evalGradientLUTAt(kind PaintKind, g *GradientSpec, lut *[1024]uint32, bgPx 
 				startAng += twoPi
 			}
 			ang := math.Atan2(lp.Y-g.Start.Y, lp.X-g.Start.X) - startAng
+			if span < 0 {
+				ang = -ang
+				span = -span
+			}
 			for ang < 0 {
 				ang += twoPi
 			}
@@ -6633,14 +6673,7 @@ func writeBlendedPremulPixelInSpace(dst *Surface, x, y int, pm Color, srcSpace C
 	if cov == 0 {
 		return
 	}
-	if cov < 255 {
-		f := float32(cov) / 255.0
-		pm.R *= f
-		pm.G *= f
-		pm.B *= f
-		pm.A *= f
-	}
-	if dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() && (srcSpace.IsSRGB() || srcSpace.IsLinear()) {
+	if dst.Format == PixelRGBA8Premul && dst.Space.IsSRGB() && srcSpace.IsSRGB() {
 		o := y*dst.Stride + x*4
 		blendPixelRGBA8(
 			dst.Data[o:],
@@ -6648,51 +6681,76 @@ func writeBlendedPremulPixelInSpace(dst *Surface, x, y int, pm Color, srcSpace C
 			clampByte(float64(pm.G)*255.0),
 			clampByte(float64(pm.B)*255.0),
 			clampByte(float64(pm.A)*255.0),
-			255,
+			cov,
 			mode,
 		)
 		return
 	}
 	cur := dst.PixelPremulAt(x, y)
+	if cov < 255 {
+		f := float32(cov) / 255.0
+		if !blendPreservesZeroSrc(mode) {
+			dst.setPixelPremulRaw(x, y, blendPremulInSpaceCov(pm, cur, srcSpace, dst.Space, f, mode))
+			return
+		}
+		pm.R *= f
+		pm.G *= f
+		pm.B *= f
+		pm.A *= f
+	}
 	dst.setPixelPremulRaw(x, y, blendPremulInSpace(pm, cur, srcSpace, dst.Space, mode))
+}
+
+// blendPremulInSpaceCov 按几何覆盖率在工作色彩空间内插值底色与非保零源混合结果
+// 入参: src 源空间预乘色, dst 目标空间预乘底色, srcSpace 源色彩空间, dstSpace 目标色彩空间, cov 归一化覆盖率(0,1), mode 混合模式
+// 返回: Color 目标空间预乘结果
+func blendPremulInSpaceCov(src, dst Color, srcSpace, dstSpace ColorSpace, cov float32, mode BlendMode) Color {
+	inv := 1 - cov
+	if dstSpace.IsSRGB() {
+		srcWork := src
+		if !srcSpace.IsSRGB() {
+			srcWork = premulConvertSpace(premulConvertSpace(src, srcSpace, true), SRGB(), false)
+		}
+		out := BlendPremul(srcWork, dst, mode)
+		return Color{R: dst.R*inv + out.R*cov, G: dst.G*inv + out.G*cov, B: dst.B*inv + out.B*cov, A: dst.A*inv + out.A*cov}
+	}
+	if dstSpace.IsLinear() {
+		srcLin := premulConvertSpace(src, srcSpace, true)
+		out := BlendPremul(srcLin, dst, mode)
+		return Color{R: dst.R*inv + out.R*cov, G: dst.G*inv + out.G*cov, B: dst.B*inv + out.B*cov, A: dst.A*inv + out.A*cov}
+	}
+	srcLin := premulConvertSpace(src, srcSpace, true)
+	dstLin := premulConvertSpace(dst, dstSpace, true)
+	outLin := BlendPremul(srcLin, dstLin, mode)
+	mixed := Color{R: dstLin.R*inv + outLin.R*cov, G: dstLin.G*inv + outLin.G*cov, B: dstLin.B*inv + outLin.B*cov, A: dstLin.A*inv + outLin.A*cov}
+	return premulConvertSpace(mixed, dstSpace, false)
 }
 
 // blendPremulInSpace 在源与目标色彩空间之间执行sRGB、线性、Gamma、广色域/HDR或自定义ColorTransform预乘混合
 // 入参: src 源空间预乘色, dst 目标空间预乘底色, srcSpace 源色彩空间, dstSpace 目标色彩空间, mode 混合模式
 // 返回: Color 目标空间预乘结果
 func blendPremulInSpace(src, dst Color, srcSpace, dstSpace ColorSpace, mode BlendMode) Color {
-	srcDecode := srcSpace
-	if srcDecode.IsLinear() {
-		srcDecode = SRGB()
-	}
 	if dstSpace.IsSRGB() {
-		if srcDecode.IsSRGB() {
+		if srcSpace.IsSRGB() {
 			return BlendPremul(src, dst, mode)
 		}
-		srcSRGB := premulConvertSpace(premulConvertSpace(src, srcDecode, true), SRGB(), false)
+		srcSRGB := premulConvertSpace(premulConvertSpace(src, srcSpace, true), SRGB(), false)
 		return BlendPremul(srcSRGB, dst, mode)
 	}
 	if dstSpace.IsLinear() {
-		out := BlendPremul(premulConvertSpace(src, srcDecode, true), premulConvertSpace(dst, SRGB(), true), mode)
-		return premulConvertSpace(out, SRGB(), false)
+		srcLin := premulConvertSpace(src, srcSpace, true)
+		return BlendPremul(srcLin, dst, mode)
 	}
-	if dstSpace.Transform == nil && dstSpace.Primaries == PrimariesSRGB && dstSpace.Transfer == TransferGamma && dstSpace.Gamma > 0 {
-		if srcDecode.IsSRGB() {
-			srcDecode = dstSpace
-		}
-		out := BlendPremul(premulConvertSpace(src, srcDecode, true), premulConvertSpace(dst, dstSpace, true), mode)
-		return premulConvertSpace(out, dstSpace, false)
-	}
-	srcLin := premulConvertSpace(src, srcDecode, true)
+	srcLin := premulConvertSpace(src, srcSpace, true)
 	dstLin := premulConvertSpace(dst, dstSpace, true)
 	return premulConvertSpace(BlendPremul(srcLin, dstLin, mode), dstSpace, false)
 }
 
-// encodeColorForSpace 将sRGB背景色编码到广色域/HDR或自定义目标色彩空间
+// encodeColorForSpace 将sRGB背景色编码到目标色彩空间
 // 入参: c sRGB非预乘颜色, dstSpace 目标色彩空间
 // 返回: Color 目标空间编码颜色
 func encodeColorForSpace(c Color, dstSpace ColorSpace) Color {
-	if dstSpace.IsSRGB() || dstSpace.IsLinear() || (dstSpace.Transform == nil && dstSpace.Primaries == PrimariesSRGB && dstSpace.Transfer == TransferGamma) {
+	if dstSpace.IsSRGB() {
 		return c
 	}
 	return dstSpace.FromLinear(SRGB().ToLinear(c))
@@ -6704,6 +6762,9 @@ func encodeColorForSpace(c Color, dstSpace ColorSpace) Color {
 func premulConvertSpace(pm Color, space ColorSpace, toLinear bool) Color {
 	if pm.A <= 1e-6 {
 		return Transparent
+	}
+	if space.IsLinear() {
+		return pm
 	}
 	inv := 1 / pm.A
 	if space.IsSRGB() {
@@ -7090,8 +7151,8 @@ func (CPUEngine) Name() string {
 	return "cpu"
 }
 
-// Render 实现Engine Interface，通过展平命令流、包围盒Tile Binning与多核Worker完成渲染
-// 入参: ctx 取消Context, scene 不可变场景, dst 目标表面, opts 渲染选项
+// Render 实现Engine接口，通过展平命令流、包围盒Tile Binning与多核Worker完成渲染
+// 入参: ctx 取消上下文, scene 不可变场景, dst 目标表面, opts 渲染选项
 // 返回: error 渲染或取消错误
 func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts RenderOptions) error {
 	if !dst.valid() {

@@ -569,7 +569,9 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 			clear(fp.rowOff)
 		}
 		rowOff := fp.rowOff
-		lwNeed := nTiles * tileSize
+		lwCols := colCount + 1
+		lwTiles := rowCount * lwCols
+		lwNeed := lwTiles * tileSize
 		if cap(fp.leftWinding) < lwNeed {
 			fp.leftWinding = make([]int32, lwNeed)
 		} else {
@@ -577,10 +579,10 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 			clear(fp.leftWinding)
 		}
 		lw := fp.leftWinding
-		if cap(fp.hasLeft) < nTiles {
-			fp.hasLeft = make([]bool, nTiles)
+		if cap(fp.hasLeft) < lwTiles {
+			fp.hasLeft = make([]bool, lwTiles)
 		} else {
-			fp.hasLeft = fp.hasLeft[:nTiles]
+			fp.hasLeft = fp.hasLeft[:lwTiles]
 			clear(fp.hasLeft)
 		}
 		spans := fp.spanBuf[:0]
@@ -646,7 +648,7 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 					}
 					totalRefs += int32(rc1 - rc0 + 1)
 				}
-				if firstLeftCol <= maxCol {
+				if firstLeftCol <= maxCol+1 {
 					startRelCol := firstLeftCol - minCol
 					if startRelCol < 0 {
 						startRelCol = 0
@@ -664,7 +666,7 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 							ey1 = rowH - 1
 						}
 						if ey0 <= ey1 {
-							base := (rowBase + startRelCol) * tileSize
+							base := (relRow*lwCols + startRelCol) * tileSize
 							if ey0 == ey1 {
 								lw[base+ey0] += int32(fy1-fy0) * dir
 							} else {
@@ -682,10 +684,10 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		}
 		fp.spanBuf = spans
 		for relRow := range rowCount {
-			rowBase := relRow * colCount
-			for relCol := range colCount {
-				tileIdx := rowBase + relCol
-				curBase := tileIdx * tileSize
+			lwRowBase := relRow * lwCols
+			for relCol := range lwCols {
+				lwIdx := lwRowBase + relCol
+				curBase := lwIdx * tileSize
 				nonZero := false
 				if relCol == 0 {
 					for py := range tileSize {
@@ -695,7 +697,7 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 						}
 					}
 				} else {
-					prevBase := (tileIdx - 1) * tileSize
+					prevBase := (lwIdx - 1) * tileSize
 					for py := range tileSize {
 						v := lw[curBase+py] + lw[prevBase+py]
 						lw[curBase+py] = v
@@ -704,7 +706,7 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 						}
 					}
 				}
-				fp.hasLeft[tileIdx] = nonZero
+				fp.hasLeft[lwIdx] = nonZero
 			}
 		}
 		for i := 1; i <= nTiles; i++ {
@@ -780,6 +782,212 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		}
 	}
 	return fp
+}
+
+// writeAlphaMaskSpan 通过SIMD或纯Go回退将单条覆盖率跨度写入Alpha8掩码行（可选与前序掩码按div255相乘）
+// 入参: dstRow 目标掩码行切片, prevRow 可选前序掩码行切片, lx0 起始相对X, lx1 结束相对X, cov 覆盖率
+func writeAlphaMaskSpan(dstRow, prevRow []byte, lx0, lx1 int, cov uint8) {
+	if prevRow == nil {
+		simdWriteAlphaMaskFill(dstRow[lx0:lx1], cov)
+		return
+	}
+	if cov == 255 {
+		copy(dstRow[lx0:lx1], prevRow[lx0:lx1])
+		return
+	}
+	simdWriteAlphaMaskMul(dstRow[lx0:lx1], prevRow[lx0:lx1], cov)
+}
+
+// blendSolidNormalSpanRGBA8 对无裁剪掩码的常规SourceOver纯色跨度执行零分支快速直写或SWAR混合
+// 入参: rowBase 对齐至clip.Min.X的目标行切片, x0 相对起始X, x1 相对结束X, px 预乘纯色, px32 小端打包纯色, opaque 源是否全不透明, cov 覆盖率[1..255]
+func blendSolidNormalSpanRGBA8(rowBase []byte, x0, x1 int, px color.RGBA, px32 uint32, opaque bool, cov uint8) {
+	cnt := x1 - x0
+	off := x0 * 4
+	if cov == 255 && opaque {
+		if cnt == 1 {
+			binary.LittleEndian.PutUint32(rowBase[off:], px32)
+			return
+		}
+		simdFillSolid32(rowBase[off:], px32, cnt)
+		return
+	}
+	if cnt == 1 {
+		var cr, cg, cb, ca uint32
+		if cov == 255 {
+			cr, cg, cb, ca = uint32(px.R), uint32(px.G), uint32(px.B), uint32(px.A)
+		} else {
+			c := uint32(cov)
+			cr = div255(uint32(px.R) * c)
+			cg = div255(uint32(px.G) * c)
+			cb = div255(uint32(px.B) * c)
+			ca = div255(uint32(px.A) * c)
+		}
+		if ca == 0 {
+			return
+		}
+		inv := 255 - ca
+		dst := rowBase[off:]
+		if cr <= ca && cg <= ca && cb <= ca {
+			d := binary.LittleEndian.Uint32(dst)
+			rb := (d&0x00FF00FF)*inv + 0x00800080
+			rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
+			ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
+			binary.LittleEndian.PutUint32(dst, ((cr|cb<<16)+rb)|(((cg|ca<<16)+ga)<<8))
+			return
+		}
+		dst[0] = uint8(min(255, cr+div255(uint32(dst[0])*inv)))
+		dst[1] = uint8(min(255, cg+div255(uint32(dst[1])*inv)))
+		dst[2] = uint8(min(255, cb+div255(uint32(dst[2])*inv)))
+		dst[3] = uint8(min(255, ca+div255(uint32(dst[3])*inv)))
+		return
+	}
+	blendSolidSpanRGBA8(rowBase[off:], px.R, px.G, px.B, px.A, cov, cnt)
+}
+
+// blendSolidClippedSpanRGBA8 将纯色预乘RGBA8跨度结合可选裁剪掩码（64-bit SWAR跳过全0与合并全255）及混合模式写入目标行
+// 入参: rowData 目标行字节切片, px 预乘RGBA8像素, blend 混合模式, origin 目标原点, tileRect 瓦片矩形, tw 瓦片宽度, clipMask 可选裁剪掩码, y 设备行Y, x0 起始X, x1 结束X, cov 覆盖率
+func blendSolidClippedSpanRGBA8(rowData []byte, px color.RGBA, blend BlendMode, origin image.Point, tileRect image.Rectangle, tw int, clipMask []byte, y, x0, x1 int, cov uint8) {
+	if cov == 0 || x0 >= x1 {
+		return
+	}
+	if clipMask == nil && blend == BlendNormal {
+		off := (x0 - origin.X) * 4
+		if x1-x0 == 1 {
+			blendPixelRGBA8(rowData[off:], px.R, px.G, px.B, px.A, cov, BlendNormal)
+			return
+		}
+		blendSolidSpanRGBA8(rowData[off:], px.R, px.G, px.B, px.A, cov, x1-x0)
+		return
+	}
+	mRow := (y - tileRect.Min.Y) * tw
+	if clipMask != nil && blend == BlendNormal {
+		maskRow := clipMask[mRow : mRow+tw]
+		lx := x0 - tileRect.Min.X
+		lxEnd := x1 - tileRect.Min.X
+		dOff := tileRect.Min.X - origin.X
+		for lx < lxEnd {
+			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
+				lx += 8
+			}
+			for lx < lxEnd && maskRow[lx] == 0 {
+				lx++
+			}
+			if lx >= lxEnd {
+				break
+			}
+			mc := maskRow[lx]
+			if mc == 255 {
+				runStart := lx
+				lx++
+				for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == ^uint64(0) {
+					lx += 8
+				}
+				for lx < lxEnd && maskRow[lx] == 255 {
+					lx++
+				}
+				blendSolidSpanRGBA8(rowData[(runStart+dOff)*4:], px.R, px.G, px.B, px.A, cov, lx-runStart)
+				continue
+			}
+			c := uint8(div255(uint32(cov) * uint32(mc)))
+			if c != 0 {
+				blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, BlendNormal)
+			}
+			lx++
+		}
+		return
+	}
+	if clipMask != nil {
+		maskRow := clipMask[mRow : mRow+tw]
+		lx := x0 - tileRect.Min.X
+		lxEnd := x1 - tileRect.Min.X
+		dOff := tileRect.Min.X - origin.X
+		for lx < lxEnd {
+			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
+				lx += 8
+			}
+			for lx < lxEnd && maskRow[lx] == 0 {
+				lx++
+			}
+			if lx >= lxEnd {
+				break
+			}
+			c := uint8(div255(uint32(cov) * uint32(maskRow[lx])))
+			if c != 0 {
+				blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, blend)
+			}
+			lx++
+		}
+		return
+	}
+	for x := x0; x < x1; x++ {
+		blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, cov, blend)
+	}
+}
+
+// sortAACells 对单行单元格按X坐标执行低开销插入排序或Ciura步长希尔排序
+// 入参: cells 待排序单元格切片
+func sortAACells(cells []aaCell) {
+	n := len(cells)
+	if n <= 1 {
+		return
+	}
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			v := cells[i]
+			j := i - 1
+			for j >= 0 && cells[j].x > v.x {
+				cells[j+1] = cells[j]
+				j--
+			}
+			cells[j+1] = v
+		}
+		return
+	}
+	for _, gap := range ciuraGaps {
+		if gap >= n {
+			continue
+		}
+		for i := gap; i < n; i++ {
+			v := cells[i]
+			j := i
+			for j >= gap && cells[j-gap].x > v.x {
+				cells[j] = cells[j-gap]
+				j -= gap
+			}
+			cells[j] = v
+		}
+	}
+}
+
+// fastRoundInt64 对有界浮点值执行远离零快速四舍五入为int64
+// 入参: v 有界浮点数
+// 返回: int64 舍入整数
+func fastRoundInt64(v float64) int64 {
+	if v >= 0 {
+		return int64(v + 0.5)
+	}
+	return int64(v - 0.5)
+}
+
+// calcCoverage 将累计定点面积按非零或奇偶规则以半步四舍五入映射为[0..255]抗锯齿覆盖率
+// 入参: area 累计面积（满像素对应2*256*256=131072）, rule 填充规则
+// 返回: uint8 抗锯齿覆盖率
+func calcCoverage(area int32, rule FillRule) uint8 {
+	if area < 0 {
+		area = -area
+	}
+	cov := (area + (1 << aaShift)) >> (aaShift + 1)
+	if rule == FillEvenOdd {
+		cov &= 511
+		if cov > 256 {
+			cov = 512 - cov
+		}
+	}
+	if cov >= 256 {
+		return 255
+	}
+	return uint8(cov)
 }
 
 // clearDenseActive 仅清零上次光栅化触及的每行[rowMinX,rowMaxX]活跃像素区间
@@ -1180,10 +1388,11 @@ func (r *analyticRasterizer) addFlatPathRow(fp *compiledFlatPath, tileRow int) {
 			}
 			yOff := r.clip.Min.Y - rowY0
 			clipH := r.clip.Dy()
+			lwCols := fp.colCount + 1
 			if relCol >= fp.colCount {
-				tileIdx := rel*fp.colCount + fp.colCount - 1
-				if fp.hasLeft[tileIdx] {
-					lw := fp.leftWinding[tileIdx*tileSize+yOff : tileIdx*tileSize+yOff+clipH]
+				lwIdx := rel*lwCols + fp.colCount
+				if fp.hasLeft[lwIdx] {
+					lw := fp.leftWinding[lwIdx*tileSize+yOff : lwIdx*tileSize+yOff+clipH]
 					for py, cov := range lw {
 						if cov != 0 {
 							if py < r.minY {
@@ -1198,9 +1407,9 @@ func (r *analyticRasterizer) addFlatPathRow(fp *compiledFlatPath, tileRow int) {
 				}
 				return
 			}
-			tileIdx := rel*fp.colCount + relCol
-			if fp.hasLeft[tileIdx] {
-				lw := fp.leftWinding[tileIdx*tileSize+yOff : tileIdx*tileSize+yOff+clipH]
+			lwIdx := rel*lwCols + relCol
+			if fp.hasLeft[lwIdx] {
+				lw := fp.leftWinding[lwIdx*tileSize+yOff : lwIdx*tileSize+yOff+clipH]
 				for py, cov := range lw {
 					if cov != 0 {
 						if py < r.minY {
@@ -1213,6 +1422,7 @@ func (r *analyticRasterizer) addFlatPathRow(fp *compiledFlatPath, tileRow int) {
 					}
 				}
 			}
+			tileIdx := rel*fp.colCount + relCol
 			indices := fp.edgeIdx[fp.rowOff[tileIdx]:fp.rowOff[tileIdx+1]]
 			for _, idx := range indices {
 				e := edges[idx]
@@ -1922,20 +2132,6 @@ func (r *analyticRasterizer) sweepBatch(rule FillRule, emit func(spans []aaSpan)
 	}
 }
 
-// writeAlphaMaskSpan 通过SIMD或纯Go回退将单条覆盖率跨度写入Alpha8掩码行（可选与前序掩码按div255相乘）
-// 入参: dstRow 目标掩码行切片, prevRow 可选前序掩码行切片, lx0 起始相对X, lx1 结束相对X, cov 覆盖率
-func writeAlphaMaskSpan(dstRow, prevRow []byte, lx0, lx1 int, cov uint8) {
-	if prevRow == nil {
-		simdWriteAlphaMaskFill(dstRow[lx0:lx1], cov)
-		return
-	}
-	if cov == 255 {
-		copy(dstRow[lx0:lx1], prevRow[lx0:lx1])
-		return
-	}
-	simdWriteAlphaMaskMul(dstRow[lx0:lx1], prevRow[lx0:lx1], cov)
-}
-
 // sweepToAlphaMask 零闭包直写解析光栅器覆盖率至Alpha8掩码缓冲并返回实际非零相对包围盒
 // 入参: rule 填充规则, dst 目标Alpha8缓冲, stride 目标行步长, origin 缓冲左上角像素原点, prevMask 可选前序裁剪掩码
 // 返回: minX 最小相对X, minY 最小相对Y, maxX 最大相对X, maxY 最大相对Y
@@ -2323,133 +2519,6 @@ func (r *analyticRasterizer) sweepToAlphaMask(rule FillRule, dst []byte, stride 
 		}
 	}
 	return minX, minY, maxX, maxY
-}
-
-// blendSolidNormalSpanRGBA8 对无裁剪掩码的常规SourceOver纯色跨度执行零分支快速直写或SWAR混合
-// 入参: rowBase 对齐至clip.Min.X的目标行切片, x0 相对起始X, x1 相对结束X, px 预乘纯色, px32 小端打包纯色, opaque 源是否全不透明, cov 覆盖率[1..255]
-func blendSolidNormalSpanRGBA8(rowBase []byte, x0, x1 int, px color.RGBA, px32 uint32, opaque bool, cov uint8) {
-	cnt := x1 - x0
-	off := x0 * 4
-	if cov == 255 && opaque {
-		if cnt == 1 {
-			binary.LittleEndian.PutUint32(rowBase[off:], px32)
-			return
-		}
-		simdFillSolid32(rowBase[off:], px32, cnt)
-		return
-	}
-	if cnt == 1 {
-		var cr, cg, cb, ca uint32
-		if cov == 255 {
-			cr, cg, cb, ca = uint32(px.R), uint32(px.G), uint32(px.B), uint32(px.A)
-		} else {
-			c := uint32(cov)
-			cr = div255(uint32(px.R) * c)
-			cg = div255(uint32(px.G) * c)
-			cb = div255(uint32(px.B) * c)
-			ca = div255(uint32(px.A) * c)
-		}
-		if ca == 0 {
-			return
-		}
-		inv := 255 - ca
-		dst := rowBase[off:]
-		if cr <= ca && cg <= ca && cb <= ca {
-			d := binary.LittleEndian.Uint32(dst)
-			rb := (d&0x00FF00FF)*inv + 0x00800080
-			rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-			ga := ((d>>8)&0x00FF00FF)*inv + 0x00800080
-			ga = ((ga + ((ga >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF
-			binary.LittleEndian.PutUint32(dst, ((cr|cb<<16)+rb)|(((cg|ca<<16)+ga)<<8))
-			return
-		}
-		dst[0] = uint8(min(255, cr+div255(uint32(dst[0])*inv)))
-		dst[1] = uint8(min(255, cg+div255(uint32(dst[1])*inv)))
-		dst[2] = uint8(min(255, cb+div255(uint32(dst[2])*inv)))
-		dst[3] = uint8(min(255, ca+div255(uint32(dst[3])*inv)))
-		return
-	}
-	blendSolidSpanRGBA8(rowBase[off:], px.R, px.G, px.B, px.A, cov, cnt)
-}
-
-// blendSolidClippedSpanRGBA8 将纯色预乘RGBA8跨度结合可选裁剪掩码（64-bit SWAR跳过全0与合并全255）及混合模式写入目标行
-// 入参: rowData 目标行字节切片, px 预乘RGBA8像素, blend 混合模式, origin 目标原点, tileRect 瓦片矩形, tw 瓦片宽度, clipMask 可选裁剪掩码, y 设备行Y, x0 起始X, x1 结束X, cov 覆盖率
-func blendSolidClippedSpanRGBA8(rowData []byte, px color.RGBA, blend BlendMode, origin image.Point, tileRect image.Rectangle, tw int, clipMask []byte, y, x0, x1 int, cov uint8) {
-	if cov == 0 || x0 >= x1 {
-		return
-	}
-	if clipMask == nil && blend == BlendNormal {
-		off := (x0 - origin.X) * 4
-		if x1-x0 == 1 {
-			blendPixelRGBA8(rowData[off:], px.R, px.G, px.B, px.A, cov, BlendNormal)
-			return
-		}
-		blendSolidSpanRGBA8(rowData[off:], px.R, px.G, px.B, px.A, cov, x1-x0)
-		return
-	}
-	mRow := (y - tileRect.Min.Y) * tw
-	if clipMask != nil && blend == BlendNormal {
-		maskRow := clipMask[mRow : mRow+tw]
-		lx := x0 - tileRect.Min.X
-		lxEnd := x1 - tileRect.Min.X
-		dOff := tileRect.Min.X - origin.X
-		for lx < lxEnd {
-			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
-				lx += 8
-			}
-			for lx < lxEnd && maskRow[lx] == 0 {
-				lx++
-			}
-			if lx >= lxEnd {
-				break
-			}
-			mc := maskRow[lx]
-			if mc == 255 {
-				runStart := lx
-				lx++
-				for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == ^uint64(0) {
-					lx += 8
-				}
-				for lx < lxEnd && maskRow[lx] == 255 {
-					lx++
-				}
-				blendSolidSpanRGBA8(rowData[(runStart+dOff)*4:], px.R, px.G, px.B, px.A, cov, lx-runStart)
-				continue
-			}
-			c := uint8(div255(uint32(cov) * uint32(mc)))
-			if c != 0 {
-				blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, BlendNormal)
-			}
-			lx++
-		}
-		return
-	}
-	if clipMask != nil {
-		maskRow := clipMask[mRow : mRow+tw]
-		lx := x0 - tileRect.Min.X
-		lxEnd := x1 - tileRect.Min.X
-		dOff := tileRect.Min.X - origin.X
-		for lx < lxEnd {
-			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
-				lx += 8
-			}
-			for lx < lxEnd && maskRow[lx] == 0 {
-				lx++
-			}
-			if lx >= lxEnd {
-				break
-			}
-			c := uint8(div255(uint32(cov) * uint32(maskRow[lx])))
-			if c != 0 {
-				blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, blend)
-			}
-			lx++
-		}
-		return
-	}
-	for x := x0; x < x1; x++ {
-		blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, cov, blend)
-	}
 }
 
 // sweepSolidRGBA8 零闭包仅扫活跃跨度将解析光栅器覆盖率直接合成纯色到RGBA8 sRGB表面（无裁剪常规混合外提快路）
@@ -2859,69 +2928,4 @@ func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, ori
 			}
 		}
 	}
-}
-
-// sortAACells 对单行单元格按X坐标执行低开销插入排序或Ciura步长希尔排序
-// 入参: cells 待排序单元格切片
-func sortAACells(cells []aaCell) {
-	n := len(cells)
-	if n <= 1 {
-		return
-	}
-	if n <= 32 {
-		for i := 1; i < n; i++ {
-			v := cells[i]
-			j := i - 1
-			for j >= 0 && cells[j].x > v.x {
-				cells[j+1] = cells[j]
-				j--
-			}
-			cells[j+1] = v
-		}
-		return
-	}
-	for _, gap := range ciuraGaps {
-		if gap >= n {
-			continue
-		}
-		for i := gap; i < n; i++ {
-			v := cells[i]
-			j := i
-			for j >= gap && cells[j-gap].x > v.x {
-				cells[j] = cells[j-gap]
-				j -= gap
-			}
-			cells[j] = v
-		}
-	}
-}
-
-// fastRoundInt64 对有界浮点值执行远离零快速四舍五入为int64
-// 入参: v 有界浮点数
-// 返回: int64 舍入整数
-func fastRoundInt64(v float64) int64 {
-	if v >= 0 {
-		return int64(v + 0.5)
-	}
-	return int64(v - 0.5)
-}
-
-// calcCoverage 将累计定点面积按非零或奇偶规则以半步四舍五入映射为[0..255]抗锯齿覆盖率
-// 入参: area 累计面积（满像素对应2*256*256=131072）, rule 填充规则
-// 返回: uint8 抗锯齿覆盖率
-func calcCoverage(area int32, rule FillRule) uint8 {
-	if area < 0 {
-		area = -area
-	}
-	cov := (area + (1 << aaShift)) >> (aaShift + 1)
-	if rule == FillEvenOdd {
-		cov &= 511
-		if cov > 256 {
-			cov = 512 - cov
-		}
-	}
-	if cov >= 256 {
-		return 255
-	}
-	return uint8(cov)
 }

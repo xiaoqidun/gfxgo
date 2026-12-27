@@ -234,40 +234,6 @@ func flateHotPoolDefaultMax() int {
 	return min(max(runtime.GOMAXPROCS(0), 4), 16)
 }
 
-// get 从有界强热槽或溢流sync.Pool借出FlateWriter，无可用实例时返回nil
-// 返回: *FlateWriter 缓存的编码器实例
-func (p *flateWriterHotPool) get() *FlateWriter {
-	p.mu.Lock()
-	if n := len(p.slots); n > 0 {
-		fw := p.slots[n-1]
-		p.slots[n-1] = nil
-		p.slots = p.slots[:n-1]
-		p.mu.Unlock()
-		return fw
-	}
-	p.mu.Unlock()
-	if v := p.overflow.Get(); v != nil {
-		return v.(*FlateWriter)
-	}
-	return nil
-}
-
-// put 归还FlateWriter至有界强热槽，满载时平滑溢流至sync.Pool随GC回收
-// 入参: fw 编码器实例
-func (p *flateWriterHotPool) put(fw *FlateWriter) {
-	if fw == nil {
-		return
-	}
-	p.mu.Lock()
-	if len(p.slots) < p.maxHot {
-		p.slots = append(p.slots, fw)
-		p.mu.Unlock()
-		return
-	}
-	p.mu.Unlock()
-	p.overflow.Put(fw)
-}
-
 // acquirePNGFlateWriter 从强热池借出并重置高速DEFLATE编码器
 // 入参: w 目标输出流, level 压缩级别(0..9或-1默认)
 // 返回: *FlateWriter 编码器实例
@@ -298,105 +264,6 @@ func newPNGFlateWriter(w io.Writer, level int) *FlateWriter {
 	return fw
 }
 
-// reset 重置位写入器至新输出流并清空累加器与错误状态
-// 入参: dst 目标输出流
-func (b *pngFlateBitWriter) reset(dst io.Writer) {
-	b.dst = dst
-	b.bits = 0
-	b.nbits = 0
-	b.n = 0
-	b.err = nil
-}
-
-// writeBits 将低n位比特追加至64位累加器并在满32位时批量落盘至内部缓冲
-// 入参: val 待写入比特值, n 有效比特宽度(0..32)
-func (b *pngFlateBitWriter) writeBits(val uint64, n uint) {
-	b.bits |= val << b.nbits
-	b.nbits += n
-	if b.nbits >= 32 {
-		binary.LittleEndian.PutUint32(b.buf[b.n:], uint32(b.bits))
-		b.n += 4
-		b.bits >>= 32
-		b.nbits -= 32
-		if b.n >= pngFlateBitBufSize {
-			b.flushBuf()
-		}
-	}
-}
-
-// writeByteDirect 向字节对齐后的缓冲直接写入单个字节
-// 入参: v 字节值
-func (b *pngFlateBitWriter) writeByteDirect(v byte) {
-	b.buf[b.n] = v
-	b.n++
-	if b.n >= pngFlateBitBufSize {
-		b.flushBuf()
-	}
-}
-
-// alignByte 将累加器中残留比特补零对齐至整字节并写入内部缓冲
-func (b *pngFlateBitWriter) alignByte() {
-	for b.nbits >= 8 {
-		b.buf[b.n] = byte(b.bits)
-		b.n++
-		b.bits >>= 8
-		b.nbits -= 8
-	}
-	if b.nbits > 0 {
-		b.buf[b.n] = byte(b.bits)
-		b.n++
-		b.bits = 0
-		b.nbits = 0
-	}
-	if b.n >= pngFlateBitBufSize {
-		b.flushBuf()
-	}
-}
-
-// writeBytesAligned 在字节对齐状态下高速写出整段原始字节
-// 入参: p 字节切片
-func (b *pngFlateBitWriter) writeBytesAligned(p []byte) {
-	if b.err != nil || len(p) == 0 {
-		return
-	}
-	if b.n+len(p) <= pngFlateBitBufSize {
-		copy(b.buf[b.n:], p)
-		b.n += len(p)
-		return
-	}
-	b.flushBuf()
-	if b.err != nil {
-		return
-	}
-	if len(p) < pngFlateBitBufSize {
-		copy(b.buf[:], p)
-		b.n = len(p)
-		return
-	}
-	_, b.err = b.dst.Write(p)
-}
-
-// flushBuf 将内部字节缓冲刷入底层io.Writer
-func (b *pngFlateBitWriter) flushBuf() {
-	if b.n == 0 {
-		return
-	}
-	if b.err != nil {
-		b.n = 0
-		return
-	}
-	_, b.err = b.dst.Write(b.buf[:b.n])
-	b.n = 0
-}
-
-// flushAligned 对齐当前比特并刷出全部内部缓冲字节
-// 返回: error 写入错误
-func (b *pngFlateBitWriter) flushAligned() error {
-	b.alignByte()
-	b.flushBuf()
-	return b.err
-}
-
 // pngFlateDistCode 返回距离值(1..32768)对应的RFC 1951距离码索引(0..29)
 // 入参: dist 回溯距离(1..32768)
 // 返回: uint8 距离码索引
@@ -406,113 +273,6 @@ func pngFlateDistCode(dist uint32) uint8 {
 		return pngFlateDistCodeLo[d]
 	}
 	return pngFlateDistCodeHi[d>>7]
-}
-
-// buildCodeLengths 构建满足RFC 1951最大码长限制与Kraft完备性的最优规范Huffman码长表
-// 入参: freq 符号频次切片, maxBits 最大允许码长, lens 输出码长切片
-func (hs *pngFlateHuffScratch) buildCodeLengths(freq []uint32, maxBits int, lens []uint8) {
-	clear(lens)
-	m := 0
-	for i, f := range freq {
-		if f > 0 {
-			hs.active[m] = pngFlateSymFreq{sym: uint16(i), freq: f}
-			m++
-		}
-	}
-	if m == 0 {
-		return
-	}
-	if m == 1 {
-		lens[hs.active[0].sym] = 1
-		return
-	}
-	active := hs.active[:m]
-	if m <= 24 {
-		for i := 1; i < m; i++ {
-			v := active[i]
-			j := i - 1
-			for j >= 0 && (active[j].freq > v.freq || (active[j].freq == v.freq && active[j].sym > v.sym)) {
-				active[j+1] = active[j]
-				j--
-			}
-			active[j+1] = v
-		}
-	} else {
-		gaps := [6]int{132, 57, 23, 10, 4, 1}
-		for _, g := range gaps {
-			if g >= m {
-				continue
-			}
-			for i := g; i < m; i++ {
-				v := active[i]
-				j := i - g
-				for j >= 0 && (active[j].freq > v.freq || (active[j].freq == v.freq && active[j].sym > v.sym)) {
-					active[j+g] = active[j]
-					j -= g
-				}
-				active[j+g] = v
-			}
-		}
-	}
-	for i := range m {
-		hs.nodes[i] = pngFlateHuffNode{weight: uint64(active[i].freq), parent: -1}
-	}
-	li, ni, nextNode := 0, m, m
-	for range m - 1 {
-		var a, b int
-		if li < m && (ni >= nextNode || hs.nodes[li].weight <= hs.nodes[ni].weight) {
-			a = li
-			li++
-		} else {
-			a = ni
-			ni++
-		}
-		if li < m && (ni >= nextNode || hs.nodes[li].weight <= hs.nodes[ni].weight) {
-			b = li
-			li++
-		} else {
-			b = ni
-			ni++
-		}
-		hs.nodes[a].parent = int16(nextNode)
-		hs.nodes[b].parent = int16(nextNode)
-		hs.nodes[nextNode] = pngFlateHuffNode{weight: hs.nodes[a].weight + hs.nodes[b].weight, parent: -1}
-		nextNode++
-	}
-	hs.depth[nextNode-1] = 0
-	for k := nextNode - 2; k >= 0; k-- {
-		hs.depth[k] = hs.depth[hs.nodes[k].parent] + 1
-	}
-	var blCount [16]int
-	for i := range m {
-		d := int(hs.depth[i])
-		if d > maxBits {
-			d = maxBits
-		}
-		blCount[d]++
-	}
-	kraft := 0
-	for b := 1; b <= maxBits; b++ {
-		kraft += blCount[b] << (maxBits - b)
-	}
-	excess := kraft - (1 << maxBits)
-	for excess > 0 {
-		b := maxBits - 1
-		for b > 0 && blCount[b] == 0 {
-			b--
-		}
-		blCount[b]--
-		blCount[b+1] += 2
-		blCount[maxBits]--
-		excess--
-	}
-	idx := m - 1
-	for b := 1; b <= maxBits; b++ {
-		for range blCount[b] {
-			lens[active[idx].sym] = uint8(b)
-			idx--
-		}
-	}
 }
 
 // pngFlateAssignCanonicalCodes 按RFC 1951规范从码长表分配LSB-first位反转后的Huffman码字
@@ -539,71 +299,6 @@ func pngFlateAssignCanonicalCodes(lens []uint8, maxBits int, codes []uint16) {
 			codes[i] = 0
 		}
 	}
-}
-
-// encodeTreeRLE 将拼接后的字面量与距离码长序列执行RFC 1951游程编码并统计CL符号频次
-// 入参: litLens 字面量码长, nLit 字面量表长, distLens 距离码长, nDist 距离表长
-// 返回: int RLE指令条数
-func (hs *pngFlateHuffScratch) encodeTreeRLE(litLens []uint8, nLit int, distLens []uint8, nDist int) int {
-	clear(hs.clFreq[:])
-	total := nLit + nDist
-	var seq [286 + 30]uint8
-	copy(seq[:nLit], litLens[:nLit])
-	copy(seq[nLit:total], distLens[:nDist])
-	n := 0
-	i := 0
-	for i < total {
-		v := seq[i]
-		run := 1
-		for i+run < total && seq[i+run] == v {
-			run++
-		}
-		i += run
-		if v == 0 {
-			for run >= 11 {
-				c := min(run, 138)
-				hs.rleSym[n] = 18
-				hs.rleExtra[n] = uint8(c - 11)
-				hs.clFreq[18]++
-				n++
-				run -= c
-			}
-			if run >= 3 {
-				hs.rleSym[n] = 17
-				hs.rleExtra[n] = uint8(run - 3)
-				hs.clFreq[17]++
-				n++
-				run = 0
-			}
-			for range run {
-				hs.rleSym[n] = 0
-				hs.rleExtra[n] = 0
-				hs.clFreq[0]++
-				n++
-			}
-			continue
-		}
-		hs.rleSym[n] = v
-		hs.rleExtra[n] = 0
-		hs.clFreq[v]++
-		n++
-		run--
-		for run >= 3 {
-			c := min(run, 6)
-			hs.rleSym[n] = 16
-			hs.rleExtra[n] = uint8(c - 3)
-			hs.clFreq[16]++
-			n++
-			run -= c
-		}
-		for range run {
-			hs.rleSym[n] = v
-			hs.rleExtra[n] = 0
-			hs.clFreq[v]++
-			n++
-		}
-	}
-	return n
 }
 
 // pngFlateWriteSeqsPacked 使用256项长度与短距离直查表、短字面量融合写与汇编热循环高速写出全部LZ77序列与EOB
@@ -890,6 +585,403 @@ func pngFlateWriteSeqsPacked(bw *pngFlateBitWriter, seqs []pngFlateLZSeq, lits [
 	}
 }
 
+// pngFlateWriteStoredBlock 将原始字节切片以标准RFC 1951 Stored块格式写出
+// 入参: bw 比特写入器, raw 原始字节切片, eof 是否终结块
+func pngFlateWriteStoredBlock(bw *pngFlateBitWriter, raw []byte, eof bool) {
+	rem := raw
+	for {
+		chunkLen := min(len(rem), 65535)
+		var fb uint64
+		if eof && chunkLen == len(rem) {
+			fb = 1
+		}
+		bw.writeBits(fb, 3)
+		bw.alignByte()
+		n := uint16(chunkLen)
+		nn := ^n
+		bw.writeByteDirect(byte(n))
+		bw.writeByteDirect(byte(n >> 8))
+		bw.writeByteDirect(byte(nn))
+		bw.writeByteDirect(byte(nn >> 8))
+		bw.writeBytesAligned(rem[:chunkLen])
+		rem = rem[chunkLen:]
+		if len(rem) == 0 {
+			break
+		}
+	}
+}
+
+// pngFlateClampLevel 将压缩级别规范至[0..9]，负值映射为默认级别5
+// 入参: level 原始压缩级别
+// 返回: int 规范压缩级别
+func pngFlateClampLevel(level int) int {
+	if level < 0 {
+		return 5
+	}
+	if level > 9 {
+		return 9
+	}
+	return level
+}
+
+// pngFlateAddLitFreq 按4字节展开统计连续字面量字节的出现频次
+// 入参: litFreq 频次表指针, lit 字面量字节切片
+func pngFlateAddLitFreq(litFreq *[286]uint32, lit []byte) {
+	n := len(lit)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		litFreq[lit[i]]++
+		litFreq[lit[i+1]]++
+		litFreq[lit[i+2]]++
+		litFreq[lit[i+3]]++
+	}
+	for ; i < n; i++ {
+		litFreq[lit[i]]++
+	}
+}
+
+// pngFlateHashMode 返回压缩级别对应的哈希引擎模式(0=Store,1=Fast4B,2=Bucket4x4B+H3,3=Chain4B+H3)
+// 入参: lvl 规范压缩级别
+// 返回: int 哈希模式编号
+func pngFlateHashMode(lvl int) int {
+	if lvl == 0 {
+		return 0
+	}
+	if lvl <= 3 {
+		return 1
+	}
+	if lvl <= 5 {
+		return 2
+	}
+	return 3
+}
+
+// pngFlateExtendMatch 优先通过AVX2 32B VPCMPEQB或NEON内核高速计算两段字节的最长公共前缀长度
+// 入参: buf 窗口切片, a 历史起始索引, b 当前起始索引, maxLen 最大比较长度
+// 返回: int 公共前缀长度
+func pngFlateExtendMatch(buf []byte, a, b, maxLen int) int {
+	if maxLen >= 32 && (simdHasAVX2 || simdHasNEON) {
+		return simdFlateMatchLen(buf[a:], buf[b:], maxLen)
+	}
+	n := 0
+	for n+8 <= maxLen {
+		diff := binary.LittleEndian.Uint64(buf[a+n:]) ^ binary.LittleEndian.Uint64(buf[b+n:])
+		if diff != 0 {
+			return n + bits.TrailingZeros64(diff)>>3
+		}
+		n += 8
+	}
+	for n < maxLen && buf[a+n] == buf[b+n] {
+		n++
+	}
+	return n
+}
+
+// get 从有界强热槽或溢流sync.Pool借出FlateWriter，无可用实例时返回nil
+// 返回: *FlateWriter 缓存的编码器实例
+func (p *flateWriterHotPool) get() *FlateWriter {
+	p.mu.Lock()
+	if n := len(p.slots); n > 0 {
+		fw := p.slots[n-1]
+		p.slots[n-1] = nil
+		p.slots = p.slots[:n-1]
+		p.mu.Unlock()
+		return fw
+	}
+	p.mu.Unlock()
+	if v := p.overflow.Get(); v != nil {
+		return v.(*FlateWriter)
+	}
+	return nil
+}
+
+// put 归还FlateWriter至有界强热槽，满载时平滑溢流至sync.Pool随GC回收
+// 入参: fw 编码器实例
+func (p *flateWriterHotPool) put(fw *FlateWriter) {
+	if fw == nil {
+		return
+	}
+	p.mu.Lock()
+	if len(p.slots) < p.maxHot {
+		p.slots = append(p.slots, fw)
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	p.overflow.Put(fw)
+}
+
+// reset 重置位写入器至新输出流并清空累加器与错误状态
+// 入参: dst 目标输出流
+func (b *pngFlateBitWriter) reset(dst io.Writer) {
+	b.dst = dst
+	b.bits = 0
+	b.nbits = 0
+	b.n = 0
+	b.err = nil
+}
+
+// writeBits 将低n位比特追加至64位累加器并在满32位时批量落盘至内部缓冲
+// 入参: val 待写入比特值, n 有效比特宽度(0..32)
+func (b *pngFlateBitWriter) writeBits(val uint64, n uint) {
+	b.bits |= val << b.nbits
+	b.nbits += n
+	if b.nbits >= 32 {
+		binary.LittleEndian.PutUint32(b.buf[b.n:], uint32(b.bits))
+		b.n += 4
+		b.bits >>= 32
+		b.nbits -= 32
+		if b.n >= pngFlateBitBufSize {
+			b.flushBuf()
+		}
+	}
+}
+
+// writeByteDirect 向字节对齐后的缓冲直接写入单个字节
+// 入参: v 字节值
+func (b *pngFlateBitWriter) writeByteDirect(v byte) {
+	b.buf[b.n] = v
+	b.n++
+	if b.n >= pngFlateBitBufSize {
+		b.flushBuf()
+	}
+}
+
+// alignByte 将累加器中残留比特补零对齐至整字节并写入内部缓冲
+func (b *pngFlateBitWriter) alignByte() {
+	for b.nbits >= 8 {
+		b.buf[b.n] = byte(b.bits)
+		b.n++
+		b.bits >>= 8
+		b.nbits -= 8
+	}
+	if b.nbits > 0 {
+		b.buf[b.n] = byte(b.bits)
+		b.n++
+		b.bits = 0
+		b.nbits = 0
+	}
+	if b.n >= pngFlateBitBufSize {
+		b.flushBuf()
+	}
+}
+
+// writeBytesAligned 在字节对齐状态下高速写出整段原始字节
+// 入参: p 字节切片
+func (b *pngFlateBitWriter) writeBytesAligned(p []byte) {
+	if b.err != nil || len(p) == 0 {
+		return
+	}
+	if b.n+len(p) <= pngFlateBitBufSize {
+		copy(b.buf[b.n:], p)
+		b.n += len(p)
+		return
+	}
+	b.flushBuf()
+	if b.err != nil {
+		return
+	}
+	if len(p) < pngFlateBitBufSize {
+		copy(b.buf[:], p)
+		b.n = len(p)
+		return
+	}
+	_, b.err = b.dst.Write(p)
+}
+
+// flushBuf 将内部字节缓冲刷入底层io.Writer
+func (b *pngFlateBitWriter) flushBuf() {
+	if b.n == 0 {
+		return
+	}
+	if b.err != nil {
+		b.n = 0
+		return
+	}
+	_, b.err = b.dst.Write(b.buf[:b.n])
+	b.n = 0
+}
+
+// flushAligned 对齐当前比特并刷出全部内部缓冲字节
+// 返回: error 写入错误
+func (b *pngFlateBitWriter) flushAligned() error {
+	b.alignByte()
+	b.flushBuf()
+	return b.err
+}
+
+// buildCodeLengths 构建满足RFC 1951最大码长限制与Kraft完备性的最优规范Huffman码长表
+// 入参: freq 符号频次切片, maxBits 最大允许码长, lens 输出码长切片
+func (hs *pngFlateHuffScratch) buildCodeLengths(freq []uint32, maxBits int, lens []uint8) {
+	clear(lens)
+	m := 0
+	for i, f := range freq {
+		if f > 0 {
+			hs.active[m] = pngFlateSymFreq{sym: uint16(i), freq: f}
+			m++
+		}
+	}
+	if m == 0 {
+		return
+	}
+	if m == 1 {
+		lens[hs.active[0].sym] = 1
+		return
+	}
+	active := hs.active[:m]
+	if m <= 24 {
+		for i := 1; i < m; i++ {
+			v := active[i]
+			j := i - 1
+			for j >= 0 && (active[j].freq > v.freq || (active[j].freq == v.freq && active[j].sym > v.sym)) {
+				active[j+1] = active[j]
+				j--
+			}
+			active[j+1] = v
+		}
+	} else {
+		gaps := [6]int{132, 57, 23, 10, 4, 1}
+		for _, g := range gaps {
+			if g >= m {
+				continue
+			}
+			for i := g; i < m; i++ {
+				v := active[i]
+				j := i - g
+				for j >= 0 && (active[j].freq > v.freq || (active[j].freq == v.freq && active[j].sym > v.sym)) {
+					active[j+g] = active[j]
+					j -= g
+				}
+				active[j+g] = v
+			}
+		}
+	}
+	for i := range m {
+		hs.nodes[i] = pngFlateHuffNode{weight: uint64(active[i].freq), parent: -1}
+	}
+	li, ni, nextNode := 0, m, m
+	for range m - 1 {
+		var a, b int
+		if li < m && (ni >= nextNode || hs.nodes[li].weight <= hs.nodes[ni].weight) {
+			a = li
+			li++
+		} else {
+			a = ni
+			ni++
+		}
+		if li < m && (ni >= nextNode || hs.nodes[li].weight <= hs.nodes[ni].weight) {
+			b = li
+			li++
+		} else {
+			b = ni
+			ni++
+		}
+		hs.nodes[a].parent = int16(nextNode)
+		hs.nodes[b].parent = int16(nextNode)
+		hs.nodes[nextNode] = pngFlateHuffNode{weight: hs.nodes[a].weight + hs.nodes[b].weight, parent: -1}
+		nextNode++
+	}
+	hs.depth[nextNode-1] = 0
+	for k := nextNode - 2; k >= 0; k-- {
+		hs.depth[k] = hs.depth[hs.nodes[k].parent] + 1
+	}
+	var blCount [16]int
+	for i := range m {
+		d := int(hs.depth[i])
+		if d > maxBits {
+			d = maxBits
+		}
+		blCount[d]++
+	}
+	kraft := 0
+	for b := 1; b <= maxBits; b++ {
+		kraft += blCount[b] << (maxBits - b)
+	}
+	excess := kraft - (1 << maxBits)
+	for excess > 0 {
+		b := maxBits - 1
+		for b > 0 && blCount[b] == 0 {
+			b--
+		}
+		blCount[b]--
+		blCount[b+1] += 2
+		blCount[maxBits]--
+		excess--
+	}
+	idx := m - 1
+	for b := 1; b <= maxBits; b++ {
+		for range blCount[b] {
+			lens[active[idx].sym] = uint8(b)
+			idx--
+		}
+	}
+}
+
+// encodeTreeRLE 将拼接后的字面量与距离码长序列执行RFC 1951游程编码并统计CL符号频次
+// 入参: litLens 字面量码长, nLit 字面量表长, distLens 距离码长, nDist 距离表长
+// 返回: int RLE指令条数
+func (hs *pngFlateHuffScratch) encodeTreeRLE(litLens []uint8, nLit int, distLens []uint8, nDist int) int {
+	clear(hs.clFreq[:])
+	total := nLit + nDist
+	var seq [286 + 30]uint8
+	copy(seq[:nLit], litLens[:nLit])
+	copy(seq[nLit:total], distLens[:nDist])
+	n := 0
+	i := 0
+	for i < total {
+		v := seq[i]
+		run := 1
+		for i+run < total && seq[i+run] == v {
+			run++
+		}
+		i += run
+		if v == 0 {
+			for run >= 11 {
+				c := min(run, 138)
+				hs.rleSym[n] = 18
+				hs.rleExtra[n] = uint8(c - 11)
+				hs.clFreq[18]++
+				n++
+				run -= c
+			}
+			if run >= 3 {
+				hs.rleSym[n] = 17
+				hs.rleExtra[n] = uint8(run - 3)
+				hs.clFreq[17]++
+				n++
+				run = 0
+			}
+			for range run {
+				hs.rleSym[n] = 0
+				hs.rleExtra[n] = 0
+				hs.clFreq[0]++
+				n++
+			}
+			continue
+		}
+		hs.rleSym[n] = v
+		hs.rleExtra[n] = 0
+		hs.clFreq[v]++
+		n++
+		run--
+		for run >= 3 {
+			c := min(run, 6)
+			hs.rleSym[n] = 16
+			hs.rleExtra[n] = uint8(c - 3)
+			hs.clFreq[16]++
+			n++
+			run -= c
+		}
+		for range run {
+			hs.rleSym[n] = v
+			hs.rleExtra[n] = 0
+			hs.clFreq[v]++
+			n++
+		}
+	}
+	return n
+}
+
 // writeDynamicBlock 使用256项长度直查表与无分支64-bit刷写写出动态Huffman块头、码长树及全部LZ77序列
 // 入参: bw 比特写入器, seqs 压缩序列切片, lits 紧凑字面量切片, nLit 字面量表长, nDist 距离表长, nCL 码长表长, rleLen RLE条数, finalBit 终结块标记位
 func (hs *pngFlateHuffScratch) writeDynamicBlock(bw *pngFlateBitWriter, seqs []pngFlateLZSeq, lits []byte, nLit, nDist, nCL, rleLen int, finalBit uint64) {
@@ -997,32 +1089,6 @@ func (hs *pngFlateHuffScratch) writeDynamicBlock(bw *pngFlateBitWriter, seqs []p
 	pngFlateWriteSeqsPacked(bw, seqs, lits, &hs.litPack, &hs.lenPack256, &hs.shortDistPack, &hs.distPack, hs.litCodes[256], hs.litLens[256], maxLitLen)
 }
 
-// writeStoredBlock 将原始字节切片以标准RFC 1951 Stored块格式写出
-// 入参: bw 比特写入器, raw 原始字节切片, eof 是否终结块
-func pngFlateWriteStoredBlock(bw *pngFlateBitWriter, raw []byte, eof bool) {
-	rem := raw
-	for {
-		chunkLen := min(len(rem), 65535)
-		var fb uint64
-		if eof && chunkLen == len(rem) {
-			fb = 1
-		}
-		bw.writeBits(fb, 3)
-		bw.alignByte()
-		n := uint16(chunkLen)
-		nn := ^n
-		bw.writeByteDirect(byte(n))
-		bw.writeByteDirect(byte(n >> 8))
-		bw.writeByteDirect(byte(nn))
-		bw.writeByteDirect(byte(nn >> 8))
-		bw.writeBytesAligned(rem[:chunkLen])
-		rem = rem[chunkLen:]
-		if len(rem) == 0 {
-			break
-		}
-	}
-}
-
 // writeOptimalBlock 在Stored、Fixed与Dynamic三种RFC 1951块格式中精确择优并写出比特流，返回是否使用了Stored块
 // 入参: bw 比特写入器, seqs 压缩序列切片, lits 紧凑字面量切片, rawStore 可选Stored回退原始字节(可nil), litFreq 字面量频次, distFreq 距离频次, eof 是否终结块
 // 返回: bool 是否写出Stored块
@@ -1110,51 +1176,6 @@ func (hs *pngFlateHuffScratch) writeOptimalBlock(bw *pngFlateBitWriter, seqs []p
 	}
 	hs.writeDynamicBlock(bw, seqs, lits, nLit, nDist, nCL, rleLen, finalBit)
 	return false
-}
-
-// pngFlateClampLevel 将压缩级别规范至[0..9]，负值映射为默认级别5
-// 入参: level 原始压缩级别
-// 返回: int 规范压缩级别
-func pngFlateClampLevel(level int) int {
-	if level < 0 {
-		return 5
-	}
-	if level > 9 {
-		return 9
-	}
-	return level
-}
-
-// pngFlateAddLitFreq 按4字节展开统计连续字面量字节的出现频次
-// 入参: litFreq 频次表指针, lit 字面量字节切片
-func pngFlateAddLitFreq(litFreq *[286]uint32, lit []byte) {
-	n := len(lit)
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		litFreq[lit[i]]++
-		litFreq[lit[i+1]]++
-		litFreq[lit[i+2]]++
-		litFreq[lit[i+3]]++
-	}
-	for ; i < n; i++ {
-		litFreq[lit[i]]++
-	}
-}
-
-// pngFlateHashMode 返回压缩级别对应的哈希引擎模式(0=Store,1=Fast4B,2=Bucket4x4B+H3,3=Chain4B+H3)
-// 入参: lvl 规范压缩级别
-// 返回: int 哈希模式编号
-func pngFlateHashMode(lvl int) int {
-	if lvl == 0 {
-		return 0
-	}
-	if lvl <= 3 {
-		return 1
-	}
-	if lvl <= 5 {
-		return 2
-	}
-	return 3
 }
 
 // setLevel 切换压缩级别并在活跃流中跨哈希模式边界时重置哈希表
@@ -2816,25 +2837,4 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 	w.pendingLit = pendingLit
 	w.pos = nextEmit
 	w.miss = miss
-}
-
-// pngFlateExtendMatch 优先通过AVX2 32B VPCMPEQB或NEON内核高速计算两段字节的最长公共前缀长度
-// 入参: buf 窗口切片, a 历史起始索引, b 当前起始索引, maxLen 最大比较长度
-// 返回: int 公共前缀长度
-func pngFlateExtendMatch(buf []byte, a, b, maxLen int) int {
-	if maxLen >= 32 && (simdHasAVX2 || simdHasNEON) {
-		return simdFlateMatchLen(buf[a:], buf[b:], maxLen)
-	}
-	n := 0
-	for n+8 <= maxLen {
-		diff := binary.LittleEndian.Uint64(buf[a+n:]) ^ binary.LittleEndian.Uint64(buf[b+n:])
-		if diff != 0 {
-			return n + bits.TrailingZeros64(diff)>>3
-		}
-		n += 8
-	}
-	for n < maxLen && buf[a+n] == buf[b+n] {
-		n++
-	}
-	return n
 }

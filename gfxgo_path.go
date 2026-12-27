@@ -274,6 +274,9 @@ func ParseSVGPath(d string) (Path, error) {
 		case 'Z':
 			b.Close()
 			cur, lastCtrl = start, start
+			prevCmd = cmd
+			cmd = 0
+			continue
 		default:
 			return Path{}, fmt.Errorf("%w: unsupported SVG path command %q", ErrInvalid, cmd)
 		}

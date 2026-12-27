@@ -20,30 +20,24 @@ import (
 	"sync/atomic"
 )
 
-// 通用精度与默认细分容差常量
+// 通用精度、默认细分容差与路径填充规则常量
 const (
-	DefaultEpsilon   = 1e-9
-	DefaultTolerance = 0.05
-)
-
-// FillRule 表示路径填充绕数规则
-type FillRule uint8
-
-// 路径填充规则枚举
-const (
-	FillNonZero FillRule = iota
+	DefaultEpsilon            = 1e-9
+	DefaultTolerance          = 0.05
+	FillNonZero      FillRule = iota
 	FillEvenOdd
 )
 
-// 公共错误定义
+// 公共错误定义与全局资源标识计数器
 var (
 	ErrInvalid     = errors.New("invalid argument")
 	ErrLimit       = errors.New("resource limit exceeded")
 	ErrUnsupported = errors.New("unsupported operation")
+	nextResourceID atomic.Uint64
 )
 
-// nextResourceID 为不可变路径、表面与场景分配全局唯一单调标识，供后端缓存复用
-var nextResourceID atomic.Uint64
+// FillRule 表示路径填充绕数规则
+type FillRule uint8
 
 // allocResourceID 分配非零稳定资源标识
 // 返回: uint64 唯一资源标识

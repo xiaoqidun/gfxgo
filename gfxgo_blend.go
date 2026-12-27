@@ -539,6 +539,18 @@ func blendPixelRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, mode BlendMode) {
 		dst[3] = uint8(min(255, ca+div255(uint32(dst[3])*inv)))
 		return
 	}
+	if cov < 255 && !blendPreservesZeroSrc(mode) {
+		var tmp [4]byte
+		copy(tmp[:], dst[:4])
+		blendPackedRGBA8Pure(tmp[:], uint32(sr), uint32(sg), uint32(sb), uint32(sa), mode)
+		c := uint32(cov)
+		invC := 255 - c
+		dst[0] = uint8(div255(uint32(dst[0])*invC + uint32(tmp[0])*c))
+		dst[1] = uint8(div255(uint32(dst[1])*invC + uint32(tmp[1])*c))
+		dst[2] = uint8(div255(uint32(dst[2])*invC + uint32(tmp[2])*c))
+		dst[3] = uint8(div255(uint32(dst[3])*invC + uint32(tmp[3])*c))
+		return
+	}
 	var cr, cg, cb, ca uint32
 	if cov == 255 {
 		cr, cg, cb, ca = uint32(sr), uint32(sg), uint32(sb), uint32(sa)

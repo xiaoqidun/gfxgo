@@ -19,14 +19,6 @@ import (
 	"math"
 )
 
-// Color 表示无界非预乘浮点颜色，兼容sRGB、广色域与HDR扩展范围
-type Color struct {
-	R, G, B, A float32
-}
-
-// ColorPrimaries 表示ITU-T H.273(CICP)兼容色域原色定义
-type ColorPrimaries uint8
-
 // 色域原色枚举
 const (
 	PrimariesSRGB ColorPrimaries = iota
@@ -34,20 +26,17 @@ const (
 	PrimariesRec2020
 )
 
-// TransferFunction 表示ITU-T H.273(CICP)兼容光电传递特性
-type TransferFunction uint8
-
-// 传递函数枚举
+// 传递函数枚举与ITU-R BT.2020传递函数标准常数
 const (
 	TransferSRGB TransferFunction = iota
 	TransferLinear
 	TransferGamma
 	TransferPQ
 	TransferHLG
+	TransferRec2020
+	rec2020Alpha = 1.09929682680944
+	rec2020Beta  = 0.018053968510807
 )
-
-// RenderingIntent 表示ICC色彩渲染意图
-type RenderingIntent uint8
 
 // 渲染意图枚举
 const (
@@ -57,7 +46,32 @@ const (
 	IntentAbsoluteColorimetric
 )
 
-// ColorTransform 定义可插拔ICC或自定义色彩空间与线性sRGB的双向转换Interface
+// 常用预定义颜色变量与sRGB/Rec.2020线性转换加速查找表
+var (
+	Transparent        = Color{0, 0, 0, 0}
+	Black              = Color{0, 0, 0, 1}
+	White              = Color{1, 1, 1, 1}
+	srgbToLinearLUT    [257]float32
+	linearToSRGBLUT    [4098]float32
+	rec2020ToLinearLUT [257]float32
+	linearToRec2020LUT [4098]float32
+)
+
+// Color 表示无界非预乘浮点颜色，兼容sRGB、广色域与HDR扩展范围
+type Color struct {
+	R, G, B, A float32
+}
+
+// ColorPrimaries 表示ITU-T H.273(CICP)兼容色域原色定义
+type ColorPrimaries uint8
+
+// TransferFunction 表示ITU-T H.273(CICP)兼容光电传递特性
+type TransferFunction uint8
+
+// RenderingIntent 表示ICC色彩渲染意图
+type RenderingIntent uint8
+
+// ColorTransform 定义可插拔ICC或自定义色彩空间与线性sRGB的双向转换接口
 type ColorTransform interface {
 	ToLinearSRGB(components []float64, intent RenderingIntent) ([3]float64, error)
 	FromLinearSRGB(rgb [3]float64, intent RenderingIntent) ([]float64, error)
@@ -71,25 +85,22 @@ type ColorSpace struct {
 	Transform ColorTransform
 }
 
-// 常用预定义颜色变量与sRGB线性转换加速查找表
-var (
-	Transparent     = Color{0, 0, 0, 0}
-	Black           = Color{0, 0, 0, 1}
-	White           = Color{1, 1, 1, 1}
-	srgbToLinearLUT [257]float32
-	linearToSRGBLUT [4098]float32
-)
-
-// init 预计算sRGB与线性亮度双向转换查找表
+// init 预计算sRGB与Rec.2020线性亮度双向转换查找表
 func init() {
 	for i := range 256 {
-		srgbToLinearLUT[i] = float32(srgbToLinear(float64(i) / 255.0))
+		v := float64(i) / 255.0
+		srgbToLinearLUT[i] = float32(srgbToLinear(v))
+		rec2020ToLinearLUT[i] = float32(rec2020ToLinear(v))
 	}
 	srgbToLinearLUT[256] = 1
+	rec2020ToLinearLUT[256] = 1
 	for i := range 4097 {
-		linearToSRGBLUT[i] = float32(linearToSRGB(float64(i) / 4096.0))
+		v := float64(i) / 4096.0
+		linearToSRGBLUT[i] = float32(linearToSRGB(v))
+		linearToRec2020LUT[i] = float32(linearToRec2020(v))
 	}
 	linearToSRGBLUT[4097] = 1
+	linearToRec2020LUT[4097] = 1
 }
 
 // SRGB 返回标准sRGB色彩空间
@@ -123,7 +134,7 @@ func DisplayP3() ColorSpace {
 // Rec2020 返回Rec.2020广色域色彩空间
 // 返回: ColorSpace Rec.2020色彩空间
 func Rec2020() ColorSpace {
-	return ColorSpace{Primaries: PrimariesRec2020, Transfer: TransferSRGB}
+	return ColorSpace{Primaries: PrimariesRec2020, Transfer: TransferRec2020}
 }
 
 // PQColorSpace 返回BT.2100 PQ HDR色彩空间
@@ -163,7 +174,7 @@ func FromPremulRGBA(c color.RGBA) Color {
 }
 
 // FromStdColor 从Go标准库color.Color构造非预乘Color
-// 入参: c 标准库颜色Interface
+// 入参: c 标准库颜色接口
 // 返回: Color 浮点颜色
 func FromStdColor(c color.Color) Color {
 	if c == nil {
@@ -230,6 +241,8 @@ func decodeTransfer(cs ColorSpace, v float64) float64 {
 		return pqToLinear(v)
 	case TransferHLG:
 		return hlgToLinear(v)
+	case TransferRec2020:
+		return rec2020ToLinear(v)
 	default:
 		return srgbToLinear(v)
 	}
@@ -255,6 +268,8 @@ func encodeTransfer(cs ColorSpace, v float64) float64 {
 		return linearToPQ(v)
 	case TransferHLG:
 		return linearToHLG(v)
+	case TransferRec2020:
+		return linearToRec2020(v)
 	default:
 		return linearToSRGB(v)
 	}
@@ -318,6 +333,72 @@ func linearToSRGB(v float64) float64 {
 		return 12.92 * v
 	}
 	return 1.055*math.Pow(v, 1.0/2.4) - 0.055
+}
+
+// rec2020ToLinearFast 通过256项查找表与线性插值快速将[0,1]内ITU-R BT.2020分量解码为线性亮度，暗部与越界使用精确公式
+// 入参: v BT.2020分量
+// 返回: float32 线性分量
+func rec2020ToLinearFast(v float32) float32 {
+	if v >= 0 && v <= 1 {
+		if v < float32(4.5*rec2020Beta) {
+			return v / 4.5
+		}
+		if v == 1 {
+			return 1
+		}
+		f := v * 255
+		i := int(f)
+		t := f - float32(i)
+		a := rec2020ToLinearLUT[i]
+		return a + (rec2020ToLinearLUT[i+1]-a)*t
+	}
+	return float32(rec2020ToLinear(float64(v)))
+}
+
+// linearToRec2020Fast 通过4096项查找表与线性插值快速将[0,1]内线性亮度编码为ITU-R BT.2020分量，暗部与越界使用精确公式
+// 入参: v 线性分量
+// 返回: float32 BT.2020分量
+func linearToRec2020Fast(v float32) float32 {
+	if v >= 0 && v <= 1 {
+		if v < float32(rec2020Beta) {
+			return v * 4.5
+		}
+		if v == 1 {
+			return 1
+		}
+		f := v * 4096
+		i := int(f)
+		t := f - float32(i)
+		a := linearToRec2020LUT[i]
+		return a + (linearToRec2020LUT[i+1]-a)*t
+	}
+	return float32(linearToRec2020(float64(v)))
+}
+
+// rec2020ToLinear 按ITU-R BT.2020标准将编码分量解码为线性亮度（保留负值扩展）
+// 入参: v BT.2020分量
+// 返回: float64 线性分量
+func rec2020ToLinear(v float64) float64 {
+	if v < 0 {
+		return -rec2020ToLinear(-v)
+	}
+	if v < 4.5*rec2020Beta {
+		return v / 4.5
+	}
+	return math.Pow((v+(rec2020Alpha-1))/rec2020Alpha, 1.0/0.45)
+}
+
+// linearToRec2020 按ITU-R BT.2020标准将线性亮度编码为BT.2020分量（保留负值扩展）
+// 入参: v 线性分量
+// 返回: float64 BT.2020分量
+func linearToRec2020(v float64) float64 {
+	if v < 0 {
+		return -linearToRec2020(-v)
+	}
+	if v < rec2020Beta {
+		return 4.5 * v
+	}
+	return rec2020Alpha*math.Pow(v, 0.45) - (rec2020Alpha - 1)
 }
 
 // pqToLinear 按ITU-R BT.2100将PQ信号解码为相对203nit的线性亮度
@@ -597,7 +678,12 @@ func (cs ColorSpace) ToLinear(c Color) Color {
 			return Color{R: float32(rgb[0]), G: float32(rgb[1]), B: float32(rgb[2]), A: c.A}
 		}
 	}
-	r, g, b := decodeTransfer(cs, float64(c.R)), decodeTransfer(cs, float64(c.G)), decodeTransfer(cs, float64(c.B))
+	var r, g, b float64
+	if cs.Transfer == TransferRec2020 {
+		r, g, b = float64(rec2020ToLinearFast(c.R)), float64(rec2020ToLinearFast(c.G)), float64(rec2020ToLinearFast(c.B))
+	} else {
+		r, g, b = decodeTransfer(cs, float64(c.R)), decodeTransfer(cs, float64(c.G)), decodeTransfer(cs, float64(c.B))
+	}
 	r, g, b = primariesToLinearSRGB(cs.Primaries, r, g, b)
 	return Color{R: float32(r), G: float32(g), B: float32(b), A: c.A}
 }
@@ -618,5 +704,8 @@ func (cs ColorSpace) FromLinear(c Color) Color {
 		}
 	}
 	r, g, b := linearSRGBToPrimaries(cs.Primaries, float64(c.R), float64(c.G), float64(c.B))
+	if cs.Transfer == TransferRec2020 {
+		return Color{R: linearToRec2020Fast(float32(r)), G: linearToRec2020Fast(float32(g)), B: linearToRec2020Fast(float32(b)), A: c.A}
+	}
 	return Color{R: float32(encodeTransfer(cs, r)), G: float32(encodeTransfer(cs, g)), B: float32(encodeTransfer(cs, b)), A: c.A}
 }

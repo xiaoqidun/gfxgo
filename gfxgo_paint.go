@@ -20,9 +20,6 @@ import (
 	"slices"
 )
 
-// PaintKind 定义统一着色器类型
-type PaintKind uint8
-
 // 着色器类型枚举
 const (
 	PaintSolid PaintKind = iota
@@ -35,9 +32,6 @@ const (
 	PaintShader
 )
 
-// SpreadMode 定义渐变与平铺超出[0,1]区间的延展策略
-type SpreadMode uint8
-
 // 延展模式枚举
 const (
 	SpreadPad SpreadMode = iota
@@ -46,9 +40,6 @@ const (
 	SpreadNone
 )
 
-// GradientInterpolation 定义渐变色标插值所采用的色彩空间
-type GradientInterpolation uint8
-
 // 渐变插值空间枚举
 const (
 	GradientInterpSRGB GradientInterpolation = iota
@@ -56,6 +47,15 @@ const (
 	GradientInterpLinear
 	GradientInterpOklab
 )
+
+// PaintKind 定义统一着色器类型
+type PaintKind uint8
+
+// SpreadMode 定义渐变与平铺超出[0,1]区间的延展策略
+type SpreadMode uint8
+
+// GradientInterpolation 定义渐变色标插值所采用的色彩空间
+type GradientInterpolation uint8
 
 // ColorStop 表示渐变在归一化位置处的颜色停止点
 type ColorStop struct {
@@ -390,9 +390,16 @@ func sampleGradientAt(kind PaintKind, g *GradientSpec, pt Point) (Color, bool) {
 			return Transparent, false
 		}
 		ang := math.Atan2(pt.Y-g.Start.Y, pt.X-g.Start.X) - g.StartAngle
+		if span < 0 {
+			ang = -ang
+			span = -span
+		}
 		ang = math.Mod(ang, 2*math.Pi)
 		if ang < 0 {
 			ang += 2 * math.Pi
+			if ang >= 2*math.Pi {
+				ang = 0
+			}
 		}
 		t = ang / span
 	default:
@@ -586,107 +593,6 @@ func buildMeshBVH(m *MeshSpec, tol float64) *meshBVH {
 	return bvh
 }
 
-// appendTriangle 预计算单个三角形的重心系数、差分颜色与外扩包围盒并追加到加速列表
-// 入参: a 顶点A, b 顶点B, c 顶点C
-func (m *meshBVH) appendTriangle(a, b, c MeshVertex) {
-	det := (b.Pos.Y-c.Pos.Y)*(a.Pos.X-c.Pos.X) + (c.Pos.X-b.Pos.X)*(a.Pos.Y-c.Pos.Y)
-	if math.IsNaN(det) || math.IsInf(det, 0) || math.Abs(det) <= 1e-18 {
-		return
-	}
-	inv := 1 / det
-	minX := min(a.Pos.X, min(b.Pos.X, c.Pos.X))
-	minY := min(a.Pos.Y, min(b.Pos.Y, c.Pos.Y))
-	maxX := max(a.Pos.X, max(b.Pos.X, c.Pos.X))
-	maxY := max(a.Pos.Y, max(b.Pos.Y, c.Pos.Y))
-	padX := 2e-6*(maxX-minX) + 1e-12*max(math.Abs(minX), math.Abs(maxX)) + 1e-12
-	padY := 2e-6*(maxY-minY) + 1e-12*max(math.Abs(minY), math.Abs(maxY)) + 1e-12
-	m.tris = append(m.tris, meshTriAccel{
-		ax:      a.Pos.X,
-		ay:      a.Pos.Y,
-		bx:      b.Pos.X,
-		by:      b.Pos.Y,
-		cx:      c.Pos.X,
-		cy:      c.Pos.Y,
-		uX:      (b.Pos.Y - c.Pos.Y) * inv,
-		uY:      (c.Pos.X - b.Pos.X) * inv,
-		vX:      (c.Pos.Y - a.Pos.Y) * inv,
-		vY:      (a.Pos.X - c.Pos.X) * inv,
-		minX:    minX,
-		minY:    minY,
-		maxX:    maxX,
-		maxY:    maxY,
-		padMinX: minX - padX,
-		padMinY: minY - padY,
-		padMaxX: maxX + padX,
-		padMaxY: maxY + padY,
-		ca:      a.Color,
-		cb:      b.Color,
-		cc:      c.Color,
-		dCa:     Color{R: a.Color.R - c.Color.R, G: a.Color.G - c.Color.G, B: a.Color.B - c.Color.B, A: a.Color.A - c.Color.A},
-		dCb:     Color{R: b.Color.R - c.Color.R, G: b.Color.G - c.Color.G, B: b.Color.B - c.Color.B, A: b.Color.A - c.Color.A},
-	})
-}
-
-// markUnoccluded 标记严格不被任何更晚绘制三角形内部重叠的三角形，供扫描线沿X增量步进免查BVH
-func (b *meshBVH) markUnoccluded() {
-	n := len(b.tris)
-	if n == 0 {
-		return
-	}
-	b.tris[n-1].unoccluded = true
-	if n == 1 || n > 4096 {
-		return
-	}
-	for i := range n - 1 {
-		ti := &b.tris[i]
-		if !b.hasLaterOverlap(i, ti) {
-			ti.unoccluded = true
-		}
-	}
-}
-
-// hasLaterOverlap 检查是否存在绘制序号大于idx且与目标三角形有严格内部重叠的三角形
-// 入参: idx 当前三角形序号, t 目标三角形指针
-// 返回: bool 是否存在更晚重叠三角形
-func (b *meshBVH) hasLaterOverlap(idx int, t *meshTriAccel) bool {
-	if len(b.nodes) > 0 {
-		return b.hasLaterOverlapNode(0, 0, len(b.tris), idx, t)
-	}
-	for j := idx + 1; j < len(b.tris); j++ {
-		if meshTriStrictOverlap(t, &b.tris[j]) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasLaterOverlapNode 在BVH中仅遍历包含序号大于idx的子树以检测严格三角形内部重叠
-// 入参: index 节点索引, first 起始序号, end 结束序号, idx 当前三角形序号, t 目标三角形指针
-// 返回: bool 是否存在更晚重叠三角形
-func (b *meshBVH) hasLaterOverlapNode(index, first, end, idx int, t *meshTriAccel) bool {
-	if end-1 <= idx {
-		return false
-	}
-	node := b.nodes[index]
-	if t.maxX <= node.minX || t.minX >= node.maxX || t.maxY <= node.minY || t.minY >= node.maxY {
-		return false
-	}
-	if end-first <= 8 {
-		start := max(first, idx+1)
-		for j := start; j < end; j++ {
-			if meshTriStrictOverlap(t, &b.tris[j]) {
-				return true
-			}
-		}
-		return false
-	}
-	mid := first + (end-first)/2
-	if b.hasLaterOverlapNode(node.right, mid, end, idx, t) {
-		return true
-	}
-	return b.hasLaterOverlapNode(index+1, first, mid, idx, t)
-}
-
 // meshTriStrictOverlap 用2D分离轴定理精确判断两个三角形是否存在严格非零面积内部重叠
 // 入参: a 三角形A, b 三角形B
 // 返回: bool 是否存在内部重叠
@@ -735,230 +641,11 @@ func meshTriStrictOverlap(a, b *meshTriAccel) bool {
 	return true
 }
 
-// buildNode 按绘制顺序递归构建保序BVH节点并对叶节点包围盒执行ULP外扩
-// 入参: first 起始三角形索引, end 结束三角形索引
-// 返回: int 当前节点索引
-func (b *meshBVH) buildNode(first, end int) int {
-	index := len(b.nodes)
-	b.nodes = append(b.nodes, meshBVHNode{})
-	if end-first <= 8 {
-		node := meshBVHNode{minX: math.Inf(1), minY: math.Inf(1), maxX: math.Inf(-1), maxY: math.Inf(-1)}
-		for i := first; i < end; i++ {
-			t := &b.tris[i]
-			node.minX = min(node.minX, t.minX)
-			node.minY = min(node.minY, t.minY)
-			node.maxX = max(node.maxX, t.maxX)
-			node.maxY = max(node.maxY, t.maxY)
-		}
-		if !math.IsInf(node.minX, 0) && !math.IsInf(node.minY, 0) && !math.IsInf(node.maxX, 0) && !math.IsInf(node.maxY, 0) {
-			dx := 2e-6*(node.maxX-node.minX) + 1e-12*max(math.Abs(node.minX), math.Abs(node.maxX))
-			dy := 2e-6*(node.maxY-node.minY) + 1e-12*max(math.Abs(node.minY), math.Abs(node.maxY))
-			node.minX = math.Nextafter(node.minX-dx, math.Inf(-1))
-			node.maxX = math.Nextafter(node.maxX+dx, math.Inf(1))
-			node.minY = math.Nextafter(node.minY-dy, math.Inf(-1))
-			node.maxY = math.Nextafter(node.maxY+dy, math.Inf(1))
-		}
-		b.nodes[index] = node
-		return index
-	}
-	mid := first + (end-first)/2
-	left := b.buildNode(first, mid)
-	right := b.buildNode(mid, end)
-	ln, rn := b.nodes[left], b.nodes[right]
-	b.nodes[index] = meshBVHNode{
-		minX:  min(ln.minX, rn.minX),
-		minY:  min(ln.minY, rn.minY),
-		maxX:  max(ln.maxX, rn.maxX),
-		maxY:  max(ln.maxY, rn.maxY),
-		right: right,
-	}
-	return index
-}
-
-// sample 在只读网格加速结构中按后画覆盖先画顺序采样局部坐标颜色
-// 入参: pt 局部坐标
-// 返回: Color 采样颜色, bool 是否命中三角形或背景
-func (b *meshBVH) sample(pt Point) (Color, bool) {
-	if b == nil {
-		return Transparent, false
-	}
-	if len(b.nodes) > 0 {
-		if col, ok := b.sampleNode(0, 0, len(b.tris), pt.X, pt.Y); ok {
-			return col, true
-		}
-	} else {
-		for i := len(b.tris) - 1; i >= 0; i-- {
-			if col, ok := b.tris[i].sample(pt.X, pt.Y); ok {
-				return col, true
-			}
-		}
-	}
-	if b.bg != nil {
-		return *b.bg, true
-	}
-	return Transparent, false
-}
-
-// sampleNode 优先遍历右子树（后绘制区域）并在包围盒外剪枝整组三角形
-// 入参: index 节点索引, first 起始三角形, end 结束三角形, x 横坐标, y 纵坐标
-// 返回: Color 采样颜色, bool 是否命中
-func (b *meshBVH) sampleNode(index, first, end int, x, y float64) (Color, bool) {
-	node := b.nodes[index]
-	if x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
-		return Transparent, false
-	}
-	if end-first <= 8 {
-		for i := end - 1; i >= first; i-- {
-			if col, ok := b.tris[i].sample(x, y); ok {
-				return col, true
-			}
-		}
-		return Transparent, false
-	}
-	mid := first + (end-first)/2
-	if col, ok := b.sampleNode(node.right, mid, end, x, y); ok {
-		return col, true
-	}
-	return b.sampleNode(index+1, first, mid, x, y)
-}
-
-// sampleWithTri 采样局部坐标颜色并返回命中的三角形指针与重心坐标以支持扫描线增量步进
-// 入参: x 横坐标, y 纵坐标
-// 返回: *meshTriAccel 命中三角形(背景或未命中为nil), float64 重心u, float64 重心v, Color 采样颜色, bool 是否命中
-func (b *meshBVH) sampleWithTri(x, y float64) (*meshTriAccel, float64, float64, Color, bool) {
-	if b == nil {
-		return nil, 0, 0, Transparent, false
-	}
-	if len(b.nodes) > 0 {
-		if tri, u, v, col, ok := b.sampleNodeWithTri(0, 0, len(b.tris), x, y); ok {
-			return tri, u, v, col, true
-		}
-	} else {
-		for i := len(b.tris) - 1; i >= 0; i-- {
-			if u, v, col, ok := b.tris[i].sampleBary(x, y); ok {
-				return &b.tris[i], u, v, col, true
-			}
-		}
-	}
-	if b.bg != nil {
-		return nil, 0, 0, *b.bg, true
-	}
-	return nil, 0, 0, Transparent, false
-}
-
-// sampleNodeWithTri 在BVH中按后画覆盖先画顺序查找命中三角形并返回其指针与重心坐标
-// 入参: index 节点索引, first 起始三角形, end 结束三角形, x 横坐标, y 纵坐标
-// 返回: *meshTriAccel 命中三角形, float64 重心u, float64 重心v, Color 采样颜色, bool 是否命中
-func (b *meshBVH) sampleNodeWithTri(index, first, end int, x, y float64) (*meshTriAccel, float64, float64, Color, bool) {
-	node := b.nodes[index]
-	if x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
-		return nil, 0, 0, Transparent, false
-	}
-	if end-first <= 8 {
-		for i := end - 1; i >= first; i-- {
-			if u, v, col, ok := b.tris[i].sampleBary(x, y); ok {
-				return &b.tris[i], u, v, col, true
-			}
-		}
-		return nil, 0, 0, Transparent, false
-	}
-	mid := first + (end-first)/2
-	if tri, u, v, col, ok := b.sampleNodeWithTri(node.right, mid, end, x, y); ok {
-		return tri, u, v, col, true
-	}
-	return b.sampleNodeWithTri(index+1, first, mid, x, y)
-}
-
 // newMeshSpanCursor 创建绑定单行步进向量(dx,dy)的网格扫描线游标
 // 入参: bvh 网格加速结构, dx 单像素局部X步进, dy 单像素局部Y步进
 // 返回: meshSpanCursor 扫描线游标
 func newMeshSpanCursor(bvh *meshBVH, dx, dy float64) meshSpanCursor {
 	return meshSpanCursor{bvh: bvh, dx: dx, dy: dy}
-}
-
-// step 推进一像素并在未遮挡三角形内部以纯加法线性增量求值颜色，离开内部时平滑回落BVH查询
-// 入参: x 当前局部X, y 当前局部Y
-// 返回: Color 采样颜色, bool 是否命中
-func (c *meshSpanCursor) step(x, y float64) (Color, bool) {
-	if c.active {
-		u := c.u + c.du
-		v := c.v + c.dv
-		if u > 1e-6 && v > 1e-6 && u+v < 1-1e-6 {
-			c.u = u
-			c.v = v
-			t := c.tri
-			fu, fv := float32(u), float32(v)
-			return Color{
-				R: t.cc.R + t.dCa.R*fu + t.dCb.R*fv,
-				G: t.cc.G + t.dCa.G*fu + t.dCb.G*fv,
-				B: t.cc.B + t.dCa.B*fu + t.dCb.B*fv,
-				A: t.cc.A + t.dCa.A*fu + t.dCb.A*fv,
-			}, true
-		}
-		c.active = false
-	}
-	tri, u, v, col, ok := c.bvh.sampleWithTri(x, y)
-	if ok && tri != nil && tri.unoccluded {
-		c.tri = tri
-		c.u = u
-		c.v = v
-		c.du = tri.uX*c.dx + tri.uY*c.dy
-		c.dv = tri.vX*c.dx + tri.vY*c.dy
-		c.active = true
-	}
-	return col, ok
-}
-
-// sample 使用预计算外扩包围盒、重心系数与差分颜色无除法判定并插值单个三角形颜色
-// 入参: x 横坐标, y 纵坐标
-// 返回: Color 采样颜色, bool 是否位于三角形内
-func (t *meshTriAccel) sample(x, y float64) (Color, bool) {
-	_, _, col, ok := t.sampleBary(x, y)
-	return col, ok
-}
-
-// sampleBary 计算单个三角形的重心坐标(u,v)与插值颜色
-// 入参: x 横坐标, y 纵坐标
-// 返回: float64 重心u, float64 重心v, Color 采样颜色, bool 是否位于三角形内
-func (t *meshTriAccel) sampleBary(x, y float64) (float64, float64, Color, bool) {
-	if x < t.padMinX || x > t.padMaxX || y < t.padMinY || y > t.padMaxY {
-		return 0, 0, Transparent, false
-	}
-	dx, dy := x-t.cx, y-t.cy
-	u := t.uX*dx + t.uY*dy
-	if u < -1e-6 {
-		return 0, 0, Transparent, false
-	}
-	v := t.vX*dx + t.vY*dy
-	if v < -1e-6 {
-		return 0, 0, Transparent, false
-	}
-	w := 1 - u - v
-	if w < -1e-6 {
-		return 0, 0, Transparent, false
-	}
-	if u >= 0 && v >= 0 && w >= 0 {
-		fu, fv := float32(u), float32(v)
-		return u, v, Color{
-			R: t.cc.R + t.dCa.R*fu + t.dCb.R*fv,
-			G: t.cc.G + t.dCa.G*fu + t.dCb.G*fv,
-			B: t.cc.B + t.dCa.B*fu + t.dCb.B*fv,
-			A: t.cc.A + t.dCa.A*fu + t.dCb.A*fv,
-		}, true
-	}
-	fu, fv, fw := float32(max(u, 0)), float32(max(v, 0)), float32(max(w, 0))
-	sum := fu + fv + fw
-	if sum <= 0 {
-		return 0, 0, Transparent, false
-	}
-	inv := 1 / sum
-	fu, fv, fw = fu*inv, fv*inv, fw*inv
-	return u, v, Color{
-		R: t.ca.R*fu + t.cb.R*fv + t.cc.R*fw,
-		G: t.ca.G*fu + t.cb.G*fv + t.cc.G*fw,
-		B: t.ca.B*fu + t.cb.B*fv + t.cc.B*fw,
-		A: t.ca.A*fu + t.cb.A*fv + t.cc.A*fw,
-	}, true
 }
 
 // triangulateSampledTriangle 对带参数采样回调的三角形递归透传已求值顶点与中点颜色并按颜色误差自适应细分
@@ -1199,4 +886,324 @@ func bilerpPatchColor(cols [2][2]Color, u, v float64) Color {
 	bottom := cols[0][0].Lerp(cols[1][0], fu)
 	top := cols[0][1].Lerp(cols[1][1], fu)
 	return bottom.Lerp(top, fv)
+}
+
+// appendTriangle 预计算单个三角形的重心系数、差分颜色与外扩包围盒并追加到加速列表
+// 入参: a 顶点A, b 顶点B, c 顶点C
+func (m *meshBVH) appendTriangle(a, b, c MeshVertex) {
+	det := (b.Pos.Y-c.Pos.Y)*(a.Pos.X-c.Pos.X) + (c.Pos.X-b.Pos.X)*(a.Pos.Y-c.Pos.Y)
+	if math.IsNaN(det) || math.IsInf(det, 0) || math.Abs(det) <= 1e-18 {
+		return
+	}
+	inv := 1 / det
+	minX := min(a.Pos.X, min(b.Pos.X, c.Pos.X))
+	minY := min(a.Pos.Y, min(b.Pos.Y, c.Pos.Y))
+	maxX := max(a.Pos.X, max(b.Pos.X, c.Pos.X))
+	maxY := max(a.Pos.Y, max(b.Pos.Y, c.Pos.Y))
+	padX := 2e-6*(maxX-minX) + 1e-12*max(math.Abs(minX), math.Abs(maxX)) + 1e-12
+	padY := 2e-6*(maxY-minY) + 1e-12*max(math.Abs(minY), math.Abs(maxY)) + 1e-12
+	m.tris = append(m.tris, meshTriAccel{
+		ax:      a.Pos.X,
+		ay:      a.Pos.Y,
+		bx:      b.Pos.X,
+		by:      b.Pos.Y,
+		cx:      c.Pos.X,
+		cy:      c.Pos.Y,
+		uX:      (b.Pos.Y - c.Pos.Y) * inv,
+		uY:      (c.Pos.X - b.Pos.X) * inv,
+		vX:      (c.Pos.Y - a.Pos.Y) * inv,
+		vY:      (a.Pos.X - c.Pos.X) * inv,
+		minX:    minX,
+		minY:    minY,
+		maxX:    maxX,
+		maxY:    maxY,
+		padMinX: minX - padX,
+		padMinY: minY - padY,
+		padMaxX: maxX + padX,
+		padMaxY: maxY + padY,
+		ca:      a.Color,
+		cb:      b.Color,
+		cc:      c.Color,
+		dCa:     Color{R: a.Color.R - c.Color.R, G: a.Color.G - c.Color.G, B: a.Color.B - c.Color.B, A: a.Color.A - c.Color.A},
+		dCb:     Color{R: b.Color.R - c.Color.R, G: b.Color.G - c.Color.G, B: b.Color.B - c.Color.B, A: b.Color.A - c.Color.A},
+	})
+}
+
+// markUnoccluded 标记严格不被任何更晚绘制三角形内部重叠的三角形，供扫描线沿X增量步进免查BVH
+func (b *meshBVH) markUnoccluded() {
+	n := len(b.tris)
+	if n == 0 {
+		return
+	}
+	b.tris[n-1].unoccluded = true
+	if n == 1 || n > 4096 {
+		return
+	}
+	for i := range n - 1 {
+		ti := &b.tris[i]
+		if !b.hasLaterOverlap(i, ti) {
+			ti.unoccluded = true
+		}
+	}
+}
+
+// hasLaterOverlap 检查是否存在绘制序号大于idx且与目标三角形有严格内部重叠的三角形
+// 入参: idx 当前三角形序号, t 目标三角形指针
+// 返回: bool 是否存在更晚重叠三角形
+func (b *meshBVH) hasLaterOverlap(idx int, t *meshTriAccel) bool {
+	if len(b.nodes) > 0 {
+		return b.hasLaterOverlapNode(0, 0, len(b.tris), idx, t)
+	}
+	for j := idx + 1; j < len(b.tris); j++ {
+		if meshTriStrictOverlap(t, &b.tris[j]) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLaterOverlapNode 在BVH中仅遍历包含序号大于idx的子树以检测严格三角形内部重叠
+// 入参: index 节点索引, first 起始序号, end 结束序号, idx 当前三角形序号, t 目标三角形指针
+// 返回: bool 是否存在更晚重叠三角形
+func (b *meshBVH) hasLaterOverlapNode(index, first, end, idx int, t *meshTriAccel) bool {
+	if end-1 <= idx {
+		return false
+	}
+	node := b.nodes[index]
+	if t.maxX <= node.minX || t.minX >= node.maxX || t.maxY <= node.minY || t.minY >= node.maxY {
+		return false
+	}
+	if end-first <= 8 {
+		start := max(first, idx+1)
+		for j := start; j < end; j++ {
+			if meshTriStrictOverlap(t, &b.tris[j]) {
+				return true
+			}
+		}
+		return false
+	}
+	mid := first + (end-first)/2
+	if b.hasLaterOverlapNode(node.right, mid, end, idx, t) {
+		return true
+	}
+	return b.hasLaterOverlapNode(index+1, first, mid, idx, t)
+}
+
+// buildNode 按绘制顺序递归构建保序BVH节点并对叶节点包围盒执行ULP外扩
+// 入参: first 起始三角形索引, end 结束三角形索引
+// 返回: int 当前节点索引
+func (b *meshBVH) buildNode(first, end int) int {
+	index := len(b.nodes)
+	b.nodes = append(b.nodes, meshBVHNode{})
+	if end-first <= 8 {
+		node := meshBVHNode{minX: math.Inf(1), minY: math.Inf(1), maxX: math.Inf(-1), maxY: math.Inf(-1)}
+		for i := first; i < end; i++ {
+			t := &b.tris[i]
+			node.minX = min(node.minX, t.minX)
+			node.minY = min(node.minY, t.minY)
+			node.maxX = max(node.maxX, t.maxX)
+			node.maxY = max(node.maxY, t.maxY)
+		}
+		if !math.IsInf(node.minX, 0) && !math.IsInf(node.minY, 0) && !math.IsInf(node.maxX, 0) && !math.IsInf(node.maxY, 0) {
+			dx := 2e-6*(node.maxX-node.minX) + 1e-12*max(math.Abs(node.minX), math.Abs(node.maxX))
+			dy := 2e-6*(node.maxY-node.minY) + 1e-12*max(math.Abs(node.minY), math.Abs(node.maxY))
+			node.minX = math.Nextafter(node.minX-dx, math.Inf(-1))
+			node.maxX = math.Nextafter(node.maxX+dx, math.Inf(1))
+			node.minY = math.Nextafter(node.minY-dy, math.Inf(-1))
+			node.maxY = math.Nextafter(node.maxY+dy, math.Inf(1))
+		}
+		b.nodes[index] = node
+		return index
+	}
+	mid := first + (end-first)/2
+	left := b.buildNode(first, mid)
+	right := b.buildNode(mid, end)
+	ln, rn := b.nodes[left], b.nodes[right]
+	b.nodes[index] = meshBVHNode{
+		minX:  min(ln.minX, rn.minX),
+		minY:  min(ln.minY, rn.minY),
+		maxX:  max(ln.maxX, rn.maxX),
+		maxY:  max(ln.maxY, rn.maxY),
+		right: right,
+	}
+	return index
+}
+
+// sample 在只读网格加速结构中按后画覆盖先画顺序采样局部坐标颜色
+// 入参: pt 局部坐标
+// 返回: Color 采样颜色, bool 是否命中三角形或背景
+func (b *meshBVH) sample(pt Point) (Color, bool) {
+	if b == nil {
+		return Transparent, false
+	}
+	if len(b.nodes) > 0 {
+		if col, ok := b.sampleNode(0, 0, len(b.tris), pt.X, pt.Y); ok {
+			return col, true
+		}
+	} else {
+		for i := len(b.tris) - 1; i >= 0; i-- {
+			if col, ok := b.tris[i].sample(pt.X, pt.Y); ok {
+				return col, true
+			}
+		}
+	}
+	if b.bg != nil {
+		return *b.bg, true
+	}
+	return Transparent, false
+}
+
+// sampleNode 优先遍历右子树（后绘制区域）并在包围盒外剪枝整组三角形
+// 入参: index 节点索引, first 起始三角形, end 结束三角形, x 横坐标, y 纵坐标
+// 返回: Color 采样颜色, bool 是否命中
+func (b *meshBVH) sampleNode(index, first, end int, x, y float64) (Color, bool) {
+	node := b.nodes[index]
+	if x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
+		return Transparent, false
+	}
+	if end-first <= 8 {
+		for i := end - 1; i >= first; i-- {
+			if col, ok := b.tris[i].sample(x, y); ok {
+				return col, true
+			}
+		}
+		return Transparent, false
+	}
+	mid := first + (end-first)/2
+	if col, ok := b.sampleNode(node.right, mid, end, x, y); ok {
+		return col, true
+	}
+	return b.sampleNode(index+1, first, mid, x, y)
+}
+
+// sampleWithTri 采样局部坐标颜色并返回命中的三角形指针与重心坐标以支持扫描线增量步进
+// 入参: x 横坐标, y 纵坐标
+// 返回: *meshTriAccel 命中三角形(背景或未命中为nil), float64 重心u, float64 重心v, Color 采样颜色, bool 是否命中
+func (b *meshBVH) sampleWithTri(x, y float64) (*meshTriAccel, float64, float64, Color, bool) {
+	if b == nil {
+		return nil, 0, 0, Transparent, false
+	}
+	if len(b.nodes) > 0 {
+		if tri, u, v, col, ok := b.sampleNodeWithTri(0, 0, len(b.tris), x, y); ok {
+			return tri, u, v, col, true
+		}
+	} else {
+		for i := len(b.tris) - 1; i >= 0; i-- {
+			if u, v, col, ok := b.tris[i].sampleBary(x, y); ok {
+				return &b.tris[i], u, v, col, true
+			}
+		}
+	}
+	if b.bg != nil {
+		return nil, 0, 0, *b.bg, true
+	}
+	return nil, 0, 0, Transparent, false
+}
+
+// sampleNodeWithTri 在BVH中按后画覆盖先画顺序查找命中三角形并返回其指针与重心坐标
+// 入参: index 节点索引, first 起始三角形, end 结束三角形, x 横坐标, y 纵坐标
+// 返回: *meshTriAccel 命中三角形, float64 重心u, float64 重心v, Color 采样颜色, bool 是否命中
+func (b *meshBVH) sampleNodeWithTri(index, first, end int, x, y float64) (*meshTriAccel, float64, float64, Color, bool) {
+	node := b.nodes[index]
+	if x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
+		return nil, 0, 0, Transparent, false
+	}
+	if end-first <= 8 {
+		for i := end - 1; i >= first; i-- {
+			if u, v, col, ok := b.tris[i].sampleBary(x, y); ok {
+				return &b.tris[i], u, v, col, true
+			}
+		}
+		return nil, 0, 0, Transparent, false
+	}
+	mid := first + (end-first)/2
+	if tri, u, v, col, ok := b.sampleNodeWithTri(node.right, mid, end, x, y); ok {
+		return tri, u, v, col, true
+	}
+	return b.sampleNodeWithTri(index+1, first, mid, x, y)
+}
+
+// step 推进一像素并在未遮挡三角形内部以纯加法线性增量求值颜色，离开内部时平滑回落BVH查询
+// 入参: x 当前局部X, y 当前局部Y
+// 返回: Color 采样颜色, bool 是否命中
+func (c *meshSpanCursor) step(x, y float64) (Color, bool) {
+	if c.active {
+		u := c.u + c.du
+		v := c.v + c.dv
+		if u > 1e-6 && v > 1e-6 && u+v < 1-1e-6 {
+			c.u = u
+			c.v = v
+			t := c.tri
+			fu, fv := float32(u), float32(v)
+			return Color{
+				R: t.cc.R + t.dCa.R*fu + t.dCb.R*fv,
+				G: t.cc.G + t.dCa.G*fu + t.dCb.G*fv,
+				B: t.cc.B + t.dCa.B*fu + t.dCb.B*fv,
+				A: t.cc.A + t.dCa.A*fu + t.dCb.A*fv,
+			}, true
+		}
+		c.active = false
+	}
+	tri, u, v, col, ok := c.bvh.sampleWithTri(x, y)
+	if ok && tri != nil && tri.unoccluded {
+		c.tri = tri
+		c.u = u
+		c.v = v
+		c.du = tri.uX*c.dx + tri.uY*c.dy
+		c.dv = tri.vX*c.dx + tri.vY*c.dy
+		c.active = true
+	}
+	return col, ok
+}
+
+// sample 使用预计算外扩包围盒、重心系数与差分颜色无除法判定并插值单个三角形颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: Color 采样颜色, bool 是否位于三角形内
+func (t *meshTriAccel) sample(x, y float64) (Color, bool) {
+	_, _, col, ok := t.sampleBary(x, y)
+	return col, ok
+}
+
+// sampleBary 计算单个三角形的重心坐标(u,v)与插值颜色
+// 入参: x 横坐标, y 纵坐标
+// 返回: float64 重心u, float64 重心v, Color 采样颜色, bool 是否位于三角形内
+func (t *meshTriAccel) sampleBary(x, y float64) (float64, float64, Color, bool) {
+	if x < t.padMinX || x > t.padMaxX || y < t.padMinY || y > t.padMaxY {
+		return 0, 0, Transparent, false
+	}
+	dx, dy := x-t.cx, y-t.cy
+	u := t.uX*dx + t.uY*dy
+	if u < -1e-6 {
+		return 0, 0, Transparent, false
+	}
+	v := t.vX*dx + t.vY*dy
+	if v < -1e-6 {
+		return 0, 0, Transparent, false
+	}
+	w := 1 - u - v
+	if w < -1e-6 {
+		return 0, 0, Transparent, false
+	}
+	if u >= 0 && v >= 0 && w >= 0 {
+		fu, fv := float32(u), float32(v)
+		return u, v, Color{
+			R: t.cc.R + t.dCa.R*fu + t.dCb.R*fv,
+			G: t.cc.G + t.dCa.G*fu + t.dCb.G*fv,
+			B: t.cc.B + t.dCa.B*fu + t.dCb.B*fv,
+			A: t.cc.A + t.dCa.A*fu + t.dCb.A*fv,
+		}, true
+	}
+	fu, fv, fw := float32(max(u, 0)), float32(max(v, 0)), float32(max(w, 0))
+	sum := fu + fv + fw
+	if sum <= 0 {
+		return 0, 0, Transparent, false
+	}
+	inv := 1 / sum
+	fu, fv, fw = fu*inv, fv*inv, fw*inv
+	return u, v, Color{
+		R: t.ca.R*fu + t.cb.R*fv + t.cc.R*fw,
+		G: t.ca.G*fu + t.cb.G*fv + t.cc.G*fw,
+		B: t.ca.B*fu + t.cb.B*fv + t.cc.B*fw,
+		A: t.ca.A*fu + t.cb.A*fv + t.cc.A*fw,
+	}, true
 }

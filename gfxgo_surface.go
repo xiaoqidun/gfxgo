@@ -95,7 +95,7 @@ type Surface struct {
 	poolGen    uint64
 }
 
-// packed1BitImage 为支持1-bit打包位图零装箱直读的隐式Interface
+// packed1BitImage 为支持1-bit打包位图零装箱直读的隐式接口
 type packed1BitImage interface {
 	Packed1Bit() ([]byte, int, bool)
 }
@@ -143,36 +143,6 @@ func init() {
 			}
 			packed1BitLUT[i][o+3] = 255
 		}
-	}
-}
-
-// Channels 返回像素格式对应的颜色或掩码通道数
-// 返回: int 通道数
-func (f PixelFormat) Channels() int {
-	switch f {
-	case PixelAlpha8, PixelGray8, PixelGray16, PixelGray1:
-		return 1
-	default:
-		return 4
-	}
-}
-
-// BytesPerPixel 返回像素格式对应的单像素字节数（PixelGray1按位打包，行字节数由surfaceRowBytes计算）
-// 返回: int 单像素字节数
-func (f PixelFormat) BytesPerPixel() int {
-	switch f {
-	case PixelRGBA8Premul, PixelBGRA8Premul:
-		return 4
-	case PixelRGBA16Premul:
-		return 8
-	case PixelRGBA32FPremul:
-		return 16
-	case PixelAlpha8, PixelGray8, PixelGray1:
-		return 1
-	case PixelGray16:
-		return 2
-	default:
-		return 4
 	}
 }
 
@@ -349,7 +319,7 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 			return nil, err
 		}
 	case *image.RGBA:
-		if err := copyRGBA8LumaToAlphaMask(ctx, s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, dst, w, h, xor); err != nil {
+		if err := copyPremulRGBA8LumaToAlphaMask(ctx, s.Pix, s.PixOffset(b.Min.X, b.Min.Y), s.Stride, dst, w, h, xor); err != nil {
 			return nil, err
 		}
 	case *image.Paletted:
@@ -361,7 +331,7 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 			if i >= 256 {
 				break
 			}
-			r, g, bl, _ := c.RGBA()
+			r, g, bl := stdColorNonPremulRGB16(c)
 			luma := uint8((19595*r + 38470*g + 7471*bl + 1<<23) >> 24)
 			pal[i] = luma ^ xor
 		}
@@ -402,276 +372,13 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 			sy := b.Min.Y + y
 			dRow := dst.Data[y*dst.Stride:]
 			for x := range w {
-				r, g, bl, _ := img.At(b.Min.X+x, sy).RGBA()
+				r, g, bl := stdColorNonPremulRGB16(img.At(b.Min.X+x, sy))
 				luma := uint8((19595*r + 38470*g + 7471*bl + 1<<23) >> 24)
 				dRow[x] = luma ^ xor
 			}
 		}
 	}
 	return dst, nil
-}
-
-// Release 幂等归还由池借用的像素表面底层缓冲，普通Surface调用为空操作
-func (s *Surface) Release() {
-	if s == nil || s.pooled == nil {
-		return
-	}
-	h := s.pooled
-	gen := s.poolGen
-	s.pooled = nil
-	s.poolGen = 0
-	s.Data = nil
-	s.Width = 0
-	s.Height = 0
-	s.Stride = 0
-	s.Opaque = false
-	globalSurfacePool.put(h, gen)
-}
-
-// Clear 用指定非预乘颜色高速清空整个像素表面并同步更新Opaque元数据
-// 入参: c 背景颜色
-func (s *Surface) Clear(c Color) {
-	if !s.valid() {
-		return
-	}
-	if s.Format == PixelGray1 {
-		s.Opaque = true
-		rowBytes := (s.Width-1)/8 + 1
-		pm := c.Premul()
-		white := (0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) >= 0.5
-		if s.invert1Bit {
-			white = !white
-		}
-		var fill byte
-		if white {
-			fill = 0xFF
-		}
-		if fill == 0 {
-			if s.Stride == rowBytes {
-				clear(s.Data[:rowBytes*s.Height])
-				return
-			}
-			for y := range s.Height {
-				clear(s.Data[y*s.Stride : y*s.Stride+rowBytes])
-			}
-			return
-		}
-		s.Data[0] = fill
-		fillRepeatedBytes(s.Data, s.Stride, rowBytes, s.Height, 1)
-		return
-	}
-	bpp := s.Format.BytesPerPixel()
-	rowBytes := s.Width * bpp
-	if c.A <= 0 {
-		s.Opaque = s.Format == PixelGray8 || s.Format == PixelGray16
-		if s.Stride == rowBytes {
-			clear(s.Data[:rowBytes*s.Height])
-			return
-		}
-		for y := range s.Height {
-			clear(s.Data[y*s.Stride : y*s.Stride+rowBytes])
-		}
-		return
-	}
-	switch s.Format {
-	case PixelRGBA8Premul, PixelBGRA8Premul:
-		px := c.ToRGBA8()
-		s.Opaque = px.A == 255
-		var v uint32
-		if s.Format == PixelBGRA8Premul {
-			v = uint32(px.B) | uint32(px.G)<<8 | uint32(px.R)<<16 | uint32(px.A)<<24
-		} else {
-			v = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
-		}
-		binary.LittleEndian.PutUint32(s.Data[0:], v)
-	case PixelRGBA16Premul:
-		px := c.ToRGBA64()
-		s.Opaque = px.A == 65535
-		binary.LittleEndian.PutUint16(s.Data[0:], px.R)
-		binary.LittleEndian.PutUint16(s.Data[2:], px.G)
-		binary.LittleEndian.PutUint16(s.Data[4:], px.B)
-		binary.LittleEndian.PutUint16(s.Data[6:], px.A)
-	case PixelRGBA32FPremul:
-		pm := c.Premul()
-		s.Opaque = pm.A >= 1
-		binary.LittleEndian.PutUint32(s.Data[0:], math.Float32bits(pm.R))
-		binary.LittleEndian.PutUint32(s.Data[4:], math.Float32bits(pm.G))
-		binary.LittleEndian.PutUint32(s.Data[8:], math.Float32bits(pm.B))
-		binary.LittleEndian.PutUint32(s.Data[12:], math.Float32bits(pm.A))
-	case PixelAlpha8:
-		a := clampByte(float64(c.A) * 255.0)
-		s.Opaque = a == 255
-		s.Data[0] = a
-	case PixelGray8:
-		s.Opaque = true
-		pm := c.Premul()
-		s.Data[0] = clampByte((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 255.0)
-	case PixelGray16:
-		s.Opaque = true
-		pm := c.Premul()
-		binary.LittleEndian.PutUint16(s.Data[0:], clampUint16((0.2126*float64(pm.R)+0.7152*float64(pm.G)+0.0722*float64(pm.B))*65535.0))
-	default:
-		return
-	}
-	fillRepeatedBytes(s.Data, s.Stride, rowBytes, s.Height, bpp)
-}
-
-// Packed1Bit 返回PixelGray1表面的底层1-bit位图切片、行跨度与反相标记（非1-bit表面返回nil）
-// 返回: []byte 1-bit位图数据, int 行跨度, bool 是否位1为黑
-func (s *Surface) Packed1Bit() ([]byte, int, bool) {
-	if !s.valid() || s.Format != PixelGray1 {
-		return nil, 0, false
-	}
-	return s.Data, s.Stride, s.invert1Bit
-}
-
-// AsRGBA 在格式为PixelRGBA8Premul时零拷贝返回*image.RGBA视图，否则返回nil
-// 返回: *image.RGBA 共享像素视图
-func (s *Surface) AsRGBA() *image.RGBA {
-	if !s.valid() || s.Format != PixelRGBA8Premul {
-		return nil
-	}
-	return &image.RGBA{Pix: s.Data, Stride: s.Stride, Rect: image.Rect(0, 0, s.Width, s.Height)}
-}
-
-// ToImage 将表面转换为标准库image.Image，RGBA8表面优先零拷贝返回
-// 返回: image.Image 标准图像对象
-func (s *Surface) ToImage() image.Image {
-	if !s.valid() {
-		return nil
-	}
-	if rgba := s.AsRGBA(); rgba != nil {
-		return rgba
-	}
-	if s.Format == PixelRGBA16Premul {
-		out := image.NewRGBA64(image.Rect(0, 0, s.Width, s.Height))
-		for y := range s.Height {
-			sOff := y * s.Stride
-			dOff := y * out.Stride
-			for range s.Width {
-				r := binary.LittleEndian.Uint16(s.Data[sOff:])
-				g := binary.LittleEndian.Uint16(s.Data[sOff+2:])
-				b := binary.LittleEndian.Uint16(s.Data[sOff+4:])
-				a := binary.LittleEndian.Uint16(s.Data[sOff+6:])
-				out.Pix[dOff], out.Pix[dOff+1] = uint8(r>>8), uint8(r)
-				out.Pix[dOff+2], out.Pix[dOff+3] = uint8(g>>8), uint8(g)
-				out.Pix[dOff+4], out.Pix[dOff+5] = uint8(b>>8), uint8(b)
-				out.Pix[dOff+6], out.Pix[dOff+7] = uint8(a>>8), uint8(a)
-				sOff += 8
-				dOff += 8
-			}
-		}
-		return out
-	}
-	if s.Format == PixelBGRA8Premul {
-		out := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
-		for y := range s.Height {
-			sRow := s.Data[y*s.Stride:]
-			dRow := out.Pix[y*out.Stride:]
-			for x := 0; x < s.Width*4; x += 4 {
-				dRow[x], dRow[x+1], dRow[x+2], dRow[x+3] = sRow[x+2], sRow[x+1], sRow[x], sRow[x+3]
-			}
-		}
-		return out
-	}
-	out := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
-	for y := range s.Height {
-		dOff := y * out.Stride
-		for x := range s.Width {
-			px := s.PixelPremulAt(x, y)
-			out.Pix[dOff] = clampByte(float64(px.R) * 255.0)
-			out.Pix[dOff+1] = clampByte(float64(px.G) * 255.0)
-			out.Pix[dOff+2] = clampByte(float64(px.B) * 255.0)
-			out.Pix[dOff+3] = clampByte(float64(px.A) * 255.0)
-			dOff += 4
-		}
-	}
-	return out
-}
-
-// PixelPremulAt 读取指定坐标的预乘浮点像素值（越界返回全透明）
-// 入参: x 横坐标, y 纵坐标
-// 返回: Color 预乘浮点像素
-func (s *Surface) PixelPremulAt(x, y int) Color {
-	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
-		return Transparent
-	}
-	switch s.Format {
-	case PixelRGBA8Premul:
-		o := y*s.Stride + x*4
-		return Color{R: float32(s.Data[o]) / 255.0, G: float32(s.Data[o+1]) / 255.0, B: float32(s.Data[o+2]) / 255.0, A: float32(s.Data[o+3]) / 255.0}
-	case PixelBGRA8Premul:
-		o := y*s.Stride + x*4
-		return Color{R: float32(s.Data[o+2]) / 255.0, G: float32(s.Data[o+1]) / 255.0, B: float32(s.Data[o]) / 255.0, A: float32(s.Data[o+3]) / 255.0}
-	case PixelRGBA16Premul:
-		o := y*s.Stride + x*8
-		return Color{
-			R: float32(binary.LittleEndian.Uint16(s.Data[o:])) / 65535.0,
-			G: float32(binary.LittleEndian.Uint16(s.Data[o+2:])) / 65535.0,
-			B: float32(binary.LittleEndian.Uint16(s.Data[o+4:])) / 65535.0,
-			A: float32(binary.LittleEndian.Uint16(s.Data[o+6:])) / 65535.0,
-		}
-	case PixelRGBA32FPremul:
-		o := y*s.Stride + x*16
-		return Color{
-			R: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o:])),
-			G: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o+4:])),
-			B: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o+8:])),
-			A: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o+12:])),
-		}
-	case PixelAlpha8:
-		a := float32(s.Data[y*s.Stride+x]) / 255.0
-		return Color{R: a, G: a, B: a, A: a}
-	case PixelGray8:
-		g := float32(s.Data[y*s.Stride+x]) / 255.0
-		return Color{R: g, G: g, B: g, A: 1}
-	case PixelGray16:
-		o := y*s.Stride + x*2
-		g := float32(binary.LittleEndian.Uint16(s.Data[o:])) / 65535.0
-		return Color{R: g, G: g, B: g, A: 1}
-	case PixelGray1:
-		bit := (s.Data[y*s.Stride+(x>>3)] >> uint(7-(x&7))) & 1
-		if s.invert1Bit {
-			bit ^= 1
-		}
-		if bit != 0 {
-			return Color{R: 1, G: 1, B: 1, A: 1}
-		}
-		return Color{A: 1}
-	default:
-		return Transparent
-	}
-}
-
-// SetPixelPremul 写入指定坐标的预乘浮点像素值
-// 入参: x 横坐标, y 纵坐标, c 预乘浮点像素
-func (s *Surface) SetPixelPremul(x, y int, c Color) {
-	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
-		return
-	}
-	if !s.setPixelPremulRaw(x, y, c) {
-		s.Opaque = false
-	}
-}
-
-// RGBA8At 高速读取RGBA8表面的预乘八位像素
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.RGBA 预乘八位像素
-func (s *Surface) RGBA8At(x, y int) color.RGBA {
-	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
-		return color.RGBA{}
-	}
-	if s.Format == PixelRGBA8Premul {
-		o := y*s.Stride + x*4
-		return color.RGBA{R: s.Data[o], G: s.Data[o+1], B: s.Data[o+2], A: s.Data[o+3]}
-	}
-	px := s.PixelPremulAt(x, y)
-	return color.RGBA{
-		R: clampByte(float64(px.R) * 255.0),
-		G: clampByte(float64(px.G) * 255.0),
-		B: clampByte(float64(px.B) * 255.0),
-		A: clampByte(float64(px.A) * 255.0),
-	}
 }
 
 // surfacePoolTier 返回满足所需字节数的最小细化分档编号与档位容量，超出池范围返回-1
@@ -687,93 +394,6 @@ func surfacePoolTier(size int) (int, int) {
 		}
 	}
 	return -1, size
-}
-
-// get 从低水位强热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
-// 入参: size 所需字节数
-// 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
-func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
-	tier, allocCap := surfacePoolTier(size)
-	if tier < 0 {
-		return make([]byte, size), nil, 0
-	}
-	var pb *pooledBuf
-	if surfacePoolTierCaps[tier] > 0 {
-		b := &p.buckets[tier]
-		b.mu.Lock()
-		if n := len(b.entries); n > 0 {
-			pb = b.entries[n-1]
-			b.entries[n-1] = nil
-			b.entries = b.entries[:n-1]
-		}
-		b.mu.Unlock()
-	}
-	if pb != nil {
-		p.totalBytes.Add(-int64(cap(pb.buf)))
-	} else if v := p.overflow[tier].Get(); v != nil {
-		pb = v.(*pooledBuf)
-	} else if next := tier + 1; next < surfacePoolSmallTiers && surfacePoolSizes[next] <= allocCap*2 {
-		if surfacePoolTierCaps[next] > 0 {
-			nb := &p.buckets[next]
-			nb.mu.Lock()
-			if n := len(nb.entries); n > 0 {
-				pb = nb.entries[n-1]
-				nb.entries[n-1] = nil
-				nb.entries = nb.entries[:n-1]
-			}
-			nb.mu.Unlock()
-		}
-		if pb != nil {
-			p.totalBytes.Add(-int64(cap(pb.buf)))
-		} else if v := p.overflow[next].Get(); v != nil {
-			pb = v.(*pooledBuf)
-		}
-	}
-	if pb == nil {
-		pb = &pooledBuf{buf: make([]byte, allocCap), tier: int8(tier)}
-	}
-	return pb.buf[:size], pb, pb.gen.Add(1)
-}
-
-// put 凭借出代际CAS原子幂等归还分档缓冲切片，4MiB及以下受低水位强热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
-// 入参: pb 池归还句柄, expected 借出时的奇数代际
-func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
-	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {
-		return
-	}
-	tier := int(pb.tier)
-	if len(pb.buf) == 0 || tier < 0 || tier >= len(surfacePoolTierCaps) {
-		return
-	}
-	allocCap := int64(cap(pb.buf))
-	if allocCap > surfacePoolMaxItemBytes {
-		return
-	}
-	maxCount := surfacePoolTierCaps[tier]
-	if maxCount == 0 || allocCap > surfacePoolMaxHotItemBytes {
-		p.overflow[tier].Put(pb)
-		return
-	}
-	for {
-		cur := p.totalBytes.Load()
-		if cur+allocCap > surfacePoolMaxTotalBytes {
-			p.overflow[tier].Put(pb)
-			return
-		}
-		if p.totalBytes.CompareAndSwap(cur, cur+allocCap) {
-			break
-		}
-	}
-	b := &p.buckets[tier]
-	b.mu.Lock()
-	if len(b.entries) < maxCount {
-		b.entries = append(b.entries, pb)
-		b.mu.Unlock()
-		return
-	}
-	b.mu.Unlock()
-	p.totalBytes.Add(-allocCap)
-	p.overflow[tier].Put(pb)
 }
 
 // validImagePixBuffer 校验标准库平面图像底层切片与行跨度足以安全覆盖矩形区域
@@ -1495,8 +1115,8 @@ func copyGrayBytesToAlphaMask(ctx context.Context, pix []byte, startOff, stride 
 	return nil
 }
 
-// copyRGBA8LumaToAlphaMask 按BT.601亮度将RGBA或NRGBA平面提取并可选反相写入PixelAlpha8表面
-// 入参: ctx 取消Context, pix 源字节切片, startOff 起始偏移, stride 源行跨度, dst 目标表面, w 宽度, h 高度, xor 掩码异或值(0或255)
+// copyRGBA8LumaToAlphaMask 按BT.601亮度将非预乘NRGBA平面提取并可选反相写入PixelAlpha8表面
+// 入参: ctx 取消上下文, pix 源字节切片, startOff 起始偏移, stride 源行跨度, dst 目标表面, w 宽度, h 高度, xor 掩码异或值(0或255)
 // 返回: error 取消或参数错误
 func copyRGBA8LumaToAlphaMask(ctx context.Context, pix []byte, startOff, stride int, dst *Surface, w, h int, xor uint8) error {
 	if !validImagePixBuffer(pix, startOff, stride, w*4, h) {
@@ -1519,6 +1139,70 @@ func copyRGBA8LumaToAlphaMask(ctx context.Context, pix []byte, startOff, stride 
 	return nil
 }
 
+// copyPremulRGBA8LumaToAlphaMask 将预乘RGBA8平面反预乘后按BT.601亮度提取并可选反相写入PixelAlpha8表面
+// 入参: ctx 取消上下文, pix 源字节切片, startOff 起始偏移, stride 源行跨度, dst 目标表面, w 宽度, h 高度, xor 掩码异或值(0或255)
+// 返回: error 取消或参数错误
+func copyPremulRGBA8LumaToAlphaMask(ctx context.Context, pix []byte, startOff, stride int, dst *Surface, w, h int, xor uint8) error {
+	if !validImagePixBuffer(pix, startOff, stride, w*4, h) {
+		return ErrInvalid
+	}
+	for y := range h {
+		if y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		sRow := pix[startOff+y*stride:]
+		dRow := dst.Data[y*dst.Stride:]
+		for x := range w {
+			off := x * 4
+			a := uint32(sRow[off+3])
+			var r, g, bl uint32
+			if a == 255 {
+				r, g, bl = uint32(sRow[off]), uint32(sRow[off+1]), uint32(sRow[off+2])
+			} else if a > 0 {
+				half := a >> 1
+				r = min((uint32(sRow[off])*255+half)/a, 255)
+				g = min((uint32(sRow[off+1])*255+half)/a, 255)
+				bl = min((uint32(sRow[off+2])*255+half)/a, 255)
+			}
+			luma := uint8((19595*r + 38470*g + 7471*bl + 32768) >> 16)
+			dRow[x] = luma ^ xor
+		}
+	}
+	return nil
+}
+
+// stdColorNonPremulRGB16 将任意标准库color.Color还原为非预乘16位RGB三通道值
+// 入参: c 标准库颜色
+// 返回: uint32 非预乘R16, uint32 非预乘G16, uint32 非预乘B16
+func stdColorNonPremulRGB16(c color.Color) (uint32, uint32, uint32) {
+	if c == nil {
+		return 0, 0, 0
+	}
+	switch v := c.(type) {
+	case color.NRGBA:
+		return uint32(v.R) * 0x101, uint32(v.G) * 0x101, uint32(v.B) * 0x101
+	case color.NRGBA64:
+		return uint32(v.R), uint32(v.G), uint32(v.B)
+	case color.Gray:
+		y := uint32(v.Y) * 0x101
+		return y, y, y
+	case color.Gray16:
+		y := uint32(v.Y)
+		return y, y, y
+	}
+	r, g, bl, a := c.RGBA()
+	if a == 0 {
+		return 0, 0, 0
+	}
+	if a >= 0xFFFF {
+		return r, g, bl
+	}
+	half := a >> 1
+	return min((r*0xFFFF+half)/a, 0xFFFF), min((g*0xFFFF+half)/a, 0xFFFF), min((bl*0xFFFF+half)/a, 0xFFFF)
+}
+
 // fillRepeatedBytes 将已写入首像素的前elemBytes字节按倍增复制高速铺满整个表面
 // 入参: data 目标像素字节切片, stride 行跨度, rowBytes 有效行字节数, height 行数, elemBytes 单像素字节数
 func fillRepeatedBytes(data []byte, stride, rowBytes, height, elemBytes int) {
@@ -1537,6 +1221,386 @@ func fillRepeatedBytes(data []byte, stride, rowBytes, height, elemBytes int) {
 	for y := 1; y < height; y++ {
 		copy(data[y*stride:y*stride+rowBytes], first)
 	}
+}
+
+// Channels 返回像素格式对应的颜色或掩码通道数
+// 返回: int 通道数
+func (f PixelFormat) Channels() int {
+	switch f {
+	case PixelAlpha8, PixelGray8, PixelGray16, PixelGray1:
+		return 1
+	default:
+		return 4
+	}
+}
+
+// BytesPerPixel 返回像素格式对应的单像素字节数（PixelGray1按位打包，行字节数由surfaceRowBytes计算）
+// 返回: int 单像素字节数
+func (f PixelFormat) BytesPerPixel() int {
+	switch f {
+	case PixelRGBA8Premul, PixelBGRA8Premul:
+		return 4
+	case PixelRGBA16Premul:
+		return 8
+	case PixelRGBA32FPremul:
+		return 16
+	case PixelAlpha8, PixelGray8, PixelGray1:
+		return 1
+	case PixelGray16:
+		return 2
+	default:
+		return 4
+	}
+}
+
+// Release 幂等归还由池借用的像素表面底层缓冲，普通Surface调用为空操作
+func (s *Surface) Release() {
+	if s == nil || s.pooled == nil {
+		return
+	}
+	h := s.pooled
+	gen := s.poolGen
+	s.pooled = nil
+	s.poolGen = 0
+	s.Data = nil
+	s.Width = 0
+	s.Height = 0
+	s.Stride = 0
+	s.Opaque = false
+	globalSurfacePool.put(h, gen)
+}
+
+// Clear 用指定非预乘颜色高速清空整个像素表面并同步更新Opaque元数据
+// 入参: c 背景颜色
+func (s *Surface) Clear(c Color) {
+	if !s.valid() {
+		return
+	}
+	if s.Format == PixelGray1 {
+		s.Opaque = true
+		rowBytes := (s.Width-1)/8 + 1
+		pm := c.Premul()
+		white := (0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) >= 0.5
+		if s.invert1Bit {
+			white = !white
+		}
+		var fill byte
+		if white {
+			fill = 0xFF
+		}
+		if fill == 0 {
+			if s.Stride == rowBytes {
+				clear(s.Data[:rowBytes*s.Height])
+				return
+			}
+			for y := range s.Height {
+				clear(s.Data[y*s.Stride : y*s.Stride+rowBytes])
+			}
+			return
+		}
+		s.Data[0] = fill
+		fillRepeatedBytes(s.Data, s.Stride, rowBytes, s.Height, 1)
+		return
+	}
+	bpp := s.Format.BytesPerPixel()
+	rowBytes := s.Width * bpp
+	if c.A <= 0 {
+		s.Opaque = s.Format == PixelGray8 || s.Format == PixelGray16
+		if s.Stride == rowBytes {
+			clear(s.Data[:rowBytes*s.Height])
+			return
+		}
+		for y := range s.Height {
+			clear(s.Data[y*s.Stride : y*s.Stride+rowBytes])
+		}
+		return
+	}
+	switch s.Format {
+	case PixelRGBA8Premul, PixelBGRA8Premul:
+		px := c.ToRGBA8()
+		s.Opaque = px.A == 255
+		var v uint32
+		if s.Format == PixelBGRA8Premul {
+			v = uint32(px.B) | uint32(px.G)<<8 | uint32(px.R)<<16 | uint32(px.A)<<24
+		} else {
+			v = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
+		}
+		binary.LittleEndian.PutUint32(s.Data[0:], v)
+	case PixelRGBA16Premul:
+		px := c.ToRGBA64()
+		s.Opaque = px.A == 65535
+		binary.LittleEndian.PutUint16(s.Data[0:], px.R)
+		binary.LittleEndian.PutUint16(s.Data[2:], px.G)
+		binary.LittleEndian.PutUint16(s.Data[4:], px.B)
+		binary.LittleEndian.PutUint16(s.Data[6:], px.A)
+	case PixelRGBA32FPremul:
+		pm := c.Premul()
+		s.Opaque = pm.A >= 1
+		binary.LittleEndian.PutUint32(s.Data[0:], math.Float32bits(pm.R))
+		binary.LittleEndian.PutUint32(s.Data[4:], math.Float32bits(pm.G))
+		binary.LittleEndian.PutUint32(s.Data[8:], math.Float32bits(pm.B))
+		binary.LittleEndian.PutUint32(s.Data[12:], math.Float32bits(pm.A))
+	case PixelAlpha8:
+		a := clampByte(float64(c.A) * 255.0)
+		s.Opaque = a == 255
+		s.Data[0] = a
+	case PixelGray8:
+		s.Opaque = true
+		pm := c.Premul()
+		s.Data[0] = clampByte((0.2126*float64(pm.R) + 0.7152*float64(pm.G) + 0.0722*float64(pm.B)) * 255.0)
+	case PixelGray16:
+		s.Opaque = true
+		pm := c.Premul()
+		binary.LittleEndian.PutUint16(s.Data[0:], clampUint16((0.2126*float64(pm.R)+0.7152*float64(pm.G)+0.0722*float64(pm.B))*65535.0))
+	default:
+		return
+	}
+	fillRepeatedBytes(s.Data, s.Stride, rowBytes, s.Height, bpp)
+}
+
+// Packed1Bit 返回PixelGray1表面的底层1-bit位图切片、行跨度与反相标记（非1-bit表面返回nil）
+// 返回: []byte 1-bit位图数据, int 行跨度, bool 是否位1为黑
+func (s *Surface) Packed1Bit() ([]byte, int, bool) {
+	if !s.valid() || s.Format != PixelGray1 {
+		return nil, 0, false
+	}
+	return s.Data, s.Stride, s.invert1Bit
+}
+
+// AsRGBA 在格式为PixelRGBA8Premul时零拷贝返回*image.RGBA视图，否则返回nil
+// 返回: *image.RGBA 共享像素视图
+func (s *Surface) AsRGBA() *image.RGBA {
+	if !s.valid() || s.Format != PixelRGBA8Premul {
+		return nil
+	}
+	return &image.RGBA{Pix: s.Data, Stride: s.Stride, Rect: image.Rect(0, 0, s.Width, s.Height)}
+}
+
+// ToImage 将表面转换为标准库image.Image，RGBA8表面优先零拷贝返回
+// 返回: image.Image 标准图像对象
+func (s *Surface) ToImage() image.Image {
+	if !s.valid() {
+		return nil
+	}
+	if rgba := s.AsRGBA(); rgba != nil {
+		return rgba
+	}
+	if s.Format == PixelRGBA16Premul {
+		out := image.NewRGBA64(image.Rect(0, 0, s.Width, s.Height))
+		for y := range s.Height {
+			sOff := y * s.Stride
+			dOff := y * out.Stride
+			for range s.Width {
+				r := binary.LittleEndian.Uint16(s.Data[sOff:])
+				g := binary.LittleEndian.Uint16(s.Data[sOff+2:])
+				b := binary.LittleEndian.Uint16(s.Data[sOff+4:])
+				a := binary.LittleEndian.Uint16(s.Data[sOff+6:])
+				out.Pix[dOff], out.Pix[dOff+1] = uint8(r>>8), uint8(r)
+				out.Pix[dOff+2], out.Pix[dOff+3] = uint8(g>>8), uint8(g)
+				out.Pix[dOff+4], out.Pix[dOff+5] = uint8(b>>8), uint8(b)
+				out.Pix[dOff+6], out.Pix[dOff+7] = uint8(a>>8), uint8(a)
+				sOff += 8
+				dOff += 8
+			}
+		}
+		return out
+	}
+	if s.Format == PixelBGRA8Premul {
+		out := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
+		for y := range s.Height {
+			sRow := s.Data[y*s.Stride:]
+			dRow := out.Pix[y*out.Stride:]
+			for x := 0; x < s.Width*4; x += 4 {
+				dRow[x], dRow[x+1], dRow[x+2], dRow[x+3] = sRow[x+2], sRow[x+1], sRow[x], sRow[x+3]
+			}
+		}
+		return out
+	}
+	out := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
+	for y := range s.Height {
+		dOff := y * out.Stride
+		for x := range s.Width {
+			px := s.PixelPremulAt(x, y)
+			out.Pix[dOff] = clampByte(float64(px.R) * 255.0)
+			out.Pix[dOff+1] = clampByte(float64(px.G) * 255.0)
+			out.Pix[dOff+2] = clampByte(float64(px.B) * 255.0)
+			out.Pix[dOff+3] = clampByte(float64(px.A) * 255.0)
+			dOff += 4
+		}
+	}
+	return out
+}
+
+// PixelPremulAt 读取指定坐标的预乘浮点像素值（越界返回全透明）
+// 入参: x 横坐标, y 纵坐标
+// 返回: Color 预乘浮点像素
+func (s *Surface) PixelPremulAt(x, y int) Color {
+	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
+		return Transparent
+	}
+	switch s.Format {
+	case PixelRGBA8Premul:
+		o := y*s.Stride + x*4
+		return Color{R: float32(s.Data[o]) / 255.0, G: float32(s.Data[o+1]) / 255.0, B: float32(s.Data[o+2]) / 255.0, A: float32(s.Data[o+3]) / 255.0}
+	case PixelBGRA8Premul:
+		o := y*s.Stride + x*4
+		return Color{R: float32(s.Data[o+2]) / 255.0, G: float32(s.Data[o+1]) / 255.0, B: float32(s.Data[o]) / 255.0, A: float32(s.Data[o+3]) / 255.0}
+	case PixelRGBA16Premul:
+		o := y*s.Stride + x*8
+		return Color{
+			R: float32(binary.LittleEndian.Uint16(s.Data[o:])) / 65535.0,
+			G: float32(binary.LittleEndian.Uint16(s.Data[o+2:])) / 65535.0,
+			B: float32(binary.LittleEndian.Uint16(s.Data[o+4:])) / 65535.0,
+			A: float32(binary.LittleEndian.Uint16(s.Data[o+6:])) / 65535.0,
+		}
+	case PixelRGBA32FPremul:
+		o := y*s.Stride + x*16
+		return Color{
+			R: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o:])),
+			G: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o+4:])),
+			B: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o+8:])),
+			A: math.Float32frombits(binary.LittleEndian.Uint32(s.Data[o+12:])),
+		}
+	case PixelAlpha8:
+		a := float32(s.Data[y*s.Stride+x]) / 255.0
+		return Color{R: a, G: a, B: a, A: a}
+	case PixelGray8:
+		g := float32(s.Data[y*s.Stride+x]) / 255.0
+		return Color{R: g, G: g, B: g, A: 1}
+	case PixelGray16:
+		o := y*s.Stride + x*2
+		g := float32(binary.LittleEndian.Uint16(s.Data[o:])) / 65535.0
+		return Color{R: g, G: g, B: g, A: 1}
+	case PixelGray1:
+		bit := (s.Data[y*s.Stride+(x>>3)] >> uint(7-(x&7))) & 1
+		if s.invert1Bit {
+			bit ^= 1
+		}
+		if bit != 0 {
+			return Color{R: 1, G: 1, B: 1, A: 1}
+		}
+		return Color{A: 1}
+	default:
+		return Transparent
+	}
+}
+
+// SetPixelPremul 写入指定坐标的预乘浮点像素值
+// 入参: x 横坐标, y 纵坐标, c 预乘浮点像素
+func (s *Surface) SetPixelPremul(x, y int, c Color) {
+	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
+		return
+	}
+	if !s.setPixelPremulRaw(x, y, c) {
+		s.Opaque = false
+	}
+}
+
+// RGBA8At 高速读取RGBA8表面的预乘八位像素
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA 预乘八位像素
+func (s *Surface) RGBA8At(x, y int) color.RGBA {
+	if s == nil || x < 0 || y < 0 || x >= s.Width || y >= s.Height {
+		return color.RGBA{}
+	}
+	if s.Format == PixelRGBA8Premul {
+		o := y*s.Stride + x*4
+		return color.RGBA{R: s.Data[o], G: s.Data[o+1], B: s.Data[o+2], A: s.Data[o+3]}
+	}
+	px := s.PixelPremulAt(x, y)
+	return color.RGBA{
+		R: clampByte(float64(px.R) * 255.0),
+		G: clampByte(float64(px.G) * 255.0),
+		B: clampByte(float64(px.B) * 255.0),
+		A: clampByte(float64(px.A) * 255.0),
+	}
+}
+
+// get 从低水位强热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
+// 入参: size 所需字节数
+// 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
+func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
+	tier, allocCap := surfacePoolTier(size)
+	if tier < 0 {
+		return make([]byte, size), nil, 0
+	}
+	var pb *pooledBuf
+	if surfacePoolTierCaps[tier] > 0 {
+		b := &p.buckets[tier]
+		b.mu.Lock()
+		if n := len(b.entries); n > 0 {
+			pb = b.entries[n-1]
+			b.entries[n-1] = nil
+			b.entries = b.entries[:n-1]
+		}
+		b.mu.Unlock()
+	}
+	if pb != nil {
+		p.totalBytes.Add(-int64(cap(pb.buf)))
+	} else if v := p.overflow[tier].Get(); v != nil {
+		pb = v.(*pooledBuf)
+	} else if next := tier + 1; next < surfacePoolSmallTiers && surfacePoolSizes[next] <= allocCap*2 {
+		if surfacePoolTierCaps[next] > 0 {
+			nb := &p.buckets[next]
+			nb.mu.Lock()
+			if n := len(nb.entries); n > 0 {
+				pb = nb.entries[n-1]
+				nb.entries[n-1] = nil
+				nb.entries = nb.entries[:n-1]
+			}
+			nb.mu.Unlock()
+		}
+		if pb != nil {
+			p.totalBytes.Add(-int64(cap(pb.buf)))
+		} else if v := p.overflow[next].Get(); v != nil {
+			pb = v.(*pooledBuf)
+		}
+	}
+	if pb == nil {
+		pb = &pooledBuf{buf: make([]byte, allocCap), tier: int8(tier)}
+	}
+	return pb.buf[:size], pb, pb.gen.Add(1)
+}
+
+// put 凭借出代际CAS原子幂等归还分档缓冲切片，4MiB及以下受低水位强热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
+// 入参: pb 池归还句柄, expected 借出时的奇数代际
+func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
+	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {
+		return
+	}
+	tier := int(pb.tier)
+	if len(pb.buf) == 0 || tier < 0 || tier >= len(surfacePoolTierCaps) {
+		return
+	}
+	allocCap := int64(cap(pb.buf))
+	if allocCap > surfacePoolMaxItemBytes {
+		return
+	}
+	maxCount := surfacePoolTierCaps[tier]
+	if maxCount == 0 || allocCap > surfacePoolMaxHotItemBytes {
+		p.overflow[tier].Put(pb)
+		return
+	}
+	for {
+		cur := p.totalBytes.Load()
+		if cur+allocCap > surfacePoolMaxTotalBytes {
+			p.overflow[tier].Put(pb)
+			return
+		}
+		if p.totalBytes.CompareAndSwap(cur, cur+allocCap) {
+			break
+		}
+	}
+	b := &p.buckets[tier]
+	b.mu.Lock()
+	if len(b.entries) < maxCount {
+		b.entries = append(b.entries, pb)
+		b.mu.Unlock()
+		return
+	}
+	b.mu.Unlock()
+	p.totalBytes.Add(-allocCap)
+	p.overflow[tier].Put(pb)
 }
 
 // setPixelPremulRaw 仅写入指定坐标的预乘浮点像素而不修改Opaque元数据，供多线程瓦片渲染并发调用
