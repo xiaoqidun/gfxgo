@@ -557,7 +557,7 @@ func trimSegArcLen(seg *trimSeg, a, b float64) float64 {
 	return trimSegAdaptiveArcLen(seg, a, b, whole, tol, 0)
 }
 
-// trimSegParamAtLen 通过带区间夹紧兜底的牛顿-拉夫逊混合迭代反解弧长target对应的精确曲线参数t
+// trimSegParamAtLen 通过带二分保界的牛顿-拉夫逊混合迭代反解弧长target对应的精确曲线参数t
 // 入参: seg 原生几何段指针, target 目标弧长
 // 返回: float64 曲线参数[0,1]
 func trimSegParamAtLen(seg *trimSeg, target float64) float64 {

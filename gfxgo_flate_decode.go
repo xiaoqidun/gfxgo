@@ -255,7 +255,7 @@ func DecompressZlibAppend(dst, src []byte) ([]byte, error) {
 
 // buildFlateCodeTable 构建动态头19符号码长Huffman单级7-bit查找表
 // 入参: lens 19个码长数组, tab 目标128项查找表
-// 返回: error 树过订阅或不完整错误
+// 返回: error 码树超额分配或不完整错误
 func buildFlateCodeTable(lens []uint8, tab *[128]uint32) error {
 	var count [8]int
 	total := 0

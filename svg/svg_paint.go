@@ -561,7 +561,7 @@ func (e *encoder) defineClipPath(path gfxgo.Path, rule gfxgo.FillRule, totalMat 
 
 // defineSoftMask 在defs中去重写出SVG 2软蒙版定义，支持maskUnits、Backdrop、Transfer与安全局部光栅回退
 // 入参: mask 软蒙版配置, layerMat 图层设备矩阵, clipBounds 可选图层设备裁剪包围盒
-// 返回: string 定义ID, bool 是否应隐藏整层(空蒙版或越界不可见), error 导出或取消错误
+// 返回: string 定义ID, bool 是否应隐藏整层（空蒙版或越界不可见）, error 导出或取消错误
 func (e *encoder) defineSoftMask(mask *gfxgo.SoftMask, layerMat gfxgo.Matrix, clipBounds gfxgo.Rect) (string, bool, error) {
 	if err := e.ctx.Err(); err != nil {
 		return "", false, err

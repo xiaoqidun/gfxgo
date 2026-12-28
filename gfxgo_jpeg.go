@@ -3159,7 +3159,7 @@ func (e *JPEGStreamEncoder) mergeJPEGStreamGrayChunksTokens(chunks []jpegStreamW
 	e.prevY = prevY
 }
 
-// encodeStreamRGBAMCUSlice 编码条带内完整或末尾残余的4:2:0彩色MCU行，支持多核并发色空间转换、FDCT与量化
+// encodeStreamRGBAMCUSlice 编码条带内完整或末尾残余的4:2:0彩色MCU行，支持多核并发色彩空间转换、FDCT与量化
 // 入参: ctx 取消Context, pix 像素起点, stride 行跨度, sliceH 本段高度, premul 是否预乘
 // 返回: error 编码或取消错误
 func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []byte, stride, sliceH int, premul bool) error {

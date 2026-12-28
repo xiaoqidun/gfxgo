@@ -423,7 +423,7 @@ type preparedRenderFrame struct {
 	bgEncoded       Color
 }
 
-// paintSpanEval 保存Span级预计算的着色器仿射步进、缩放尺度、底纹周期步长与预乘纯色状态，避免逐像素重复求值与解预乘
+// paintSpanEval 保存Span级预计算的着色器仿射步进、缩放尺度、底纹周期步长与预乘纯色状态，避免逐像素重复求值与反预乘
 type paintSpanEval struct {
 	kind        PaintKind
 	paint       Paint

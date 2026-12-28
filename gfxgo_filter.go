@@ -102,7 +102,7 @@ type filterScratch struct {
 	edtF   []float64
 }
 
-// init 预计算ColorMatrixFilter解预乘所需的256级Alpha倒数查找表
+// init 预计算ColorMatrixFilter反预乘所需的256级Alpha倒数查找表
 func init() {
 	for i := 1; i < 256; i++ {
 		filterInvAlphaLUT[i] = 1.0 / float64(i)

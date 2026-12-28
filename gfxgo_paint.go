@@ -1324,7 +1324,7 @@ func (b *meshBVH) sampleNodeWithTri(index, first, end int, x, y float64) (*meshT
 	return b.sampleNodeWithTri(index+1, first, mid, x, y)
 }
 
-// step 推进一像素并在未遮挡三角形内部以纯加法线性增量求值颜色，离开内部时平滑回落BVH查询
+// step 推进一像素并在未遮挡三角形内部以纯加法线性增量求值颜色，离开内部时平滑回退至BVH查询
 // 入参: x 当前局部X, y 当前局部Y
 // 返回: Color 采样颜色, bool 是否命中
 func (c *meshSpanCursor) step(x, y float64) (Color, bool) {

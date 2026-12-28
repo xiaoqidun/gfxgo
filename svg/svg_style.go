@@ -553,7 +553,7 @@ func stripImportantSuffix(v string) (string, bool) {
 	return strings.TrimSpace(v[:j-1]), true
 }
 
-// parseStyleDecls 剥离注释并以词法感知方式解析CSS声明块，分别收集普通声明与!important高优声明
+// parseStyleDecls 剥离注释并以词法感知方式解析CSS声明块，分别收集普通声明与!important高优先级声明
 // 入参: raw CSS声明块文本
 // 返回: map[string]string 普通声明映射, map[string]string !important声明映射
 func parseStyleDecls(raw string) (map[string]string, map[string]string) {
@@ -861,7 +861,7 @@ func skipAtRule(s string, pos int) int {
 	return n
 }
 
-// parseCSSSelector 解析单个支持后代组合的CSS选择器并计算特异性权重，拒绝空#、空.、多冲突ID及不支持组合子
+// parseCSSSelector 解析单个支持后代组合的CSS选择器并计算特异性权重，拒绝空#、空.、多冲突ID及不支持的组合子
 // 入参: raw 单个选择器文本
 // 返回: cssSelector 选择器结构, bool 是否合法
 func parseCSSSelector(raw string) (cssSelector, bool) {
