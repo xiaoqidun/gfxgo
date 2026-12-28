@@ -321,7 +321,7 @@ func computePathBounds(d *pathData) Rect {
 			if !hasBounds {
 				r, hasBounds = sub, true
 			} else {
-				r = r.Union(sub)
+				r = r.UnionPoint(sub.Min).UnionPoint(sub.Max)
 			}
 			cur = p2
 		case VerbCubic:
@@ -332,7 +332,7 @@ func computePathBounds(d *pathData) Rect {
 			if !hasBounds {
 				r, hasBounds = sub, true
 			} else {
-				r = r.Union(sub)
+				r = r.UnionPoint(sub.Min).UnionPoint(sub.Max)
 			}
 			cur = p3
 		case VerbConic:
@@ -345,7 +345,7 @@ func computePathBounds(d *pathData) Rect {
 			if !hasBounds {
 				r, hasBounds = sub, true
 			} else {
-				r = r.Union(sub)
+				r = r.UnionPoint(sub.Min).UnionPoint(sub.Max)
 			}
 			cur = p2
 		case VerbClose:
@@ -750,12 +750,6 @@ func emitTrimmedOpenSubpath(b *PathBuilder, segs []trimSeg, headLen, tailLen flo
 	}
 }
 
-// hasCurves 返回路径是否包含二次、三次或有理二次曲线段
-// 返回: bool 是否含曲线段
-func (p Path) hasCurves() bool {
-	return p.data != nil && p.data.hasCurves
-}
-
 // ID 返回路径稳定资源标识，空路径返回0
 // 返回: uint64 唯一标识
 func (p Path) ID() uint64 {
@@ -825,26 +819,46 @@ func (p Path) Segments() iter.Seq[Segment] {
 	}
 }
 
-// Transform 返回经仿射或透视矩阵变换后的新不可变路径
+// Transform 返回经仿射或透视矩阵变换后的新不可变路径，零值矩阵按单位矩阵处理
 // 入参: m 变换矩阵
 // 返回: Path 变换后的路径
 func (p Path) Transform(m Matrix) Path {
 	if p.Empty() || m.IsIdentity() || m.IsZero() {
 		return p
 	}
+	if !m.Finite() {
+		return Path{}
+	}
 	if !m.IsAffine() {
-		p = p.Flatten(DefaultTolerance / max(m.MaxScale(), 1))
+		b := p.Bounds()
+		minW := math.Abs(m[6]*b.Min.X + m[7]*b.Min.Y + m[8])
+		minW = min(minW, math.Abs(m[6]*b.Max.X+m[7]*b.Min.Y+m[8]))
+		minW = min(minW, math.Abs(m[6]*b.Max.X+m[7]*b.Max.Y+m[8]))
+		minW = min(minW, math.Abs(m[6]*b.Min.X+m[7]*b.Max.Y+m[8]))
+		effScale := max(m.MaxScale()/max(minW, 1e-4), 1)
+		if effScale-effScale != 0 {
+			effScale = 1
+		}
+		p = p.Flatten(DefaultTolerance / effScale)
 	}
 	d := p.data
 	pts := make([]Point, len(d.points))
 	if m.IsAffine() {
 		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
 		for i, pt := range d.points {
-			pts[i] = Point{X: m0*pt.X + m1*pt.Y + m2, Y: m3*pt.X + m4*pt.Y + m5}
+			tp := Point{X: m0*pt.X + m1*pt.Y + m2, Y: m3*pt.X + m4*pt.Y + m5}
+			if !tp.Finite() {
+				return Path{}
+			}
+			pts[i] = tp
 		}
 	} else {
 		for i, pt := range d.points {
-			pts[i] = m.TransformPoint(pt)
+			tp := m.TransformPoint(pt)
+			if !tp.Finite() {
+				return Path{}
+			}
+			pts[i] = tp
 		}
 	}
 	verbs := make([]Verb, len(d.verbs))
@@ -863,7 +877,7 @@ func (p Path) Transform(m Matrix) Path {
 // 入参: tol 弦高容差
 // 返回: Path 折线路径
 func (p Path) Flatten(tol float64) Path {
-	if p.Empty() {
+	if p.Empty() || !p.hasCurves() {
 		return p
 	}
 	if tol <= 0 {
@@ -1084,9 +1098,14 @@ func (p Path) ConvexPolygon() ([]Point, bool) {
 // 入参: pt 查询点, rule 填充规则
 // 返回: bool 是否在路径内部
 func (p Path) Contains(pt Point, rule FillRule) bool {
-	if p.Empty() || !p.Bounds().Contains(pt) {
+	if p.Empty() {
 		return false
 	}
+	b := p.Bounds()
+	if !b.Contains(pt) {
+		return false
+	}
+	tol := min(DefaultTolerance, max(max(b.Width(), b.Height())*1e-4, 1e-9))
 	winding := 0
 	var cur, start Point
 	hasOpen := false
@@ -1111,28 +1130,28 @@ func (p Path) Contains(pt Point, rule FillRule) bool {
 			cur, start, hasOpen = seg.P0, seg.P0, true
 		case VerbLine:
 			addEdge(cur, seg.P0)
-			cur = seg.P0
+			cur, hasOpen = seg.P0, true
 		case VerbQuad:
 			prev := cur
-			FlattenQuad(cur, seg.P0, seg.P1, DefaultTolerance, func(next Point) {
+			FlattenQuad(cur, seg.P0, seg.P1, tol, func(next Point) {
 				addEdge(prev, next)
 				prev = next
 			})
-			cur = seg.P1
+			cur, hasOpen = seg.P1, true
 		case VerbCubic:
 			prev := cur
-			FlattenCubic(cur, seg.P0, seg.P1, seg.P2, DefaultTolerance, func(next Point) {
+			FlattenCubic(cur, seg.P0, seg.P1, seg.P2, tol, func(next Point) {
 				addEdge(prev, next)
 				prev = next
 			})
-			cur = seg.P2
+			cur, hasOpen = seg.P2, true
 		case VerbConic:
 			prev := cur
-			FlattenConic(cur, seg.P0, seg.P1, seg.Weight, DefaultTolerance, func(next Point) {
+			FlattenConic(cur, seg.P0, seg.P1, seg.Weight, tol, func(next Point) {
 				addEdge(prev, next)
 				prev = next
 			})
-			cur = seg.P1
+			cur, hasOpen = seg.P1, true
 		case VerbClose:
 			if hasOpen && cur != start {
 				addEdge(cur, start)
@@ -1159,13 +1178,17 @@ func (p Path) ToSVG(precision int) string {
 	if precision <= 0 {
 		precision = 3
 	}
-	curves := p.ToCurves(math.Pow(10, -float64(precision)) * 0.5)
+	curves := p.ToCurves(math.Pow(10, -float64(min(precision, 15))) * 0.5)
 	d := curves.data
 	var sb strings.Builder
 	sb.Grow(len(d.verbs) * 14)
 	var numBuf [64]byte
+	zeroEps := 1e-12
+	if precision > 12 {
+		zeroEps = 0
+	}
 	writeNum := func(v float64) {
-		if math.Abs(v) < 1e-12 || v-v != 0 {
+		if v-v != 0 || (zeroEps > 0 && math.Abs(v) < zeroEps) || v == 0 {
 			sb.WriteByte('0')
 			return
 		}
@@ -1231,6 +1254,12 @@ func (p Path) ToSVG(precision int) string {
 		}
 	}
 	return sb.String()
+}
+
+// hasCurves 返回路径是否包含二次、三次或有理二次曲线段
+// 返回: bool 是否含曲线段
+func (p Path) hasCurves() bool {
+	return p.data != nil && p.data.hasCurves
 }
 
 // linearContours 提取纯直线闭合子路径顶点序列，含曲线或开放非闭合子路径时返回false

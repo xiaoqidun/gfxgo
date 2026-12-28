@@ -222,26 +222,61 @@ func parsePaintValue(raw string, currentColor gfxgo.Color) (string, gfxgo.Color,
 	return "", col, ok, false
 }
 
-// extractURLRef 从字符串开头提取url(#id)引用并返回剩余文本
+// extractURLRef 从字符串开头提取带#前缀的url(#id)引用并返回剩余文本，跳过引号内的右括号
 // 入参: s 源字符串
-// 返回: string 引用标识, string 剩余字符串, bool 是否匹配url引用
+// 返回: string 引用标识, string 剩余字符串, bool 是否匹配有效局部url引用
 func extractURLRef(s string) (string, string, bool) {
-	if len(s) < 5 || !strings.EqualFold(s[:4], "url(") {
+	if len(s) < 6 || !strings.EqualFold(s[:4], "url(") {
 		return "", s, false
 	}
-	end := strings.IndexByte(s, ')')
-	if end < 0 {
+	i := 4
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	if i >= len(s) {
 		return "", s, false
 	}
-	inner := strings.TrimSpace(s[4:end])
-	if len(inner) >= 2 && ((inner[0] == '\'' && inner[len(inner)-1] == '\'') || (inner[0] == '"' && inner[len(inner)-1] == '"')) {
-		inner = strings.TrimSpace(inner[1 : len(inner)-1])
+	var inner string
+	if s[i] == '\'' || s[i] == '"' {
+		q := s[i]
+		i++
+		start := i
+		closed := false
+		for i < len(s) {
+			if s[i] == '\\' && i+1 < len(s) {
+				i += 2
+				continue
+			}
+			if s[i] == q {
+				inner = strings.TrimSpace(s[start:i])
+				i++
+				closed = true
+				break
+			}
+			i++
+		}
+		if !closed {
+			return "", s, false
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i >= len(s) || s[i] != ')' {
+			return "", s, false
+		}
+	} else {
+		end := strings.IndexByte(s[i:], ')')
+		if end < 0 {
+			return "", s, false
+		}
+		inner = strings.TrimSpace(s[i : i+end])
+		i += end
 	}
-	inner = strings.TrimPrefix(inner, "#")
-	if inner == "" {
-		return "", s[end+1:], false
+	rest := s[i+1:]
+	if !strings.HasPrefix(inner, "#") || len(inner) < 2 {
+		return "", rest, false
 	}
-	return inner, s[end+1:], true
+	return inner[1:], rest, true
 }
 
 // parseColor 解析CSS Color 4颜色文本（Hex、rgb/rgba、hsl/hsla、命名色、currentColor、transparent）
@@ -481,42 +516,52 @@ func hslToRGB(h, s, l float64) (float64, float64, float64) {
 	return r1 + m, g1 + m, b1 + m
 }
 
+// parseBlendModeChecked 将W3C CSS mix-blend-mode名称映射为gfxgo.BlendMode并指示是否合法
+// 入参: name 混合模式名称
+// 返回: gfxgo.BlendMode 混合模式, bool 是否合法
+func parseBlendModeChecked(name string) (gfxgo.BlendMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "normal":
+		return gfxgo.BlendNormal, true
+	case "multiply":
+		return gfxgo.BlendMultiply, true
+	case "screen":
+		return gfxgo.BlendScreen, true
+	case "overlay":
+		return gfxgo.BlendOverlay, true
+	case "darken":
+		return gfxgo.BlendDarken, true
+	case "lighten":
+		return gfxgo.BlendLighten, true
+	case "color-dodge":
+		return gfxgo.BlendColorDodge, true
+	case "color-burn":
+		return gfxgo.BlendColorBurn, true
+	case "hard-light":
+		return gfxgo.BlendHardLight, true
+	case "soft-light":
+		return gfxgo.BlendSoftLight, true
+	case "difference":
+		return gfxgo.BlendDifference, true
+	case "exclusion":
+		return gfxgo.BlendExclusion, true
+	case "hue":
+		return gfxgo.BlendHue, true
+	case "saturation":
+		return gfxgo.BlendSaturation, true
+	case "color":
+		return gfxgo.BlendColor, true
+	case "luminosity":
+		return gfxgo.BlendLuminosity, true
+	default:
+		return gfxgo.BlendNormal, false
+	}
+}
+
 // parseBlendMode 将W3C CSS mix-blend-mode名称映射为gfxgo.BlendMode
 // 入参: name 混合模式名称
 // 返回: gfxgo.BlendMode 混合模式
 func parseBlendMode(name string) gfxgo.BlendMode {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "multiply":
-		return gfxgo.BlendMultiply
-	case "screen":
-		return gfxgo.BlendScreen
-	case "overlay":
-		return gfxgo.BlendOverlay
-	case "darken":
-		return gfxgo.BlendDarken
-	case "lighten":
-		return gfxgo.BlendLighten
-	case "color-dodge":
-		return gfxgo.BlendColorDodge
-	case "color-burn":
-		return gfxgo.BlendColorBurn
-	case "hard-light":
-		return gfxgo.BlendHardLight
-	case "soft-light":
-		return gfxgo.BlendSoftLight
-	case "difference":
-		return gfxgo.BlendDifference
-	case "exclusion":
-		return gfxgo.BlendExclusion
-	case "hue":
-		return gfxgo.BlendHue
-	case "saturation":
-		return gfxgo.BlendSaturation
-	case "color":
-		return gfxgo.BlendColor
-	case "luminosity":
-		return gfxgo.BlendLuminosity
-	default:
-		return gfxgo.BlendNormal
-	}
+	m, _ := parseBlendModeChecked(name)
+	return m
 }

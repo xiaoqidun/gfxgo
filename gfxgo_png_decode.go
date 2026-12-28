@@ -26,7 +26,7 @@ import (
 	"sync"
 )
 
-// RFC 2083 PNG色彩类型、行解码池、ICC上限与传递曲线类型常量
+// RFC 2083 PNG色彩类型、行解码池与传递曲线类型常量
 const (
 	pngDecColorGray      = 0
 	pngDecColorRGB       = 2
@@ -34,7 +34,6 @@ const (
 	pngDecColorGrayAlpha = 4
 	pngDecColorRGBA      = 6
 	pngDecRowBufMaxCap   = 512 << 10
-	pngMaxICCPBytes      = 4 << 20
 	pngCurveIdentity     = 0
 	pngCurveSRGB         = 1
 	pngCurveGamma        = 2
@@ -104,7 +103,6 @@ type pngDecHeader struct {
 	trnsAlpha  [256]byte
 	trnsAlphaN int
 	hasSRGB    bool
-	srgbIntent byte
 	hasGAMA    bool
 	gammaRaw   uint32
 	hasCHRM    bool
@@ -593,7 +591,7 @@ func parsePNGChunks(data []byte, hdr *pngDecHeader) error {
 	seenIEND := false
 	for pos+12 <= len(data) {
 		uLen := binary.BigEndian.Uint32(data[pos:])
-		if uLen > 0x7FFFFFFF || int(uLen) > len(data)-pos-12 {
+		if uint64(uLen) > uint64(len(data)-pos-12) {
 			return errPNGCorrupt
 		}
 		chunkLen := int(uLen)
@@ -616,7 +614,7 @@ func parsePNGChunks(data []byte, hdr *pngDecHeader) error {
 			comp := data[dataStart+10]
 			flt := data[dataStart+11]
 			inter := data[dataStart+12]
-			if uw == 0 || uw > 0x7FFFFFFF || uh == 0 || uh > 0x7FFFFFFF || comp != 0 || flt != 0 || inter > 1 || !validPNGDepthColor(ct, bd) {
+			if uw == 0 || uh == 0 || uint64(uw) > uint64(math.MaxInt) || uint64(uh) > uint64(math.MaxInt) || comp != 0 || flt != 0 || inter > 1 || !validPNGDepthColor(ct, bd) {
 				return errPNGCorrupt
 			}
 			hdr.width = int(uw)
@@ -685,7 +683,6 @@ func parsePNGChunks(data []byte, hdr *pngDecHeader) error {
 		case "sRGB":
 			if !seenIDAT && !hdr.hasPLTE && !hdr.hasSRGB && chunkLen == 1 && data[dataStart] <= 3 && crc32.ChecksumIEEE(data[typStart:dataEnd]) == wantCRC {
 				hdr.hasSRGB = true
-				hdr.srgbIntent = data[dataStart]
 			}
 		case "gAMA":
 			if !seenIDAT && !hdr.hasPLTE && !hdr.hasGAMA && chunkLen == 4 && crc32.ChecksumIEEE(data[typStart:dataEnd]) == wantCRC {
@@ -862,52 +859,20 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 	do := startX * 4
 	switch ct {
 	case pngDecColorRGBA:
-		if bd == 8 {
-			if stepX == 1 {
-				return simdPremulNRGBA8Row(dstRow[do:], srcRow, w), nil
-			}
-			allOpaque := true
-			so := 0
-			for range w {
-				r, g, b, a := srcRow[so], srcRow[so+1], srcRow[so+2], srcRow[so+3]
-				so += 4
-				if a == 255 {
-					dstRow[do] = r
-					dstRow[do+1] = g
-					dstRow[do+2] = b
-					dstRow[do+3] = 255
-				} else if a == 0 {
-					allOpaque = false
-					dstRow[do] = 0
-					dstRow[do+1] = 0
-					dstRow[do+2] = 0
-					dstRow[do+3] = 0
-				} else {
-					allOpaque = false
-					a32 := uint32(a)
-					dstRow[do] = uint8(div255(uint32(r) * a32))
-					dstRow[do+1] = uint8(div255(uint32(g) * a32))
-					dstRow[do+2] = uint8(div255(uint32(b) * a32))
-					dstRow[do+3] = a
-				}
-				do += stepB
-			}
-			return allOpaque, nil
+		if stepX == 1 {
+			return simdPremulNRGBA8Row(dstRow[do:], srcRow, w), nil
 		}
 		allOpaque := true
 		so := 0
 		for range w {
-			r16 := uint32(binary.BigEndian.Uint16(srcRow[so:]))
-			g16 := uint32(binary.BigEndian.Uint16(srcRow[so+2:]))
-			b16 := uint32(binary.BigEndian.Uint16(srcRow[so+4:]))
-			a16 := uint32(binary.BigEndian.Uint16(srcRow[so+6:]))
-			so += 8
-			if a16 == 0xFFFF {
-				dstRow[do] = byte((r16*255 + 32768) / 65535)
-				dstRow[do+1] = byte((g16*255 + 32768) / 65535)
-				dstRow[do+2] = byte((b16*255 + 32768) / 65535)
+			r, g, b, a := srcRow[so], srcRow[so+1], srcRow[so+2], srcRow[so+3]
+			so += 4
+			if a == 255 {
+				dstRow[do] = r
+				dstRow[do+1] = g
+				dstRow[do+2] = b
 				dstRow[do+3] = 255
-			} else if a16 == 0 {
+			} else if a == 0 {
 				allOpaque = false
 				dstRow[do] = 0
 				dstRow[do+1] = 0
@@ -915,73 +880,47 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 				dstRow[do+3] = 0
 			} else {
 				allOpaque = false
-				pr := (r16*a16 + 32767) / 65535
-				pg := (g16*a16 + 32767) / 65535
-				pb := (b16*a16 + 32767) / 65535
-				dstRow[do] = byte((pr*255 + 32768) / 65535)
-				dstRow[do+1] = byte((pg*255 + 32768) / 65535)
-				dstRow[do+2] = byte((pb*255 + 32768) / 65535)
-				dstRow[do+3] = byte((a16*255 + 32768) / 65535)
+				a32 := uint32(a)
+				dstRow[do] = uint8(div255(uint32(r) * a32))
+				dstRow[do+1] = uint8(div255(uint32(g) * a32))
+				dstRow[do+2] = uint8(div255(uint32(b) * a32))
+				dstRow[do+3] = a
 			}
 			do += stepB
 		}
 		return allOpaque, nil
 	case pngDecColorRGB:
-		if bd == 8 {
-			if !hdr.hasTRNS {
-				if stepX == 1 {
-					simdUnpackRGB24ToRGBA8(dstRow[do:], srcRow, w)
-					return true, nil
-				}
-				so := 0
-				for range w {
-					dstRow[do] = srcRow[so]
-					dstRow[do+1] = srcRow[so+1]
-					dstRow[do+2] = srcRow[so+2]
-					dstRow[do+3] = 255
-					so += 3
-					do += stepB
-				}
+		if !hdr.hasTRNS {
+			if stepX == 1 {
+				simdUnpackRGB24ToRGBA8(dstRow[do:], srcRow, w)
 				return true, nil
 			}
-			allOpaque := true
 			so := 0
 			for range w {
-				r, g, b := srcRow[so], srcRow[so+1], srcRow[so+2]
+				dstRow[do] = srcRow[so]
+				dstRow[do+1] = srcRow[so+1]
+				dstRow[do+2] = srcRow[so+2]
+				dstRow[do+3] = 255
 				so += 3
-				if uint16(r) == hdr.trnsR && uint16(g) == hdr.trnsG && uint16(b) == hdr.trnsB {
-					allOpaque = false
-					dstRow[do] = 0
-					dstRow[do+1] = 0
-					dstRow[do+2] = 0
-					dstRow[do+3] = 0
-				} else {
-					dstRow[do] = r
-					dstRow[do+1] = g
-					dstRow[do+2] = b
-					dstRow[do+3] = 255
-				}
 				do += stepB
 			}
-			return allOpaque, nil
+			return true, nil
 		}
 		allOpaque := true
 		so := 0
 		for range w {
-			r16 := binary.BigEndian.Uint16(srcRow[so:])
-			g16 := binary.BigEndian.Uint16(srcRow[so+2:])
-			b16 := binary.BigEndian.Uint16(srcRow[so+4:])
-			so += 6
-			if hdr.hasTRNS && r16 == hdr.trnsR && g16 == hdr.trnsG && b16 == hdr.trnsB {
+			r, g, b := srcRow[so], srcRow[so+1], srcRow[so+2]
+			so += 3
+			if uint16(r) == hdr.trnsR && uint16(g) == hdr.trnsG && uint16(b) == hdr.trnsB {
 				allOpaque = false
 				dstRow[do] = 0
 				dstRow[do+1] = 0
 				dstRow[do+2] = 0
 				dstRow[do+3] = 0
 			} else {
-				dstRow[do] = byte((uint32(r16)*255 + 32768) / 65535)
-				dstRow[do+1] = byte((uint32(g16)*255 + 32768) / 65535)
-				dstRow[do+2] = byte((uint32(b16)*255 + 32768) / 65535)
+				dstRow[do] = r
+				dstRow[do+1] = g
+				dstRow[do+2] = b
 				dstRow[do+3] = 255
 			}
 			do += stepB
@@ -1055,20 +994,6 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 				}
 				do += stepB
 			}
-		case 16:
-			so := 0
-			for range w {
-				v16 := binary.BigEndian.Uint16(srcRow[so:])
-				so += 2
-				if hdr.hasTRNS && v16 == hdr.trnsGray {
-					allOpaque = false
-					binary.LittleEndian.PutUint32(dstRow[do:], 0)
-				} else {
-					v := (uint32(v16)*255 + 32768) / 65535
-					binary.LittleEndian.PutUint32(dstRow[do:], v|v<<8|v<<16|0xFF000000)
-				}
-				do += stepB
-			}
 		case 4:
 			for x := range w {
 				b := srcRow[x>>1]
@@ -1118,25 +1043,6 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 		allOpaque := true
 		so := 0
 		for range w {
-			if bd == 16 {
-				g16 := uint32(binary.BigEndian.Uint16(srcRow[so:]))
-				a16 := uint32(binary.BigEndian.Uint16(srcRow[so+2:]))
-				so += 4
-				if a16 == 0xFFFF {
-					v := byte((g16*255 + 32768) / 65535)
-					dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = v, v, v, 255
-				} else if a16 == 0 {
-					allOpaque = false
-					binary.LittleEndian.PutUint32(dstRow[do:], 0)
-				} else {
-					allOpaque = false
-					pg := (g16*a16 + 32767) / 65535
-					v := byte((pg*255 + 32768) / 65535)
-					dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = v, v, v, byte((a16*255+32768)/65535)
-				}
-				do += stepB
-				continue
-			}
 			g, a := srcRow[so], srcRow[so+1]
 			so += 2
 			if a == 255 {
@@ -1551,7 +1457,7 @@ func resolvePNGColorSpace(hdr *pngDecHeader) ColorSpace {
 	return SRGB()
 }
 
-// decompressPNGICCP 使用自研ZlibReader解压iCCP载荷并受4MiB安全上限保护
+// decompressPNGICCP 使用自研ZlibReader解压iCCP载荷
 // 入参: zdata zlib压缩ICC字节切片
 // 返回: []byte 解压后的ICC字节, bool 是否成功
 func decompressPNGICCP(zdata []byte) ([]byte, bool) {
@@ -1560,8 +1466,8 @@ func decompressPNGICCP(zdata []byte) ([]byte, bool) {
 		return nil, false
 	}
 	defer ReleaseZlibReader(zr)
-	out, err := io.ReadAll(io.LimitReader(zr, pngMaxICCPBytes+1))
-	if err != nil || len(out) < 132 || len(out) > pngMaxICCPBytes {
+	out, err := io.ReadAll(zr)
+	if err != nil || len(out) < 132 {
 		return nil, false
 	}
 	return out, true

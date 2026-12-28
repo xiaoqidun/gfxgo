@@ -36,11 +36,18 @@ type cssSelector struct {
 	spec  int
 }
 
-// cssRule 表示解析后的单条CSS样式规则
+// cssRule 表示解析后的单条CSS样式规则（含常规与!important声明）
 type cssRule struct {
 	selectors []cssSelector
 	decls     map[string]string
+	important map[string]string
 	order     int
+}
+
+// transformToken 表示transform函数参数词法扫描出的数值与可选单位片段
+type transformToken struct {
+	num  string
+	unit string
 }
 
 // cssIndexedSelector 保存规则索引下标与对应选择器，供分桶O(1)匹配查表
@@ -57,7 +64,55 @@ type cssRuleIndex struct {
 	universal []cssIndexedSelector
 }
 
-// parseLength 解析带SVG物理或相对单位的长度数值并转换为逻辑像素
+// parseLengthScale 返回SVG长度单位的像素换算系数（大小写不敏感）
+// 入参: unit 单位文本, ref 百分比参考尺寸, fontSize em/ex参考字号, dpi 每英寸像素数
+// 返回: float64 换算系数, bool 是否为已知有效单位
+func parseLengthScale(unit string, ref, fontSize, dpi float64) (float64, bool) {
+	if unit == "" {
+		return 1.0, true
+	}
+	if dpi <= 0 {
+		dpi = 96
+	}
+	if fontSize <= 0 {
+		fontSize = 16
+	}
+	if unit == "%" {
+		return ref / 100.0, true
+	}
+	if len(unit) != 2 {
+		return 0, false
+	}
+	u0, u1 := unit[0], unit[1]
+	if u0 >= 'A' && u0 <= 'Z' {
+		u0 += 'a' - 'A'
+	}
+	if u1 >= 'A' && u1 <= 'Z' {
+		u1 += 'a' - 'A'
+	}
+	switch [2]byte{u0, u1} {
+	case [2]byte{'p', 'x'}:
+		return 1.0, true
+	case [2]byte{'p', 't'}:
+		return dpi / 72.0, true
+	case [2]byte{'p', 'c'}:
+		return dpi / 6.0, true
+	case [2]byte{'i', 'n'}:
+		return dpi, true
+	case [2]byte{'c', 'm'}:
+		return dpi / 2.54, true
+	case [2]byte{'m', 'm'}:
+		return dpi / 25.4, true
+	case [2]byte{'e', 'm'}:
+		return fontSize, true
+	case [2]byte{'e', 'x'}:
+		return fontSize * 0.5, true
+	default:
+		return 0, false
+	}
+}
+
+// parseLength 解析带SVG物理或相对单位的长度数值并转换为逻辑像素（单位大小写不敏感）
 // 入参: raw 长度文本, ref 百分比参考尺寸, fontSize em/ex字号参考值, dpi 每英寸像素数
 // 返回: float64 换算后长度, bool 是否解析成功
 func parseLength(raw string, ref, fontSize, dpi float64) (float64, bool) {
@@ -73,40 +128,15 @@ func parseLength(raw string, ref, fontSize, dpi float64) (float64, bool) {
 		}
 		return v, true
 	}
-	if dpi <= 0 {
-		dpi = 96
-	}
-	if fontSize <= 0 {
-		fontSize = 16
-	}
 	scale := 1.0
-	switch {
-	case strings.HasSuffix(s, "%"):
-		s = strings.TrimSuffix(s, "%")
-		scale = ref / 100.0
-	case strings.HasSuffix(s, "px"):
-		s = strings.TrimSuffix(s, "px")
-	case strings.HasSuffix(s, "pt"):
-		s = strings.TrimSuffix(s, "pt")
-		scale = dpi / 72.0
-	case strings.HasSuffix(s, "pc"):
-		s = strings.TrimSuffix(s, "pc")
-		scale = dpi / 6.0
-	case strings.HasSuffix(s, "in"):
-		s = strings.TrimSuffix(s, "in")
-		scale = dpi
-	case strings.HasSuffix(s, "cm"):
-		s = strings.TrimSuffix(s, "cm")
-		scale = dpi / 2.54
-	case strings.HasSuffix(s, "mm"):
-		s = strings.TrimSuffix(s, "mm")
-		scale = dpi / 25.4
-	case strings.HasSuffix(s, "em"):
-		s = strings.TrimSuffix(s, "em")
-		scale = fontSize
-	case strings.HasSuffix(s, "ex"):
-		s = strings.TrimSuffix(s, "ex")
-		scale = fontSize * 0.5
+	if last == '%' {
+		scale, _ = parseLengthScale("%", ref, fontSize, dpi)
+		s = s[:len(s)-1]
+	} else if len(s) >= 2 {
+		if sc, ok := parseLengthScale(s[len(s)-2:], ref, fontSize, dpi); ok {
+			scale = sc
+			s = s[:len(s)-2]
+		}
 	}
 	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
@@ -257,6 +287,121 @@ func computeViewBoxMatrix(vb, dst gfxgo.Rect, par string) gfxgo.Matrix {
 	return gfxgo.Translate(tx, ty).Mul(gfxgo.Scale(scale, scale))
 }
 
+// scanTransformTokens 按词法逐项扫描transform参数中的数值与可选单位，支持紧邻负号、小数点与单位后缀
+// 入参: dst 目标缓冲, raw 括号内参数串
+// 返回: []transformToken 词元切片, bool 是否全部合法
+func scanTransformTokens(dst []transformToken, raw string) ([]transformToken, bool) {
+	out := dst
+	n := len(raw)
+	i := 0
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == ',') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		if raw[i] == '+' || raw[i] == '-' {
+			i++
+		}
+		digits := false
+		for i < n && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+			digits = true
+		}
+		if i < n && raw[i] == '.' {
+			i++
+			for i < n && raw[i] >= '0' && raw[i] <= '9' {
+				i++
+				digits = true
+			}
+		}
+		if !digits {
+			return nil, false
+		}
+		if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+			expPos := i
+			i++
+			if i < n && (raw[i] == '+' || raw[i] == '-') {
+				i++
+			}
+			expDigits := false
+			for i < n && raw[i] >= '0' && raw[i] <= '9' {
+				i++
+				expDigits = true
+			}
+			if !expDigits {
+				i = expPos
+			}
+		}
+		numEnd := i
+		if i < n && raw[i] == '%' {
+			i++
+		} else {
+			for i < n && ((raw[i] >= 'a' && raw[i] <= 'z') || (raw[i] >= 'A' && raw[i] <= 'Z')) {
+				i++
+			}
+		}
+		out = append(out, transformToken{num: raw[start:numEnd], unit: raw[numEnd:i]})
+	}
+	return out, true
+}
+
+// parseTransformLength 解析transform长度词元并按可选单位换算为逻辑像素
+// 入参: tok 参数词元
+// 返回: float64 换算后长度, bool 是否合法
+func parseTransformLength(tok transformToken) (float64, bool) {
+	v, err := strconv.ParseFloat(tok.num, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	scale, ok := parseLengthScale(tok.unit, 0, 16, 96)
+	if !ok {
+		return 0, false
+	}
+	return v * scale, true
+}
+
+// parseTransformNumber 解析无单位transform浮点参数词元
+// 入参: tok 参数词元
+// 返回: float64 浮点数值, bool 是否合法
+func parseTransformNumber(tok transformToken) (float64, bool) {
+	if tok.unit != "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(tok.num, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+// parseTransformAngle 解析transform角度词元并换算为弧度（默认deg，支持deg/grad/rad/turn大小写不敏感）
+// 入参: tok 角度词元
+// 返回: float64 弧度值, bool 是否合法
+func parseTransformAngle(tok transformToken) (float64, bool) {
+	v, err := strconv.ParseFloat(tok.num, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	scale := math.Pi / 180.0
+	if tok.unit != "" {
+		switch {
+		case strings.EqualFold(tok.unit, "deg"):
+		case strings.EqualFold(tok.unit, "grad"):
+			scale = math.Pi / 200.0
+		case strings.EqualFold(tok.unit, "rad"):
+			scale = 1.0
+		case strings.EqualFold(tok.unit, "turn"):
+			scale = 2 * math.Pi
+		default:
+			return 0, false
+		}
+	}
+	return v * scale, true
+}
+
 // parseTransform 解析SVG与CSS transform属性中的全部变换函数并按序累乘
 // 入参: raw transform属性文本
 // 返回: gfxgo.Matrix 组合仿射矩阵
@@ -299,8 +444,32 @@ func parseTransform(raw string) gfxgo.Matrix {
 			}
 			continue
 		}
+		var tokBuf [6]transformToken
+		toks, ok := scanTransformTokens(tokBuf[:0], argStr)
+		if !ok || len(toks) == 0 {
+			continue
+		}
 		var argBuf [6]float64
-		args := parseNumbersInto(argBuf[:0], argStr)
+		args := argBuf[:0]
+		isTranslate := lowerName == "translate" || lowerName == "translatex" || lowerName == "translatey"
+		valid := true
+		for _, tok := range toks {
+			var v float64
+			var vok bool
+			if isTranslate {
+				v, vok = parseTransformLength(tok)
+			} else {
+				v, vok = parseTransformNumber(tok)
+			}
+			if !vok {
+				valid = false
+				break
+			}
+			args = append(args, v)
+		}
+		if !valid {
+			continue
+		}
 		switch lowerName {
 		case "matrix":
 			if len(args) == 6 {
@@ -339,43 +508,27 @@ func parseTransform(raw string) gfxgo.Matrix {
 	return m
 }
 
-// parseTransformAngleArgs 解析rotate/skew函数参数，首个参数支持deg/rad/grad/turn角度单位并转为弧度
+// parseTransformAngleArgs 按词法解析rotate/skew函数参数，首个参数支持角度单位并转为弧度，支持无空格紧邻负号与带单位坐标
 // 入参: raw 括号内参数文本
 // 返回: []float64 首元素为弧度的参数切片
 func parseTransformAngleArgs(raw string) []float64 {
-	fields := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
-	})
-	if len(fields) == 0 {
+	var tokBuf [4]transformToken
+	toks, ok := scanTransformTokens(tokBuf[:0], raw)
+	if !ok || len(toks) == 0 {
 		return nil
 	}
-	out := make([]float64, 0, len(fields))
-	for i, tok := range fields {
+	out := make([]float64, 0, len(toks))
+	for i, tok := range toks {
 		if i == 0 {
-			low := strings.ToLower(tok)
-			scale := math.Pi / 180.0
-			switch {
-			case strings.HasSuffix(low, "deg"):
-				low = strings.TrimSuffix(low, "deg")
-			case strings.HasSuffix(low, "grad"):
-				low = strings.TrimSuffix(low, "grad")
-				scale = math.Pi / 200.0
-			case strings.HasSuffix(low, "rad"):
-				low = strings.TrimSuffix(low, "rad")
-				scale = 1.0
-			case strings.HasSuffix(low, "turn"):
-				low = strings.TrimSuffix(low, "turn")
-				scale = 2 * math.Pi
-			}
-			v, err := strconv.ParseFloat(low, 64)
-			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			v, vok := parseTransformAngle(tok)
+			if !vok {
 				return nil
 			}
-			out = append(out, v*scale)
+			out = append(out, v)
 			continue
 		}
-		v, ok := parseLength(tok, 0, 16, 96)
-		if !ok {
+		v, vok := parseTransformLength(tok)
+		if !vok {
 			return out
 		}
 		out = append(out, v)
@@ -383,14 +536,33 @@ func parseTransformAngleArgs(raw string) []float64 {
 	return out
 }
 
-// parseInlineStyle 以引号与括号词法感知方式解析内联CSS style声明串，避免截断data URI或字符串内分号
-// 入参: raw style属性文本
-// 返回: map[string]string 小写属性映射
-func parseInlineStyle(raw string) map[string]string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
+// stripImportantSuffix 仅检查声明值末尾是否带有!important（支持!与important间空白），避免整串ToLower分配
+// 入参: v 已去首尾空白的声明值
+// 返回: string 去除!important后的值, bool 是否为!important声明
+func stripImportantSuffix(v string) (string, bool) {
+	if len(v) < 10 || !strings.EqualFold(v[len(v)-9:], "important") {
+		return v, false
 	}
-	out := make(map[string]string)
+	j := len(v) - 9
+	for j > 0 && (v[j-1] == ' ' || v[j-1] == '\t' || v[j-1] == '\n' || v[j-1] == '\r') {
+		j--
+	}
+	if j == 0 || v[j-1] != '!' {
+		return v, false
+	}
+	return strings.TrimSpace(v[:j-1]), true
+}
+
+// parseStyleDecls 剥离注释并以词法感知方式解析CSS声明块，分别收集普通声明与!important高优声明
+// 入参: raw CSS声明块文本
+// 返回: map[string]string 普通声明映射, map[string]string !important声明映射
+func parseStyleDecls(raw string) (map[string]string, map[string]string) {
+	raw = stripCSSComments(raw)
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var normal map[string]string
+	var important map[string]string
 	n := len(raw)
 	start := 0
 	var quote byte
@@ -433,13 +605,21 @@ func parseInlineStyle(raw string) map[string]string {
 			return
 		}
 		k := strings.ToLower(strings.TrimSpace(decl[:colon]))
-		v := strings.TrimSpace(decl[colon+1:])
-		if idx := strings.Index(strings.ToLower(v), "!important"); idx >= 0 {
-			v = strings.TrimSpace(v[:idx])
+		v, isImp := stripImportantSuffix(strings.TrimSpace(decl[colon+1:]))
+		if k == "" || v == "" {
+			return
 		}
-		if k != "" && v != "" {
-			out[k] = v
+		if isImp {
+			if important == nil {
+				important = make(map[string]string)
+			}
+			important[k] = v
+			return
 		}
+		if normal == nil {
+			normal = make(map[string]string)
+		}
+		normal[k] = v
 	}
 	for i := 0; i < n; i++ {
 		ch := raw[i]
@@ -472,10 +652,24 @@ func parseInlineStyle(raw string) map[string]string {
 	if start < n {
 		addDecl(raw[start:])
 	}
-	if len(out) == 0 {
-		return nil
+	return normal, important
+}
+
+// parseInlineStyle 以引号与括号词法感知方式解析内联CSS style声明串，剥离注释并按!important优先级合并
+// 入参: raw style属性文本
+// 返回: map[string]string 小写属性映射
+func parseInlineStyle(raw string) map[string]string {
+	normal, important := parseStyleDecls(raw)
+	if len(important) == 0 {
+		return normal
 	}
-	return out
+	if normal == nil {
+		return important
+	}
+	for k, v := range important {
+		normal[k] = v
+	}
+	return normal
 }
 
 // findCSSDelim 在跳过引号字符串与括号内容的前提下查找目标分隔字符位置
@@ -546,8 +740,8 @@ func parseCSSBlock(text string, startOrder int) []cssRule {
 		}
 		body := clean[i : i+closeIdx]
 		i += closeIdx + 1
-		decls := parseInlineStyle(body)
-		if len(decls) == 0 || selText == "" {
+		decls, imp := parseStyleDecls(body)
+		if (len(decls) == 0 && len(imp) == 0) || selText == "" {
 			continue
 		}
 		var sels []cssSelector
@@ -558,13 +752,13 @@ func parseCSSBlock(text string, startOrder int) []cssRule {
 		}
 		if len(sels) > 0 {
 			order++
-			rules = append(rules, cssRule{selectors: sels, decls: decls, order: order})
+			rules = append(rules, cssRule{selectors: sels, decls: decls, important: imp, order: order})
 		}
 	}
 	return rules
 }
 
-// stripCSSComments 移除CSS文本中的块注释
+// stripCSSComments 以引号字符串词法感知方式移除CSS文本中的块注释
 // 入参: s 原始CSS文本
 // 返回: string 去除注释后的文本
 func stripCSSComments(s string) string {
@@ -573,40 +767,93 @@ func stripCSSComments(s string) string {
 	}
 	var sb strings.Builder
 	sb.Grow(len(s))
-	for len(s) > 0 {
-		start := strings.Index(s, "/*")
-		if start < 0 {
-			sb.WriteString(s)
-			break
+	n := len(s)
+	last := 0
+	var quote byte
+	for i := 0; i < n; i++ {
+		ch := s[i]
+		if quote != 0 {
+			if ch == '\\' && i+1 < n {
+				i++
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			continue
 		}
-		sb.WriteString(s[:start])
-		end := strings.Index(s[start+2:], "*/")
-		if end < 0 {
-			break
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
 		}
-		s = s[start+2+end+2:]
+		if ch == '/' && i+1 < n && s[i+1] == '*' {
+			sb.WriteString(s[last:i])
+			end := strings.Index(s[i+2:], "*/")
+			if end < 0 {
+				return sb.String()
+			}
+			i += 2 + end + 1
+			last = i + 1
+		}
+	}
+	if last < n {
+		sb.WriteString(s[last:])
 	}
 	return sb.String()
 }
 
-// skipAtRule 跳过CSS中以@开头的规则或嵌套块
+// skipAtRule 以引号字符串与括号词法感知方式跳过CSS中以@开头的规则或嵌套块
 // 入参: s CSS文本, pos @起始偏移
 // 返回: int 跳过后的位置
 func skipAtRule(s string, pos int) int {
 	n := len(s)
-	depth := 0
+	braceDepth := 0
+	parenDepth := 0
+	var quote byte
 	for pos < n {
-		switch s[pos] {
+		ch := s[pos]
+		if quote != 0 {
+			if ch == '\\' && pos+1 < n {
+				pos += 2
+				continue
+			}
+			if ch == quote {
+				quote = 0
+			}
+			pos++
+			continue
+		}
+		if ch == '/' && pos+1 < n && s[pos+1] == '*' {
+			end := strings.Index(s[pos+2:], "*/")
+			if end < 0 {
+				return n
+			}
+			pos += 2 + end + 2
+			continue
+		}
+		switch ch {
+		case '\'', '"':
+			quote = ch
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
 		case ';':
-			if depth == 0 {
+			if braceDepth == 0 && parenDepth == 0 {
 				return pos + 1
 			}
 		case '{':
-			depth++
+			if parenDepth == 0 {
+				braceDepth++
+			}
 		case '}':
-			depth--
-			if depth <= 0 {
-				return pos + 1
+			if parenDepth == 0 {
+				braceDepth--
+				if braceDepth <= 0 {
+					return pos + 1
+				}
 			}
 		}
 		pos++
@@ -614,7 +861,7 @@ func skipAtRule(s string, pos int) int {
 	return n
 }
 
-// parseCSSSelector 解析单个支持后代组合的CSS选择器并计算特异性权重
+// parseCSSSelector 解析单个支持后代组合的CSS选择器并计算特异性权重，拒绝空#、空.、多冲突ID及不支持组合子
 // 入参: raw 单个选择器文本
 // 返回: cssSelector 选择器结构, bool 是否合法
 func parseCSSSelector(raw string) (cssSelector, bool) {
@@ -624,7 +871,7 @@ func parseCSSSelector(raw string) (cssSelector, bool) {
 	}
 	var sel cssSelector
 	for _, tok := range tokens {
-		if tok == ">" || tok == "+" || tok == "~" || strings.ContainsAny(tok, ":[") {
+		if strings.ContainsAny(tok, ">+~:[]") {
 			return cssSelector{}, false
 		}
 		var simp cssSimpleSelector
@@ -637,7 +884,14 @@ func parseCSSSelector(raw string) (cssSelector, bool) {
 				for i < len(tok) && tok[i] != '#' && tok[i] != '.' {
 					i++
 				}
-				simp.id = tok[start:i]
+				if i == start {
+					return cssSelector{}, false
+				}
+				id := tok[start:i]
+				if simp.id != "" && simp.id != id {
+					return cssSelector{}, false
+				}
+				simp.id = id
 				sel.spec += 10000
 			case '.':
 				i++
@@ -645,10 +899,11 @@ func parseCSSSelector(raw string) (cssSelector, bool) {
 				for i < len(tok) && tok[i] != '#' && tok[i] != '.' {
 					i++
 				}
-				if i > start {
-					simp.classes = append(simp.classes, tok[start:i])
-					sel.spec += 100
+				if i == start {
+					return cssSelector{}, false
 				}
+				simp.classes = append(simp.classes, tok[start:i])
+				sel.spec += 100
 			default:
 				start := i
 				for i < len(tok) && tok[i] != '#' && tok[i] != '.' {
@@ -656,6 +911,9 @@ func parseCSSSelector(raw string) (cssSelector, bool) {
 				}
 				tag := strings.ToLower(tok[start:i])
 				if tag != "*" {
+					if strings.ContainsRune(tag, '*') {
+						return cssSelector{}, false
+					}
 					simp.tag = tag
 					sel.spec++
 				}

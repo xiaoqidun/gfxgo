@@ -57,7 +57,7 @@ type GlyphRun struct {
 	Outline    GlyphOutlineFunc
 }
 
-// GlyphRunTarget 为可选扩展Target接口，支持原生消费GlyphRun指令
+// GlyphRunTarget 为可选扩展Target接口，支持原生消费GlyphRun指令，实现方必须将传入的run.Glyphs与paint内引用视为只读视图且禁止原地修改
 type GlyphRunTarget interface {
 	DrawGlyphRun(run GlyphRun, matrix Matrix, paint Paint) error
 }
@@ -584,6 +584,37 @@ func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
 	return bm
 }
 
+// lookupOrRasterize 查询或按需解析光栅化单个字形的Alpha8覆盖率位图
+// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调
+// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化（false表示超大字号需回退精确矢量路径）
+func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc) (*glyphBitmap, bool) {
+	return c.lookupOrRasterizeWithBuf(key, linMat, subXY, rule, tol, outline, nil)
+}
+
+// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
+// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
+// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
+func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
+	if bm, ok := c.get(key); ok {
+		return bm, true
+	}
+	if outline == nil {
+		return &glyphBitmap{}, true
+	}
+	p, ok := outline(key.gid)
+	if !ok || p.Empty() {
+		return c.put(key, &glyphBitmap{}), true
+	}
+	subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, subXY)
+	if !cacheable {
+		return nil, false
+	}
+	if !nonEmpty {
+		return c.put(key, &glyphBitmap{}), true
+	}
+	return c.put(key, rasterizeGlyphBitmap(p, subMat, pb, rule, tol, rawBuf)), true
+}
+
 // pushFront 将新节点插入分片LRU双向链表表头
 // 入参: n 缓存节点
 func (s *glyphCacheShard) pushFront(n *glyphCacheNode) {
@@ -619,35 +650,4 @@ func (s *glyphCacheShard) removeNode(n *glyphCacheNode) {
 func (s *glyphCacheShard) moveToFront(n *glyphCacheNode) {
 	s.removeNode(n)
 	s.pushFront(n)
-}
-
-// lookupOrRasterize 查询或按需解析光栅化单个字形的Alpha8覆盖率位图
-// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调
-// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化（false表示超大字号需回退精确矢量路径）
-func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc) (*glyphBitmap, bool) {
-	return c.lookupOrRasterizeWithBuf(key, linMat, subXY, rule, tol, outline, nil)
-}
-
-// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
-// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
-// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
-func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
-	if bm, ok := c.get(key); ok {
-		return bm, true
-	}
-	if outline == nil {
-		return &glyphBitmap{}, true
-	}
-	p, ok := outline(key.gid)
-	if !ok || p.Empty() {
-		return c.put(key, &glyphBitmap{}), true
-	}
-	subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, subXY)
-	if !cacheable {
-		return nil, false
-	}
-	if !nonEmpty {
-		return c.put(key, &glyphBitmap{}), true
-	}
-	return c.put(key, rasterizeGlyphBitmap(p, subMat, pb, rule, tol, rawBuf)), true
 }

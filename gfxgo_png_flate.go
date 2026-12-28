@@ -114,11 +114,11 @@ type pngFlateBitWriter struct {
 	err   error
 }
 
-// pngFlateLZSeq 描述8字节紧凑零拷贝LZ77序列并预存长度与距离符号索引
+// pngFlateLZSeq 描述8字节紧凑零拷贝LZ77序列并预存距离符号索引
 type pngFlateLZSeq struct {
 	litLen   uint16
 	matchLen uint8
-	lenSym   uint8
+	_        uint8
 	dist     uint16
 	distSym  uint8
 	_        uint8
@@ -1816,7 +1816,7 @@ func (w *FlateWriter) emitZeroRun(endPos int) {
 	for left >= pngFlateMinMatch {
 		ml := min(left, pngFlateMaxMatch)
 		lc := pngFlateLenSymTable[ml-3]
-		w.seqs = append(w.seqs, pngFlateLZSeq{litLen: uint16(w.pendingLit), matchLen: uint8(ml - 3), lenSym: lc, dist: 0, distSym: 0})
+		w.seqs = append(w.seqs, pngFlateLZSeq{litLen: uint16(w.pendingLit), matchLen: uint8(ml - 3), dist: 0, distSym: 0})
 		w.pendingLit = 0
 		w.litFreq[257+int(lc)]++
 		w.distFreq[0]++
@@ -1919,7 +1919,7 @@ func (w *FlateWriter) close() error {
 	return w.bw.flushAligned()
 }
 
-// compressFastSeg 执行Level 1..3 14-bit单表4字节绝对偏移哈希、零游程快路与自适应步长高速LZ77压缩
+// compressFastSeg 执行Level 1..3 15-bit单表4字节绝对偏移哈希、零游程快路与自适应步长高速LZ77压缩
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 	win := w.win[:bufEnd+8]
@@ -2001,7 +2001,7 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 				pendingLit += s - nextEmit
 			}
 			lc := pngFlateLenSymTable[zeroML-3]
-			seqs = append(seqs, pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(zeroML - 3), lenSym: lc, dist: 0, distSym: 0})
+			seqs = append(seqs, pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(zeroML - 3), dist: 0, distSym: 0})
 			pendingLit = 0
 			litFreq[257+int(lc)]++
 			distFreq[0]++
@@ -2043,7 +2043,7 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 		}
 		lc := pngFlateLenSymTable[ml-3]
 		dc := pngFlateDistCode(uint32(dist))
-		seqs = append(seqs, pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), lenSym: lc, dist: uint16(dist - 1), distSym: dc})
+		seqs = append(seqs, pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), dist: uint16(dist - 1), distSym: dc})
 		pendingLit = 0
 		litFreq[257+int(lc)]++
 		distFreq[dc]++
@@ -2136,7 +2136,7 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 				for remRun >= pngFlateMinMatch && pos <= limit {
 					ml := min(remRun, pngFlateMaxMatch)
 					lc := pngFlateLenSymTable[ml-3]
-					seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), lenSym: lc, dist: 0, distSym: 0}
+					seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), dist: 0, distSym: 0}
 					nSeq++
 					pendingLit = 0
 					litFreq[257+int(lc)]++
@@ -2384,7 +2384,7 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 			}
 			lc := pngFlateLenSymTable[ml-3]
 			dc := pngFlateDistCode(uint32(dist))
-			seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), lenSym: lc, dist: uint16(dist - 1), distSym: dc}
+			seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), dist: uint16(dist - 1), distSym: dc}
 			nSeq++
 			pendingLit = 0
 			litFreq[257+int(lc)]++
@@ -2540,7 +2540,7 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 					pendingLit += len(seg)
 				}
 				lc := pngFlateLenSymTable[ml-3]
-				seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), lenSym: lc, dist: 0, distSym: 0}
+				seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), dist: 0, distSym: 0}
 				nSeq++
 				pendingLit = 0
 				litFreq[257+int(lc)]++
@@ -2756,7 +2756,7 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 			}
 			lc := pngFlateLenSymTable[ml-3]
 			dc := pngFlateDistCode(uint32(dist))
-			seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), lenSym: lc, dist: uint16(dist - 1), distSym: dc}
+			seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), dist: uint16(dist - 1), distSym: dc}
 			nSeq++
 			pendingLit = 0
 			litFreq[257+int(lc)]++

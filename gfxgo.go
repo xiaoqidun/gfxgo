@@ -20,11 +20,15 @@ import (
 	"sync/atomic"
 )
 
-// 通用精度、默认细分容差与路径填充规则常量
+// 通用精度与默认细分容差常量
 const (
-	DefaultEpsilon            = 1e-9
-	DefaultTolerance          = 0.05
-	FillNonZero      FillRule = iota
+	DefaultEpsilon   = 1e-9
+	DefaultTolerance = 0.05
+)
+
+// 路径填充规则枚举
+const (
+	FillNonZero FillRule = iota
 	FillEvenOdd
 )
 

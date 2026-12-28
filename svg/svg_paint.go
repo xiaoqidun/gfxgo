@@ -21,6 +21,41 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
+// resolvePatternTileMetrics 计算底纹图元有效边界与平铺步距，返回ok=false表示无法原生SVG平铺需光栅回退
+// 入参: pat 底纹配置
+// 返回: gfxgo.Rect 图元有效边界, float64 X步距, float64 Y步距, bool 是否支持原生SVG平铺
+func resolvePatternTileMetrics(pat *gfxgo.PatternSpec) (gfxgo.Rect, float64, float64, bool) {
+	bounds := pat.Bounds
+	if bounds.Empty() && pat.Surface != nil {
+		bounds = gfxgo.RectXYWH(0, 0, float64(pat.Surface.Width), float64(pat.Surface.Height))
+	}
+	w := pat.XStep
+	if w <= 0 {
+		w = bounds.Width()
+	}
+	h := pat.YStep
+	if h <= 0 {
+		h = bounds.Height()
+	}
+	if w <= 0 || h <= 0 || bounds.Width() > w+1e-3 || bounds.Height() > h+1e-3 {
+		return gfxgo.Rect{}, 0, 0, false
+	}
+	return bounds, w, h, true
+}
+
+// isAxisAlignedMatrix 判断仿射矩阵是否保持轴对齐矩形仍为轴对齐矩形
+// 入参: m 变换矩阵
+// 返回: bool 是否保持轴对齐
+func isAxisAlignedMatrix(m gfxgo.Matrix) bool {
+	if m.IsZero() || m.IsIdentity() {
+		return true
+	}
+	if !m.IsAffine() {
+		return false
+	}
+	return (math.Abs(m[1]) <= 1e-9 && math.Abs(m[3]) <= 1e-9) || (math.Abs(m[0]) <= 1e-9 && math.Abs(m[4]) <= 1e-9)
+}
+
 // needsRasterFallback 判断着色器与当前设备矩阵组合是否超出SVG 2原生矢量表达范围需局部光栅回退
 // 入参: paint 着色器, totalMat 设备变换矩阵
 // 返回: bool 是否需要局部光栅回退
@@ -59,19 +94,7 @@ func needsRasterFallback(paint gfxgo.Paint, totalMat gfxgo.Matrix) bool {
 		if pat == nil || (pat.Scene == nil && pat.Surface == nil) {
 			return false
 		}
-		bounds := pat.Bounds
-		if bounds.Empty() && pat.Surface != nil {
-			bounds = gfxgo.RectXYWH(0, 0, float64(pat.Surface.Width), float64(pat.Surface.Height))
-		}
-		w := pat.XStep
-		if w <= 0 {
-			w = bounds.Width()
-		}
-		h := pat.YStep
-		if h <= 0 {
-			h = bounds.Height()
-		}
-		if w <= 0 || h <= 0 || bounds.Width() > w+1e-3 || bounds.Height() > h+1e-3 {
+		if _, _, _, ok := resolvePatternTileMetrics(pat); !ok {
 			return true
 		}
 		if !pat.Matrix.IsZero() && !pat.Matrix.IsAffine() {
@@ -314,13 +337,15 @@ func (e *encoder) resolvePaint(paint gfxgo.Paint, totalMat gfxgo.Matrix) (string
 	}
 }
 
-// defineLinearGradient 在defs中去重写出SVG 2线性渐变定义，支持函数采样色标展开与变换叠加
+// defineLinearGradient 在defs中去重写出SVG 2线性渐变定义，优先使用Sample采样并支持变换叠加
 // 入参: g 渐变参数, totalMat 设备变换矩阵
 // 返回: string 定义ID
 func (e *encoder) defineLinearGradient(g *gfxgo.GradientSpec, totalMat gfxgo.Matrix) string {
-	stops := g.Stops
-	if len(stops) == 0 && g.Sample != nil {
+	var stops []gfxgo.ColorStop
+	if g.Sample != nil {
 		stops = sampleGradientStops(g.Sample)
+	} else {
+		stops = g.Stops
 	}
 	if len(stops) == 0 {
 		return ""
@@ -347,13 +372,15 @@ func (e *encoder) defineLinearGradient(g *gfxgo.GradientSpec, totalMat gfxgo.Mat
 	return e.registerDef(`<linearGradient id="`, body.String())
 }
 
-// defineRadialGradient 在defs中去重写出SVG 2双圆径向渐变定义（含fx/fy/fr与函数采样支持）
+// defineRadialGradient 在defs中去重写出SVG 2双圆径向渐变定义，优先使用Sample采样并支持fx/fy/fr
 // 入参: g 渐变参数, totalMat 设备变换矩阵
 // 返回: string 定义ID
 func (e *encoder) defineRadialGradient(g *gfxgo.GradientSpec, totalMat gfxgo.Matrix) string {
-	stops := g.Stops
-	if len(stops) == 0 && g.Sample != nil {
+	var stops []gfxgo.ColorStop
+	if g.Sample != nil {
 		stops = sampleGradientStops(g.Sample)
+	} else {
+		stops = g.Stops
 	}
 	if len(stops) == 0 {
 		return ""
@@ -387,26 +414,15 @@ func (e *encoder) defineRadialGradient(g *gfxgo.GradientSpec, totalMat gfxgo.Mat
 	return e.registerDef(`<radialGradient id="`, body.String())
 }
 
-// definePattern 在defs中去重写出平铺底纹pattern定义，重叠平铺返回ok=false触发局部光栅回退
+// definePattern 在defs中去重写出平铺底纹pattern定义，步距大于Bounds时自动裁剪防留白泄露
 // 入参: pat 底纹配置, totalMat 设备变换矩阵
 // 返回: string 定义ID, bool 是否可原生表达, error 导出错误
 func (e *encoder) definePattern(pat *gfxgo.PatternSpec, totalMat gfxgo.Matrix) (string, bool, error) {
 	if pat.Scene == nil && pat.Surface == nil {
 		return "", true, nil
 	}
-	bounds := pat.Bounds
-	if bounds.Empty() && pat.Surface != nil {
-		bounds = gfxgo.RectXYWH(0, 0, float64(pat.Surface.Width), float64(pat.Surface.Height))
-	}
-	w := pat.XStep
-	if w <= 0 {
-		w = bounds.Width()
-	}
-	h := pat.YStep
-	if h <= 0 {
-		h = bounds.Height()
-	}
-	if w <= 0 || h <= 0 || bounds.Width() > w+1e-3 || bounds.Height() > h+1e-3 {
+	bounds, w, h, ok := resolvePatternTileMetrics(pat)
+	if !ok {
 		return "", false, nil
 	}
 	var inner bytes.Buffer
@@ -415,11 +431,30 @@ func (e *encoder) definePattern(pat *gfxgo.PatternSpec, totalMat gfxgo.Matrix) (
 		if bounds.Min.X != 0 || bounds.Min.Y != 0 {
 			subRoot = gfxgo.Translate(-bounds.Min.X, -bounds.Min.Y)
 		}
-		subEnc := e.subEncoder(subRoot, w, h)
+		subW, subH := w, h
+		needBoundsClip := !bounds.Empty() && (w > bounds.Width()+1e-3 || h > bounds.Height()+1e-3)
+		if needBoundsClip {
+			subW, subH = bounds.Width(), bounds.Height()
+		}
+		subEnc := e.subEncoder(subRoot, subW, subH)
 		if err := subEnc.encodeScene(pat.Scene, nil); err != nil {
 			return "", false, err
 		}
-		inner.Write(subEnc.body.Bytes())
+		if needBoundsClip && subEnc.body.Len() > 0 {
+			var cp gfxgo.PathBuilder
+			cp.AddRect(gfxgo.RectXYWH(0, 0, bounds.Width(), bounds.Height()))
+			if clipID, _ := e.defineClipPath(cp.Build(), gfxgo.FillNonZero, gfxgo.Identity()); clipID != "" {
+				inner.WriteString(`<g clip-path="url(#`)
+				inner.WriteString(clipID)
+				inner.WriteString(`)">`)
+				inner.Write(subEnc.body.Bytes())
+				inner.WriteString(`</g>`)
+			} else {
+				inner.Write(subEnc.body.Bytes())
+			}
+		} else {
+			inner.Write(subEnc.body.Bytes())
+		}
 	} else if pat.Surface != nil {
 		href, err := e.surfaceHref(pat.Surface)
 		if err != nil {
@@ -633,7 +668,21 @@ func (e *encoder) defineSoftMask(mask *gfxgo.SoftMask, layerMat gfxgo.Matrix, cl
 		body.WriteString(` style="mask-type:luminance"`)
 	}
 	body.WriteByte('>')
-	body.Write(inner.Bytes())
+	if !mask.Bounds.Empty() && !isAxisAlignedMatrix(totalMat) && inner.Len() > 0 {
+		var bp gfxgo.PathBuilder
+		bp.AddRect(mask.Bounds)
+		if clipID, _ := e.defineClipPath(bp.Build(), gfxgo.FillNonZero, totalMat); clipID != "" {
+			body.WriteString(`<g clip-path="url(#`)
+			body.WriteString(clipID)
+			body.WriteString(`)">`)
+			body.Write(inner.Bytes())
+			body.WriteString(`</g>`)
+		} else {
+			body.Write(inner.Bytes())
+		}
+	} else {
+		body.Write(inner.Bytes())
+	}
 	body.WriteString(`</mask>`)
 	return e.registerDef(`<mask id="`, body.String()), false, nil
 }
@@ -693,24 +742,44 @@ func (e *encoder) defineRasterSoftMaskInRect(mask *gfxgo.SoftMask, totalMat gfxg
 	pb.AddRect(maskRect)
 	rec.Fill(pb.Build(), gfxgo.FillNonZero, gfxgo.Solid(gfxgo.White))
 	rec.PopLayer()
-	surf, err := gfxgo.AcquireSurface(pxW, pxH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	var surf *gfxgo.Surface
+	var err error
+	pooled := e.opts.ImageHref == nil
+	if pooled {
+		surf, err = gfxgo.AcquireSurface(pxW, pxH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	} else {
+		surf, err = gfxgo.NewSurface(pxW, pxH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	}
 	if err != nil {
 		return "", false, err
 	}
-	defer surf.Release()
+	if pooled {
+		defer surf.Release()
+	}
 	if err := gfxgo.Render(e.ctx, rec.Finish(), surf, gfxgo.RenderOptions{
 		Transform: xf,
 		Limits:    e.opts.FallbackLimits,
 	}); err != nil {
 		return "", false, err
 	}
-	maskImg, err := buildCompactMaskImage(e.ctx, surf, 255, 255, 255, 1)
-	if err != nil {
-		return "", false, err
-	}
-	uri, err := encodeImagePNGDataURI(e.ctx, e.ensurePNGEncoder(), maskImg, false)
-	if err != nil {
-		return "", false, err
+	var href string
+	if e.opts.ImageHref != nil {
+		href, err = e.opts.ImageHref(surf)
+		if err != nil {
+			return "", false, err
+		}
+		if href == "" {
+			return "", true, nil
+		}
+	} else {
+		maskImg, err := buildCompactMaskImage(e.ctx, surf, 255, 255, 255, 1)
+		if err != nil {
+			return "", false, err
+		}
+		href, err = encodeImagePNGDataURI(e.ctx, e.ensurePNGEncoder(), maskImg, false)
+		if err != nil {
+			return "", false, err
+		}
 	}
 	var body bytes.Buffer
 	body.WriteString(`" maskUnits="userSpaceOnUse" x="`)
@@ -730,7 +799,7 @@ func (e *encoder) defineRasterSoftMaskInRect(mask *gfxgo.SoftMask, totalMat gfxg
 	body.WriteString(`" height="`)
 	e.writeNum(&body, maskRect.Height())
 	body.WriteString(`" preserveAspectRatio="none" href="`)
-	body.WriteString(uri)
+	body.WriteString(xmlEscaper.Replace(href))
 	body.WriteString(`"/></mask>`)
 	return e.registerDef(`<mask id="`, body.String()), false, nil
 }

@@ -720,28 +720,28 @@ func ycbcrToRawRGBA(src *image.YCbCr) *image.RGBA {
 	return out
 }
 
-// DecodeJPEGToSurface 高速解码JPEG字节流并直接输出不透明PixelRGBA8Premul像素表面
+// DecodeJPEGToSurface 高速解码JPEG字节流并直接输出像素表面，单分量灰度输出PixelGray8，其余输出不透明PixelRGBA8Premul
 // 入参: data JPEG原始字节切片, opts 解码选项
 // 返回: *Surface 像素表面, error 解码错误
 func DecodeJPEGToSurface(data []byte, opts JPEGDecodeOptions) (*Surface, error) {
 	return DecodeJPEGToSurfaceContext(context.Background(), data, opts)
 }
 
-// DecodeJPEGToSurfaceContext 高速解码JPEG字节流并直接输出不透明PixelRGBA8Premul表面，消除中间YCbCr整图分配并响应Context取消
+// DecodeJPEGToSurfaceContext 高速解码JPEG字节流并直接输出像素表面，单分量灰度输出PixelGray8，其余输出不透明PixelRGBA8Premul，消除中间YCbCr整图分配并响应Context取消
 // 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项
 // 返回: *Surface 像素表面, error 解码或取消错误
 func DecodeJPEGToSurfaceContext(ctx context.Context, data []byte, opts JPEGDecodeOptions) (*Surface, error) {
 	return decodeJPEGToSurfaceInternal(ctx, data, opts, false)
 }
 
-// DecodeJPEGToSurfacePooled 高速解码JPEG字节流并直接输出可归还池化的不透明PixelRGBA8Premul表面
+// DecodeJPEGToSurfacePooled 高速解码JPEG字节流并直接输出可归还池化像素表面，单分量灰度输出PixelGray8，其余输出不透明PixelRGBA8Premul
 // 入参: data JPEG原始字节切片, opts 解码选项
 // 返回: *Surface 池化像素表面, error 解码错误
 func DecodeJPEGToSurfacePooled(data []byte, opts JPEGDecodeOptions) (*Surface, error) {
 	return DecodeJPEGToSurfacePooledContext(context.Background(), data, opts)
 }
 
-// DecodeJPEGToSurfacePooledContext 高速解码JPEG字节流并直接输出可归还池化的不透明PixelRGBA8Premul表面，使用完毕可调用Release归还
+// DecodeJPEGToSurfacePooledContext 高速解码JPEG字节流并直接输出可归还池化像素表面，单分量灰度输出PixelGray8，其余输出不透明PixelRGBA8Premul，使用完毕可调用Release归还
 // 入参: ctx 取消Context, data JPEG原始字节切片, opts 解码选项
 // 返回: *Surface 池化像素表面, error 解码或取消错误
 func DecodeJPEGToSurfacePooledContext(ctx context.Context, data []byte, opts JPEGDecodeOptions) (*Surface, error) {

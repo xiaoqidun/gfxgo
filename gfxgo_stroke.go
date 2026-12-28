@@ -153,7 +153,7 @@ func DashPath(path Path, offset float64, dashes []float64, tol float64) Path {
 	return out.takePath()
 }
 
-// StrokePath 将任意路径按描边样式精确展开为闭合填充轮廓路径
+// StrokePath 将任意路径按描边样式精确展开为闭合填充轮廓路径，style.Hairline仅在渲染管线生效
 // 入参: path 源路径, style 描边样式
 // 返回: Path 闭合轮廓路径, error 参数错误
 func StrokePath(path Path, style StrokeStyle) (Path, error) {
@@ -163,6 +163,13 @@ func StrokePath(path Path, style StrokeStyle) (Path, error) {
 	if math.IsNaN(style.Width) || math.IsInf(style.Width, 0) || style.Width <= 0 {
 		return Path{}, ErrInvalid
 	}
+	tol := style.Tolerance
+	if tol <= 0 {
+		tol = max(DefaultTolerance*0.5, style.Width*0.01)
+		if tol > 0.25 {
+			tol = 0.25
+		}
+	}
 	if !style.PenMatrix.IsZero() && !style.PenMatrix.IsIdentity() {
 		inv, ok := style.PenMatrix.Invert()
 		if !ok {
@@ -170,21 +177,12 @@ func StrokePath(path Path, style StrokeStyle) (Path, error) {
 		}
 		local := style
 		local.PenMatrix = Matrix{}
-		if local.Tolerance > 0 {
-			local.Tolerance = local.Tolerance / max(style.PenMatrix.MaxScale(), 1e-6)
-		}
+		local.Tolerance = tol / max(style.PenMatrix.MaxScale(), 1e-6)
 		outlined, err := StrokePath(path.Transform(inv), local)
 		if err != nil || outlined.Empty() {
 			return Path{}, err
 		}
 		return outlined.Transform(style.PenMatrix), nil
-	}
-	tol := style.Tolerance
-	if tol <= 0 {
-		tol = max(DefaultTolerance*0.5, style.Width*0.01)
-		if tol > 0.25 {
-			tol = 0.25
-		}
 	}
 	if style.Align == AlignInside || style.Align == AlignOutside {
 		wide := style
@@ -324,6 +322,9 @@ func dashSubpathsInto(subpaths []flatSubpath, flatPts []Point, offset float64, p
 	}
 	if startOff < 0 {
 		startOff += period
+	}
+	if startOff >= period {
+		startOff = 0
 	}
 	outSubs := sc.dashSubs[:0]
 	outPts := sc.dashPts[:0]
@@ -482,6 +483,12 @@ func flattenSubpathsInto(path Path, tol float64, subs *[]flatSubpath, pts *[]Poi
 				sOut = append(sOut, flatSubpath{start: start, count: 1, drawn: true})
 				curIdx = len(sOut) - 1
 			} else {
+				if sOut[curIdx].closed {
+					start := len(pOut)
+					pOut = append(pOut, last)
+					sOut = append(sOut, flatSubpath{start: start, count: 1})
+					curIdx = len(sOut) - 1
+				}
 				pOut = append(pOut, p0)
 				sOut[curIdx].count++
 				sOut[curIdx].drawn = true
@@ -491,6 +498,12 @@ func flattenSubpathsInto(path Path, tol float64, subs *[]flatSubpath, pts *[]Poi
 			p1, p2 := d.points[pi], d.points[pi+1]
 			pi += 2
 			if curIdx >= 0 {
+				if sOut[curIdx].closed {
+					start := len(pOut)
+					pOut = append(pOut, last)
+					sOut = append(sOut, flatSubpath{start: start, count: 1})
+					curIdx = len(sOut) - 1
+				}
 				before := len(pOut)
 				pOut = appendFlatQuad(pOut, last, p1, p2, tol)
 				sOut[curIdx].count += len(pOut) - before
@@ -501,6 +514,12 @@ func flattenSubpathsInto(path Path, tol float64, subs *[]flatSubpath, pts *[]Poi
 			p1, p2, p3 := d.points[pi], d.points[pi+1], d.points[pi+2]
 			pi += 3
 			if curIdx >= 0 {
+				if sOut[curIdx].closed {
+					start := len(pOut)
+					pOut = append(pOut, last)
+					sOut = append(sOut, flatSubpath{start: start, count: 1})
+					curIdx = len(sOut) - 1
+				}
 				before := len(pOut)
 				pOut = appendFlatCubic(pOut, last, p1, p2, p3, tol)
 				sOut[curIdx].count += len(pOut) - before
@@ -513,6 +532,12 @@ func flattenSubpathsInto(path Path, tol float64, subs *[]flatSubpath, pts *[]Poi
 			pi += 2
 			wi++
 			if curIdx >= 0 {
+				if sOut[curIdx].closed {
+					start := len(pOut)
+					pOut = append(pOut, last)
+					sOut = append(sOut, flatSubpath{start: start, count: 1})
+					curIdx = len(sOut) - 1
+				}
 				before := len(pOut)
 				FlattenConic(last, p1, p2, w, tol, func(p Point) { pOut = append(pOut, p) })
 				sOut[curIdx].count += len(pOut) - before
@@ -646,7 +671,7 @@ func strokeClosedPolyline(out *PathBuilder, pts []Point, halfW, miter float64, j
 		}
 		out.Close()
 	}
-	if len(right) >= 2 {
+	if n > 2 && len(right) >= 2 {
 		out.MoveTo(right[len(right)-1])
 		for i := len(right) - 2; i >= 0; i-- {
 			out.LineTo(right[i])
@@ -675,7 +700,7 @@ func appendStrokeJoin(left, right *[]Point, pivot, d0, d1, n0, n1 Point, halfW, 
 			*right = append(*right, r0, pivot, r1)
 			return
 		}
-		if join == JoinMiterClip || join == JoinArcs {
+		if (join == JoinMiterClip || join == JoinArcs) && miter >= 1 {
 			ext := d0.Scale(miter * halfW)
 			*left = append(*left, l0, l0.Add(ext), l1.Add(ext), l1)
 			*right = append(*right, r0, pivot, r1)
@@ -715,7 +740,7 @@ func appendOuterJoin(dst *[]Point, pivot, d0, d1, n0, n1, p0, p1 Point, halfW, m
 				*dst = append(*dst, inter, p1)
 				return
 			}
-			if join == JoinMiterClip || join == JoinArcs {
+			if (join == JoinMiterClip || join == JoinArcs) && miter >= 1 {
 				bis := d0.Sub(d1).Norm()
 				if bis.LenSq() > 1e-12 {
 					clipOrigin := pivot.Add(bis.Scale(limit))

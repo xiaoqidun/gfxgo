@@ -1455,6 +1455,9 @@ func applyRGBA8FilterBridge(ctx context.Context, src *Surface, pooled bool, fn f
 	if err != nil {
 		return nil, err
 	}
+	if pooled && dst.Format == PixelGray1 {
+		clear(dst.Data)
+	}
 	sc := acquireFilterScratch()
 	defer releaseFilterScratch(sc)
 	if src.Format == PixelRGBA8Premul {
@@ -1511,6 +1514,9 @@ func applyColorMatrixInternal(ctx context.Context, src *Surface, m [20]float64, 
 	}
 	if err != nil {
 		return nil, err
+	}
+	if pooled && dst.Format == PixelGray1 {
+		clear(dst.Data)
 	}
 	w, h := src.Width, src.Height
 	if src.Format == PixelRGBA8Premul {

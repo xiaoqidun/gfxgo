@@ -338,7 +338,7 @@ func (r Rect) Empty() bool {
 // Width 返回矩形宽度，空矩形返回0
 // 返回: float64 宽度
 func (r Rect) Width() float64 {
-	if r.Max.X <= r.Min.X {
+	if !(r.Max.X > r.Min.X) {
 		return 0
 	}
 	return r.Max.X - r.Min.X
@@ -347,7 +347,7 @@ func (r Rect) Width() float64 {
 // Height 返回矩形高度，空矩形返回0
 // 返回: float64 高度
 func (r Rect) Height() float64 {
-	if r.Max.Y <= r.Min.Y {
+	if !(r.Max.Y > r.Min.Y) {
 		return 0
 	}
 	return r.Max.Y - r.Min.Y
@@ -435,7 +435,7 @@ func (r Rect) Expand(dx, dy float64) Rect {
 	}
 }
 
-// Transform 返回矩形四个顶点经矩阵变换后的轴对齐包围盒
+// Transform 返回矩形四个顶点经矩阵变换后的轴对齐包围盒，零值矩阵按单位矩阵处理
 // 入参: m 变换矩阵
 // 返回: Rect 变换后的包围盒
 func (r Rect) Transform(m Matrix) Rect {
@@ -524,6 +524,9 @@ func (m Matrix) Determinant() float64 {
 // Invert 计算逆矩阵，奇异矩阵返回false
 // 返回: Matrix 逆矩阵, bool 是否可逆
 func (m Matrix) Invert() (Matrix, bool) {
+	if !m.Finite() {
+		return Matrix{}, false
+	}
 	if m.IsAffine() {
 		det := m[0]*m[4] - m[1]*m[3]
 		if math.Abs(det) <= 1e-18 || math.IsNaN(det) || math.IsInf(det, 0) {
@@ -534,7 +537,11 @@ func (m Matrix) Invert() (Matrix, bool) {
 		b := -m[1] * inv
 		d := -m[3] * inv
 		e := m[0] * inv
-		return Matrix{a, b, -(a*m[2] + b*m[5]), d, e, -(d*m[2] + e*m[5]), 0, 0, 1}, true
+		out := Matrix{a, b, -(a*m[2] + b*m[5]), d, e, -(d*m[2] + e*m[5]), 0, 0, 1}
+		if !out.Finite() {
+			return Matrix{}, false
+		}
+		return out, true
 	}
 	c00 := m[4]*m[8] - m[5]*m[7]
 	c01 := -(m[3]*m[8] - m[5]*m[6])
@@ -544,11 +551,15 @@ func (m Matrix) Invert() (Matrix, bool) {
 		return Matrix{}, false
 	}
 	inv := 1 / det
-	return Matrix{
+	out := Matrix{
 		c00 * inv, (m[2]*m[7] - m[1]*m[8]) * inv, (m[1]*m[5] - m[2]*m[4]) * inv,
 		c01 * inv, (m[0]*m[8] - m[2]*m[6]) * inv, (m[2]*m[3] - m[0]*m[5]) * inv,
 		c02 * inv, (m[1]*m[6] - m[0]*m[7]) * inv, (m[0]*m[4] - m[1]*m[3]) * inv,
-	}, true
+	}
+	if !out.Finite() {
+		return Matrix{}, false
+	}
+	return out, true
 }
 
 // TransformPoint 对二维坐标点执行仿射或透视变换

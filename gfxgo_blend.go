@@ -387,9 +387,9 @@ func blendPackedRGBA8Pure(dst []byte, cr, cg, cb, ca uint32, mode BlendMode) boo
 					dst[2] = uint8(db - cb)
 				}
 			} else {
-				s0 := div255(2 * min(cr*da, dr*ca))
-				s1 := div255(2 * min(cg*da, dg*ca))
-				s2 := div255(2 * min(cb*da, db*ca))
+				s0 := (2*min(cr*da, dr*ca) + 127) / 255
+				s1 := (2*min(cg*da, dg*ca) + 127) / 255
+				s2 := (2*min(cb*da, db*ca) + 127) / 255
 				if cr+dr > s0 {
 					dst[0] = uint8(cr + dr - s0)
 				} else {
@@ -407,9 +407,9 @@ func blendPackedRGBA8Pure(dst []byte, cr, cg, cb, ca uint32, mode BlendMode) boo
 				}
 			}
 		case BlendExclusion:
-			s0 := div255(2 * cr * dr)
-			s1 := div255(2 * cg * dg)
-			s2 := div255(2 * cb * db)
+			s0 := (2*cr*dr + 127) / 255
+			s1 := (2*cg*dg + 127) / 255
+			s2 := (2*cb*db + 127) / 255
 			if cr+dr > s0 {
 				dst[0] = uint8(cr + dr - s0)
 			} else {
@@ -650,6 +650,7 @@ func clipColor(r, g, b float32) (float32, float32, float32) {
 	if n < 0 && l-n > 1e-6 {
 		k := l / (l - n)
 		r, g, b = l+(r-l)*k, l+(g-l)*k, l+(b-l)*k
+		x = max(r, max(g, b))
 	}
 	if x > 1 && x-l > 1e-6 {
 		k := (1 - l) / (x - l)

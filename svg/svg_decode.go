@@ -40,21 +40,37 @@ type Document struct {
 	defaultH            float64
 }
 
-// svgNode 保存解析后的单个SVG元素及其属性、内联样式、文本与子节点
+// svgNode 保存解析后的单个SVG元素及其父指针、属性、内联样式、文本与子节点
 type svgNode struct {
-	tag      string
-	id       string
-	classes  []string
-	attrs    map[string]string
-	inline   map[string]string
-	text     string
-	rawXML   []byte
-	children []*svgNode
+	tag             string
+	id              string
+	classes         []string
+	attrs           map[string]string
+	inline          map[string]string
+	inlineImportant map[string]string
+	text            string
+	rawXML          []byte
+	parent          *svgNode
+	children        []*svgNode
+}
+
+// isXLinkNamespace 判断XML属性命名空间是否为XLink标准命名空间
+// 入参: space XML属性命名空间
+// 返回: bool 是否为XLink命名空间
+func isXLinkNamespace(space string) bool {
+	return space == "http://www.w3.org/1999/xlink" || strings.EqualFold(space, "xlink")
+}
+
+// isXMLNamespace 判断XML属性命名空间是否为XML保留命名空间
+// 入参: space XML属性命名空间
+// 返回: bool 是否为XML命名空间
+func isXMLNamespace(space string) bool {
+	return space == "xml" || space == "http://www.w3.org/XML/1998/namespace"
 }
 
 // parseSVGDocument 流式解析SVG XML文档为只读Document对象并索引全部id定义与样式规则
-// 入参: ctx 取消Context, r SVG输入流, opts 解析选项
-// 返回: *Document 已解析文档, error 解析或取消错误
+// 入参: ctx 取消上下文, r SVG输入流, opts 解析选项
+// 返回: *Document 已解析文档, error 解析、限额或取消错误
 func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Document, error) {
 	if r == nil {
 		return nil, gfxgo.ErrInvalid
@@ -86,6 +102,8 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 	}
 	var stack []*svgNode
 	var rawBufs []*bytes.Buffer
+	var styleBufs []*strings.Builder
+	foreignDepth := 0
 	tokenCount := 0
 	for {
 		tokenCount++
@@ -103,6 +121,9 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
+			if opts.Limits.MaxLayers > 0 && len(stack) >= opts.Limits.MaxLayers {
+				return nil, gfxgo.ErrLimit
+			}
 			tag := strings.ToLower(t.Name.Local)
 			node := &svgNode{tag: tag}
 			if len(t.Attr) > 0 {
@@ -110,9 +131,21 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 			}
 			for _, a := range t.Attr {
 				name := strings.ToLower(a.Name.Local)
-				if name == "href" && a.Name.Space != "" {
-					if _, exists := node.attrs["href"]; !exists {
-						node.attrs["href"] = a.Value
+				if a.Name.Space != "" {
+					if isXLinkNamespace(a.Name.Space) && name == "href" {
+						if _, exists := node.attrs["href"]; !exists {
+							node.attrs["href"] = a.Value
+						}
+						continue
+					}
+					if isXMLNamespace(a.Name.Space) {
+						if name == "id" {
+							if _, exists := node.attrs["id"]; !exists {
+								node.attrs["id"] = a.Value
+							}
+						} else if name == "space" || name == "lang" {
+							node.attrs["xml:"+name] = a.Value
+						}
 					}
 					continue
 				}
@@ -120,15 +153,17 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 			}
 			if id := strings.TrimSpace(node.attrs["id"]); id != "" {
 				node.id = id
-				if _, exists := doc.defs[id]; !exists {
-					doc.defs[id] = node
+				if foreignDepth == 0 {
+					if _, exists := doc.defs[id]; !exists {
+						doc.defs[id] = node
+					}
 				}
 			}
 			if cls := strings.TrimSpace(node.attrs["class"]); cls != "" {
 				node.classes = strings.Fields(cls)
 			}
 			if st := node.attrs["style"]; st != "" {
-				node.inline = parseInlineStyle(st)
+				node.inline, node.inlineImportant = parseStyleDecls(st)
 			}
 			if len(rawBufs) > 0 {
 				writeXMLStartTag(rawBufs[len(rawBufs)-1], t)
@@ -139,11 +174,17 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 				}
 			} else {
 				parent := stack[len(stack)-1]
+				node.parent = parent
 				parent.children = append(parent.children, node)
 			}
 			stack = append(stack, node)
-			if tag == "filter" || tag == "foreignobject" {
+			if tag == "foreignobject" {
+				foreignDepth++
 				rawBufs = append(rawBufs, &bytes.Buffer{})
+			} else if tag == "filter" {
+				rawBufs = append(rawBufs, &bytes.Buffer{})
+			} else if tag == "style" {
+				styleBufs = append(styleBufs, &strings.Builder{})
 			}
 		case xml.CharData:
 			if len(rawBufs) > 0 {
@@ -151,10 +192,10 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 			}
 			if len(stack) > 0 {
 				top := stack[len(stack)-1]
-				if top.tag == "style" {
-					top.text += string(t)
-				} else if top.tag == "text" || top.tag == "tspan" || top.tag == "a" {
-					top.children = append(top.children, &svgNode{tag: "#text", text: string(t)})
+				if top.tag == "style" && len(styleBufs) > 0 {
+					_, _ = styleBufs[len(styleBufs)-1].Write(t)
+				} else if foreignDepth == 0 && (top.tag == "text" || top.tag == "tspan" || top.tag == "a") {
+					top.children = append(top.children, &svgNode{tag: "#text", text: string(t), parent: top})
 				}
 			}
 		case xml.EndElement:
@@ -163,7 +204,20 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 			}
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			if top.tag == "filter" || top.tag == "foreignobject" {
+			if top.tag == "foreignobject" {
+				if foreignDepth > 0 {
+					foreignDepth--
+				}
+				if len(rawBufs) > 0 {
+					buf := rawBufs[len(rawBufs)-1]
+					rawBufs = rawBufs[:len(rawBufs)-1]
+					top.rawXML = buf.Bytes()
+					if len(rawBufs) > 0 {
+						rawBufs[len(rawBufs)-1].Write(top.rawXML)
+						writeXMLEndTag(rawBufs[len(rawBufs)-1], t)
+					}
+				}
+			} else if top.tag == "filter" {
 				if len(rawBufs) > 0 {
 					buf := rawBufs[len(rawBufs)-1]
 					rawBufs = rawBufs[:len(rawBufs)-1]
@@ -176,9 +230,13 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 			} else if len(rawBufs) > 0 {
 				writeXMLEndTag(rawBufs[len(rawBufs)-1], t)
 			}
-			if top.tag == "style" && top.text != "" {
-				parsed := parseCSSBlock(top.text, len(doc.rules))
-				doc.rules = append(doc.rules, parsed...)
+			if top.tag == "style" && len(styleBufs) > 0 {
+				sb := styleBufs[len(styleBufs)-1]
+				styleBufs = styleBufs[:len(styleBufs)-1]
+				if foreignDepth == 0 && sb.Len() > 0 {
+					parsed := parseCSSBlock(sb.String(), len(doc.rules))
+					doc.rules = append(doc.rules, parsed...)
+				}
 			}
 		}
 	}
@@ -206,17 +264,52 @@ func parseViewportLength(raw string, ref, dpi float64) (float64, bool) {
 	return v, true
 }
 
-// writeXMLStartTag 将XML起始标签及属性转义写入目标缓冲
+// writeXMLStartTag 将XML起始标签及去重后的局部属性转义写入目标缓冲（无命名空间属性优先）
 // 入参: buf 目标缓冲, start XML起始元素
 func writeXMLStartTag(buf *bytes.Buffer, start xml.StartElement) {
 	buf.WriteByte('<')
 	buf.WriteString(start.Name.Local)
-	for _, a := range start.Attr {
-		buf.WriteByte(' ')
-		buf.WriteString(a.Name.Local)
-		buf.WriteString(`="`)
-		_ = xml.EscapeText(buf, []byte(a.Value))
-		buf.WriteByte('"')
+	if len(start.Attr) > 0 {
+		var plain map[string]struct{}
+		for _, a := range start.Attr {
+			if a.Name.Space != "" {
+				plain = make(map[string]struct{}, len(start.Attr))
+				break
+			}
+		}
+		if plain != nil {
+			for _, a := range start.Attr {
+				if a.Name.Space == "" {
+					plain[a.Name.Local] = struct{}{}
+				}
+			}
+		}
+		var seen map[string]struct{}
+		if len(start.Attr) > 1 {
+			seen = make(map[string]struct{}, len(start.Attr))
+		}
+		for _, a := range start.Attr {
+			local := a.Name.Local
+			if local == "" {
+				continue
+			}
+			if a.Name.Space != "" && plain != nil {
+				if _, hasPlain := plain[local]; hasPlain {
+					continue
+				}
+			}
+			if seen != nil {
+				if _, dup := seen[local]; dup {
+					continue
+				}
+				seen[local] = struct{}{}
+			}
+			buf.WriteByte(' ')
+			buf.WriteString(local)
+			buf.WriteString(`="`)
+			_ = xml.EscapeText(buf, []byte(a.Value))
+			buf.WriteByte('"')
+		}
 	}
 	buf.WriteByte('>')
 }
@@ -265,6 +358,34 @@ func (d *Document) PreserveAspectRatio() string {
 	return d.preserveAspectRatio
 }
 
+// resolveViewportDims 按W3C SVG规范依据指定DPI与默认尺寸计算根<svg>逻辑宽高
+// 入参: root 根元素节点, viewBox 视图框, hasViewBox 是否声明视图框, dpi 分辨率, defaultW 默认宽, defaultH 默认高
+// 返回: float64 逻辑宽度, float64 逻辑高度
+func resolveViewportDims(root *svgNode, viewBox gfxgo.Rect, hasViewBox bool, dpi, defaultW, defaultH float64) (float64, float64) {
+	wRaw := strings.TrimSpace(root.attrs["width"])
+	hRaw := strings.TrimSpace(root.attrs["height"])
+	w, hasW := parseViewportLength(wRaw, defaultW, dpi)
+	h, hasH := parseViewportLength(hRaw, defaultH, dpi)
+	switch {
+	case hasW && hasH:
+		return w, h
+	case hasW && hasViewBox:
+		return w, w * viewBox.Height() / viewBox.Width()
+	case hasH && hasViewBox:
+		return h * viewBox.Width() / viewBox.Height(), h
+	case hasViewBox:
+		return viewBox.Width(), viewBox.Height()
+	default:
+		if !hasW {
+			w = defaultW
+		}
+		if !hasH {
+			h = defaultH
+		}
+		return w, h
+	}
+}
+
 // resolveRootViewport 按W3C SVG规范计算根<svg>逻辑宽高、viewBox与纵横比模式
 func (d *Document) resolveRootViewport() {
 	root := d.root
@@ -273,32 +394,5 @@ func (d *Document) resolveRootViewport() {
 		d.hasViewBox = true
 	}
 	d.preserveAspectRatio = strings.TrimSpace(root.attrs["preserveaspectratio"])
-	wRaw := strings.TrimSpace(root.attrs["width"])
-	hRaw := strings.TrimSpace(root.attrs["height"])
-	w, hasW := parseViewportLength(wRaw, d.defaultW, d.dpi)
-	h, hasH := parseViewportLength(hRaw, d.defaultH, d.dpi)
-	switch {
-	case hasW && hasH:
-		d.width, d.height = w, h
-	case hasW && d.hasViewBox:
-		d.width = w
-		d.height = w * d.viewBox.Height() / d.viewBox.Width()
-	case hasH && d.hasViewBox:
-		d.height = h
-		d.width = h * d.viewBox.Width() / d.viewBox.Height()
-	case d.hasViewBox:
-		d.width = d.viewBox.Width()
-		d.height = d.viewBox.Height()
-	default:
-		if hasW {
-			d.width = w
-		} else {
-			d.width = d.defaultW
-		}
-		if hasH {
-			d.height = h
-		} else {
-			d.height = d.defaultH
-		}
-	}
+	d.width, d.height = resolveViewportDims(root, d.viewBox, d.hasViewBox, d.dpi, d.defaultW, d.defaultH)
 }

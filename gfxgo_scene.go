@@ -44,7 +44,7 @@ type Tag struct {
 	Attrs map[string]string
 }
 
-// Target 定义统一的场景消费后端接口（光栅引擎、SVG导出器及扩展GPU后端均实现此接口）
+// Target 定义统一的场景消费后端接口（光栅引擎、SVG导出器及扩展GPU后端均实现此接口），实现方必须将传入的path、style、paint、surface、sub、spec及tag内引用视为只读视图且禁止原地修改
 type Target interface {
 	Fill(path Path, rule FillRule, matrix Matrix, paint Paint) error
 	Stroke(path Path, style StrokeStyle, matrix Matrix, paint Paint) error
@@ -123,30 +123,25 @@ type pathArenaSpan struct {
 
 // Scene 表示不可变、并发只读安全的SoA紧凑二维显示列表（Display List），面向多核CPU与GPU复用
 type Scene struct {
-	id          uint64
-	bounds      Rect
-	ops         []sceneOp
-	opIndex     []int
-	matrices    []Matrix
-	paths       []Path
-	pathArena   []pathData
-	pathVerbs   []Verb
-	pathPoints  []Point
-	pathWeights []float64
-	paints      []Paint
-	strokes     []StrokeStyle
-	surfaces    []*Surface
-	layers      []LayerSpec
-	tags        []Tag
-	subScenes   []*Scene
-	glyphItems  []GlyphItem
-	glyphRuns   []GlyphRun
-	fills       []fillCmd
-	strokeOps   []strokeCmd
-	images      []imageCmd
-	subCmds     []subSceneCmd
-	layerCmds   []layerCmd
-	glyphCmds   []glyphRunCmd
+	id        uint64
+	bounds    Rect
+	ops       []sceneOp
+	opIndex   []int
+	matrices  []Matrix
+	paths     []Path
+	paints    []Paint
+	strokes   []StrokeStyle
+	surfaces  []*Surface
+	layers    []LayerSpec
+	tags      []Tag
+	subScenes []*Scene
+	glyphRuns []GlyphRun
+	fills     []fillCmd
+	strokeOps []strokeCmd
+	images    []imageCmd
+	subCmds   []subSceneCmd
+	layerCmds []layerCmd
+	glyphCmds []glyphRunCmd
 }
 
 // Recorder 录制二维绘图命令并冻结为不可变Scene，零值可用且支持变换栈、图层栈、扁平路径与字形Arena及Reset复用
@@ -391,43 +386,6 @@ func (r *Recorder) StrokeBuilder(b *PathBuilder, style StrokeStyle, paint Paint)
 	r.recordStroke(pi, bounds, style, paint)
 }
 
-// recordFill 录制已完成路径入池的填充指令并更新场景包围盒
-// 入参: pi 路径索引, bounds 路径包围盒, rule 填充规则, paint 着色器
-func (r *Recorder) recordFill(pi int, bounds Rect, rule FillRule, paint Paint) {
-	cur := r.curMatrix()
-	mi := r.addMatrix(cur)
-	pni := r.addPaint(paint)
-	idx := len(r.fills)
-	r.fills = append(r.fills, fillCmd{pathIdx: pi, paintIdx: pni, matIdx: mi, rule: rule})
-	r.ops = append(r.ops, opFill)
-	r.opIndex = append(r.opIndex, idx)
-	r.unionBounds(bounds.Transform(cur))
-}
-
-// recordStroke 录制已完成路径入池的描边指令并更新场景保守包围盒
-// 入参: pi 路径索引, bounds 路径包围盒, style 描边样式, paint 着色器
-func (r *Recorder) recordStroke(pi int, bounds Rect, style StrokeStyle, paint Paint) {
-	cur := r.curMatrix()
-	cloned := cloneStrokeStyle(style)
-	mi := r.addMatrix(cur)
-	si := len(r.strokes)
-	r.strokes = append(r.strokes, cloned)
-	pni := r.addPaint(paint)
-	idx := len(r.strokeOps)
-	r.strokeOps = append(r.strokeOps, strokeCmd{pathIdx: pi, strokeIdx: si, paintIdx: pni, matIdx: mi})
-	r.ops = append(r.ops, opStroke)
-	r.opIndex = append(r.opIndex, idx)
-	w := cloned.Width
-	if !(w > 1 && w-w == 0) {
-		w = 1
-	}
-	pad := w * max(cloned.effectiveMiterLimit(), 1)
-	if !cloned.PenMatrix.IsZero() && !cloned.PenMatrix.IsIdentity() {
-		pad *= max(cloned.PenMatrix.MaxScale(), 1)
-	}
-	r.unionBounds(bounds.Expand(pad, pad).Transform(cur))
-}
-
 // DrawImage 录制一条像素表面绘制指令
 // 入参: surface 源像素表面, dst 局部目标矩形, filter 重采样模式, opacity 附加透明度
 func (r *Recorder) DrawImage(surface *Surface, dst Rect, filter FilterMode, opacity float32) {
@@ -473,58 +431,6 @@ func (r *Recorder) DrawGlyphRun(run GlyphRun, paint Paint) {
 // 入参: run 字形运行配置, paint 填充着色器
 func (r *Recorder) DrawGlyphRunOwned(run GlyphRun, paint Paint) {
 	r.recordGlyphRun(run, paint, true)
-}
-
-// recordGlyphRun 执行字形运行指令的扁平Arena或零拷贝录制及保守包围盒更新
-// 入参: run 字形运行配置, paint 填充着色器, owned 是否零拷贝接管run.Glyphs所有权
-func (r *Recorder) recordGlyphRun(run GlyphRun, paint Paint, owned bool) {
-	if len(run.Glyphs) == 0 {
-		return
-	}
-	cur := r.curMatrix()
-	run.FontMatrix = normalizeMatrix(run.FontMatrix)
-	var span glyphRunSpan
-	if owned {
-		span = glyphRunSpan{start: -1}
-	} else {
-		start := len(r.glyphItems)
-		r.glyphItems = append(r.glyphItems, run.Glyphs...)
-		span = glyphRunSpan{start: start, end: len(r.glyphItems)}
-		run.Glyphs = nil
-	}
-	mi := r.addMatrix(cur)
-	ri := len(r.glyphRuns)
-	r.glyphRuns = append(r.glyphRuns, run)
-	r.glyphSpans = append(r.glyphSpans, span)
-	pni := r.addPaint(paint)
-	idx := len(r.glyphCmds)
-	r.glyphCmds = append(r.glyphCmds, glyphRunCmd{runIdx: ri, paintIdx: pni, matIdx: mi})
-	r.ops = append(r.ops, opDrawGlyphRun)
-	r.opIndex = append(r.opIndex, idx)
-	if !run.Bounds.Empty() {
-		r.unionBounds(run.Bounds.Transform(cur))
-		return
-	}
-	if run.Outline == nil {
-		return
-	}
-	glyphs := run.Glyphs
-	if span.start >= 0 {
-		glyphs = r.glyphItems[span.start:span.end]
-	}
-	glyphBoxCache := make(map[uint32]Rect, min(len(glyphs), 64))
-	for _, g := range glyphs {
-		gb, ok := glyphBoxCache[g.GID]
-		if !ok {
-			if p, pok := run.Outline(g.GID); pok && !p.Empty() {
-				gb = p.Bounds()
-			}
-			glyphBoxCache[g.GID] = gb
-		}
-		if !gb.Empty() {
-			r.unionBounds(gb.Transform(cur.Mul(Translate(g.X, g.Y)).Mul(run.FontMatrix)))
-		}
-	}
 }
 
 // DrawScene 录制一条嵌套子Scene复用指令
@@ -624,30 +530,25 @@ func (r *Recorder) Finish() *Scene {
 		}
 	}
 	s := &Scene{
-		id:          allocResourceID(),
-		bounds:      r.bounds,
-		ops:         r.ops,
-		opIndex:     r.opIndex,
-		matrices:    r.matrices,
-		paths:       r.paths,
-		pathArena:   r.pathArena,
-		pathVerbs:   r.pathVerbs,
-		pathPoints:  r.pathPoints,
-		pathWeights: r.pathWeights,
-		paints:      r.paints,
-		strokes:     r.strokes,
-		surfaces:    r.surfaces,
-		layers:      r.layers,
-		tags:        r.tags,
-		subScenes:   r.subScenes,
-		glyphItems:  r.glyphItems,
-		glyphRuns:   r.glyphRuns,
-		fills:       r.fills,
-		strokeOps:   r.strokeOps,
-		images:      r.images,
-		subCmds:     r.subCmds,
-		layerCmds:   r.layerCmds,
-		glyphCmds:   r.glyphCmds,
+		id:        allocResourceID(),
+		bounds:    r.bounds,
+		ops:       r.ops,
+		opIndex:   r.opIndex,
+		matrices:  r.matrices,
+		paths:     r.paths,
+		paints:    r.paints,
+		strokes:   r.strokes,
+		surfaces:  r.surfaces,
+		layers:    r.layers,
+		tags:      r.tags,
+		subScenes: r.subScenes,
+		glyphRuns: r.glyphRuns,
+		fills:     r.fills,
+		strokeOps: r.strokeOps,
+		images:    r.images,
+		subCmds:   r.subCmds,
+		layerCmds: r.layerCmds,
+		glyphCmds: r.glyphCmds,
 	}
 	matStack := r.matStack[:0]
 	glyphSpans := r.glyphSpans[:0]
@@ -656,107 +557,99 @@ func (r *Recorder) Finish() *Scene {
 	return s
 }
 
-// ID 返回场景稳定唯一标识，供GPU后端缓存命令缓冲
-// 返回: uint64 唯一标识
-func (s *Scene) ID() uint64 {
-	if s == nil {
-		return 0
-	}
-	return s.id
+// recordFill 录制已完成路径入池的填充指令并更新场景包围盒
+// 入参: pi 路径索引, bounds 路径包围盒, rule 填充规则, paint 着色器
+func (r *Recorder) recordFill(pi int, bounds Rect, rule FillRule, paint Paint) {
+	cur := r.curMatrix()
+	mi := r.addMatrix(cur)
+	pni := r.addPaint(paint)
+	idx := len(r.fills)
+	r.fills = append(r.fills, fillCmd{pathIdx: pi, paintIdx: pni, matIdx: mi, rule: rule})
+	r.ops = append(r.ops, opFill)
+	r.opIndex = append(r.opIndex, idx)
+	r.unionBounds(bounds.Transform(cur))
 }
 
-// Empty 判断场景是否不包含任何绘制指令
-// 返回: bool 是否为空
-func (s *Scene) Empty() bool {
-	return s == nil || len(s.ops) == 0
+// recordStroke 录制已完成路径入池的描边指令并更新场景保守包围盒
+// 入参: pi 路径索引, bounds 路径包围盒, style 描边样式, paint 着色器
+func (r *Recorder) recordStroke(pi int, bounds Rect, style StrokeStyle, paint Paint) {
+	cur := r.curMatrix()
+	cloned := cloneStrokeStyle(style)
+	mi := r.addMatrix(cur)
+	si := len(r.strokes)
+	r.strokes = append(r.strokes, cloned)
+	pni := r.addPaint(paint)
+	idx := len(r.strokeOps)
+	r.strokeOps = append(r.strokeOps, strokeCmd{pathIdx: pi, strokeIdx: si, paintIdx: pni, matIdx: mi})
+	r.ops = append(r.ops, opStroke)
+	r.opIndex = append(r.opIndex, idx)
+	w := cloned.Width
+	if !(w > 1 && w-w == 0) {
+		w = 1
+	}
+	pad := w * max(cloned.effectiveMiterLimit(), 1)
+	if !cloned.PenMatrix.IsZero() && !cloned.PenMatrix.IsIdentity() {
+		pad *= max(cloned.PenMatrix.MaxScale(), 1)
+	}
+	if bounds.Min.Finite() && bounds.Max.Finite() && bounds.Min.X <= bounds.Max.X && bounds.Min.Y <= bounds.Max.Y {
+		expanded := Rect{
+			Min: Point{X: bounds.Min.X - pad, Y: bounds.Min.Y - pad},
+			Max: Point{X: bounds.Max.X + pad, Y: bounds.Max.Y + pad},
+		}
+		r.unionBounds(expanded.Transform(cur))
+	}
 }
 
-// Bounds 返回场景所有图元的保守轴对齐包围盒
-// 返回: Rect 场景包围盒
-func (s *Scene) Bounds() Rect {
-	if s == nil {
-		return Rect{}
+// recordGlyphRun 执行字形运行指令的扁平Arena或零拷贝录制及保守包围盒更新
+// 入参: run 字形运行配置, paint 填充着色器, owned 是否零拷贝接管run.Glyphs所有权
+func (r *Recorder) recordGlyphRun(run GlyphRun, paint Paint, owned bool) {
+	if len(run.Glyphs) == 0 {
+		return
 	}
-	return s.bounds
-}
-
-// OpCount 返回场景指令总条数
-// 返回: int 指令条数
-func (s *Scene) OpCount() int {
-	if s == nil {
-		return 0
+	cur := r.curMatrix()
+	run.FontMatrix = normalizeMatrix(run.FontMatrix)
+	var span glyphRunSpan
+	if owned {
+		span = glyphRunSpan{start: -1}
+	} else {
+		start := len(r.glyphItems)
+		r.glyphItems = append(r.glyphItems, run.Glyphs...)
+		span = glyphRunSpan{start: start, end: len(r.glyphItems)}
+		run.Glyphs = nil
 	}
-	return len(s.ops)
-}
-
-// Play 按录制顺序将不可变场景回放至任意Target后端，响应Context取消
-// 入参: ctx 取消Context, target 消费后端
-// 返回: error 回放或取消错误
-func (s *Scene) Play(ctx context.Context, target Target) error {
-	if s == nil || target == nil {
-		return nil
+	mi := r.addMatrix(cur)
+	ri := len(r.glyphRuns)
+	r.glyphRuns = append(r.glyphRuns, run)
+	r.glyphSpans = append(r.glyphSpans, span)
+	pni := r.addPaint(paint)
+	idx := len(r.glyphCmds)
+	r.glyphCmds = append(r.glyphCmds, glyphRunCmd{runIdx: ri, paintIdx: pni, matIdx: mi})
+	r.ops = append(r.ops, opDrawGlyphRun)
+	r.opIndex = append(r.opIndex, idx)
+	if !run.Bounds.Empty() {
+		r.unionBounds(run.Bounds.Transform(cur))
+		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if run.Outline == nil {
+		return
 	}
-	for i, op := range s.ops {
-		if i&63 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
+	glyphs := run.Glyphs
+	if span.start >= 0 {
+		glyphs = r.glyphItems[span.start:span.end]
+	}
+	glyphBoxCache := make(map[uint32]Rect, min(len(glyphs), 64))
+	for _, g := range glyphs {
+		gb, ok := glyphBoxCache[g.GID]
+		if !ok {
+			if p, pok := run.Outline(g.GID); pok && !p.Empty() {
+				gb = p.Bounds()
 			}
+			glyphBoxCache[g.GID] = gb
 		}
-		idx := s.opIndex[i]
-		var err error
-		switch op {
-		case opFill:
-			c := s.fills[idx]
-			err = target.Fill(s.paths[c.pathIdx], c.rule, s.matrices[c.matIdx], s.paints[c.paintIdx])
-		case opStroke:
-			c := s.strokeOps[idx]
-			err = target.Stroke(s.paths[c.pathIdx], s.strokes[c.strokeIdx], s.matrices[c.matIdx], s.paints[c.paintIdx])
-		case opDrawImage:
-			c := s.images[idx]
-			err = target.DrawImage(s.surfaces[c.surfIdx], c.dst, s.matrices[c.matIdx], c.filter, c.opacity)
-		case opDrawMask:
-			c := s.images[idx]
-			err = target.DrawMask(s.surfaces[c.surfIdx], c.dst, s.matrices[c.matIdx], c.filter, s.paints[c.paintIdx])
-		case opDrawScene:
-			c := s.subCmds[idx]
-			err = target.DrawScene(s.subScenes[c.sceneIdx], s.matrices[c.matIdx], c.opacity)
-		case opPushLayer:
-			c := s.layerCmds[idx]
-			err = target.PushLayer(s.layers[c.layerIdx], s.matrices[c.matIdx])
-		case opPopLayer:
-			err = target.PopLayer()
-		case opPushTag:
-			err = target.PushTag(s.tags[idx])
-		case opPopTag:
-			err = target.PopTag()
-		case opDrawGlyphRun:
-			c := s.glyphCmds[idx]
-			run := s.glyphRuns[c.runIdx]
-			mat := s.matrices[c.matIdx]
-			paint := s.paints[c.paintIdx]
-			if gt, ok := target.(GlyphRunTarget); ok {
-				err = gt.DrawGlyphRun(run, mat, paint)
-			} else if run.Outline != nil {
-				for _, g := range run.Glyphs {
-					p, ok := run.Outline(g.GID)
-					if !ok || p.Empty() {
-						continue
-					}
-					tp := p.Transform(Translate(g.X, g.Y).Mul(run.FontMatrix))
-					if err = target.Fill(tp, run.Rule, mat, paint); err != nil {
-						break
-					}
-				}
-			}
-		}
-		if err != nil {
-			return err
+		if !gb.Empty() {
+			r.unionBounds(gb.Transform(cur.Mul(Translate(g.X, g.Y)).Mul(run.FontMatrix)))
 		}
 	}
-	return nil
 }
 
 // curMatrix 返回归一化后的当前录制变换矩阵，确保零值Recorder安全可用
@@ -854,4 +747,112 @@ func (r *Recorder) unionBounds(b Rect) {
 		return
 	}
 	r.bounds = r.bounds.Union(b)
+}
+
+// ID 返回场景稳定唯一标识，供GPU后端缓存命令缓冲
+// 返回: uint64 唯一标识
+func (s *Scene) ID() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.id
+}
+
+// Empty 判断场景是否不包含任何绘制指令
+// 返回: bool 是否为空
+func (s *Scene) Empty() bool {
+	return s == nil || len(s.ops) == 0
+}
+
+// Bounds 返回场景所有图元的保守轴对齐包围盒
+// 返回: Rect 场景包围盒
+func (s *Scene) Bounds() Rect {
+	if s == nil {
+		return Rect{}
+	}
+	return s.bounds
+}
+
+// OpCount 返回场景指令总条数
+// 返回: int 指令条数
+func (s *Scene) OpCount() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.ops)
+}
+
+// Play 按录制顺序将不可变场景回放至任意Target后端，响应Context取消
+// 入参: ctx 取消Context, target 消费后端
+// 返回: error 回放或取消错误
+func (s *Scene) Play(ctx context.Context, target Target) error {
+	if s == nil || target == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for i, op := range s.ops {
+		if i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		idx := s.opIndex[i]
+		var err error
+		switch op {
+		case opFill:
+			c := s.fills[idx]
+			err = target.Fill(s.paths[c.pathIdx], c.rule, s.matrices[c.matIdx], s.paints[c.paintIdx])
+		case opStroke:
+			c := s.strokeOps[idx]
+			err = target.Stroke(s.paths[c.pathIdx], s.strokes[c.strokeIdx], s.matrices[c.matIdx], s.paints[c.paintIdx])
+		case opDrawImage:
+			c := s.images[idx]
+			err = target.DrawImage(s.surfaces[c.surfIdx], c.dst, s.matrices[c.matIdx], c.filter, c.opacity)
+		case opDrawMask:
+			c := s.images[idx]
+			err = target.DrawMask(s.surfaces[c.surfIdx], c.dst, s.matrices[c.matIdx], c.filter, s.paints[c.paintIdx])
+		case opDrawScene:
+			c := s.subCmds[idx]
+			err = target.DrawScene(s.subScenes[c.sceneIdx], s.matrices[c.matIdx], c.opacity)
+		case opPushLayer:
+			c := s.layerCmds[idx]
+			err = target.PushLayer(s.layers[c.layerIdx], s.matrices[c.matIdx])
+		case opPopLayer:
+			err = target.PopLayer()
+		case opPushTag:
+			err = target.PushTag(s.tags[idx])
+		case opPopTag:
+			err = target.PopTag()
+		case opDrawGlyphRun:
+			c := s.glyphCmds[idx]
+			run := s.glyphRuns[c.runIdx]
+			mat := s.matrices[c.matIdx]
+			paint := s.paints[c.paintIdx]
+			if gt, ok := target.(GlyphRunTarget); ok {
+				err = gt.DrawGlyphRun(run, mat, paint)
+			} else if run.Outline != nil {
+				for gi, g := range run.Glyphs {
+					if gi&63 == 0 {
+						if err = ctx.Err(); err != nil {
+							break
+						}
+					}
+					p, ok := run.Outline(g.GID)
+					if !ok || p.Empty() {
+						continue
+					}
+					tp := p.Transform(Translate(g.X, g.Y).Mul(run.FontMatrix))
+					if err = target.Fill(tp, run.Rule, mat, paint); err != nil {
+						break
+					}
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

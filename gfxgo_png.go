@@ -389,11 +389,11 @@ func pngAdler32UpdateNoneRow(adler uint32, row []byte) uint32 {
 	return simdAdler32Update(s2<<16|s1, row)
 }
 
-// NewPNGStreamEncoder 创建支持全RFC 2083色彩类型、位深、辅助块与直接紧凑行写入的无损流式PNG编码器
+// NewPNGStreamEncoder 创建支持全色彩类型、位深、辅助块与直接紧凑行写入的无损流式PNG编码器
 // 入参: w 目标输出流, opts 流式编码配置
 // 返回: *PNGStreamEncoder 流式编码器, error 参数或写入错误
 func NewPNGStreamEncoder(w io.Writer, opts PNGStreamOptions) (*PNGStreamEncoder, error) {
-	if w == nil || opts.Width <= 0 || opts.Height <= 0 {
+	if w == nil || opts.Width <= 0 || opts.Height <= 0 || uint64(opts.Width) > math.MaxUint32 || uint64(opts.Height) > math.MaxUint32 {
 		return nil, ErrInvalid
 	}
 	colorType, bitDepth, bpp, rowLen, ok := resolvePNGStreamFormat(opts)
@@ -2322,27 +2322,16 @@ func pngZlibHeader(level int) [2]byte {
 	}
 }
 
-// validPNGKeyword 按RFC 2083校验PNG块关键字或ICC配置名是否合法（1..79字节可打印Latin-1且无首尾或连续空格）
+// validPNGKeyword 校验PNG块关键字或ICC配置名非空且不含破坏块分隔的NUL字节
 // 入参: s 待校验名称
-// 返回: bool 是否符合RFC 2083规范
+// 返回: bool 是否可安全写入NUL分隔字段
 func validPNGKeyword(s string) bool {
-	n := len(s)
-	if n == 0 || n > 79 || s[0] == ' ' || s[n-1] == ' ' {
+	if len(s) == 0 {
 		return false
 	}
-	prevSpace := false
-	for i := range n {
-		b := s[i]
-		if !((b >= 0x20 && b <= 0x7E) || b >= 0xA1) {
+	for i := range len(s) {
+		if s[i] == 0 {
 			return false
-		}
-		if b == ' ' {
-			if prevSpace {
-				return false
-			}
-			prevSpace = true
-		} else {
-			prevSpace = false
 		}
 	}
 	return true
@@ -3020,7 +3009,6 @@ func (sc *pngStreamScanner) scanRowsRange(pix []byte, width, stride, y0, y1 int,
 	hasLast := sc.hasLast
 	premul := sc.premul
 	knownOpaque := sc.knownOpaque
-	directKey := !premul || knownOpaque
 	prevRow := initPrevRow
 	hasPrevRow := len(prevRow) == rowBytes
 	for y := y0; y < y1; y++ {
@@ -3067,19 +3055,14 @@ func (sc *pngStreamScanner) scanRowsRange(pix []byte, width, stride, y0, y1 int,
 			lastPair = uint64(raw) | uint64(raw)<<32
 			hasLast = true
 			var key uint32
-			if directKey {
-				if !knownOpaque && raw>>24 != 255 {
+			if !premul || raw >= 0xFF000000 {
+				if !knownOpaque && raw < 0xFF000000 {
 					opaque = false
 				}
 				key = raw
 			} else {
-				a := byte(raw >> 24)
-				if a == 255 {
-					key = raw
-				} else {
-					opaque = false
-					key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), a, true)
-				}
+				opaque = false
+				key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), byte(raw>>24), true)
 			}
 			if gray {
 				if (key^(key>>8))&0xFFFF != 0 {
@@ -3292,8 +3275,12 @@ func (sc *pngStreamScanner) finish(totalPixels int64) pngScanResult {
 func (s *pngScanResult) lookupPaletteIndex(key uint32) byte {
 	slot := ((key * 0x9e3779b1) >> 23) & pngPalHashMask
 	for {
-		if s.hashKeys[slot] == key && s.hashVals[slot] != 0 {
-			return byte(s.hashVals[slot] - 1)
+		v := s.hashVals[slot]
+		if v == 0 {
+			return 0
+		}
+		if s.hashKeys[slot] == key {
+			return byte(v - 1)
 		}
 		slot = (slot + 1) & pngPalHashMask
 	}

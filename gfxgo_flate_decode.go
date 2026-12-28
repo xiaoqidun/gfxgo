@@ -96,7 +96,6 @@ type FlateReader struct {
 
 // ZlibReader 实现严格遵循RFC 1950的高速zlib流式解压器，内置SIMD加速Adler-32校验与FlateReader核心
 type ZlibReader struct {
-	src       io.Reader
 	fr        *FlateReader
 	adler     uint32
 	eof       bool
@@ -207,7 +206,6 @@ func ReleaseZlibReader(zr *ZlibReader) {
 		}
 		zr.fr = nil
 	}
-	zr.src = nil
 	zr.err = nil
 	zlibReaderGlobalPool.Put(zr)
 }
@@ -729,7 +727,6 @@ func (z *ZlibReader) Reset(r io.Reader) error {
 	if z == nil || r == nil {
 		return ErrInvalid
 	}
-	z.src = r
 	z.adler = 1
 	z.eof = false
 	z.checked = false

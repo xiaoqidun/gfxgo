@@ -17,6 +17,7 @@ package gfxgo
 import (
 	"image/color"
 	"math"
+	"reflect"
 )
 
 // 色域原色枚举
@@ -206,20 +207,55 @@ func FromStdColor(c color.Color) Color {
 // 入参: c 线性HDR颜色, peakNits 峰值亮度（0采用1000）
 // 返回: Color 映射到SDR范围的线性颜色
 func ToneMapHDR(c Color, peakNits float64) Color {
-	if c.R <= 1 && c.G <= 1 && c.B <= 1 && c.R >= 0 && c.G >= 0 && c.B >= 0 {
+	if c.R >= 0 && c.R <= 1 && c.G >= 0 && c.G <= 1 && c.B >= 0 && c.B <= 1 {
 		return c
 	}
+	if !(c.R > 1 || c.G > 1 || c.B > 1) {
+		return Color{R: clampUnit32(c.R), G: clampUnit32(c.G), B: clampUnit32(c.B), A: c.A}
+	}
 	scale := peakNits / 203.0
-	if scale <= 1 {
+	if !(scale > 1) {
 		scale = 4.926
 	}
 	lum := 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
-	if lum <= 1e-6 {
+	if !(lum > 1e-6) {
 		return Color{R: clampUnit32(c.R), G: clampUnit32(c.G), B: clampUnit32(c.B), A: c.A}
 	}
 	mapped := lum * (1 + lum/(scale*scale)) / (1 + lum)
 	gain := float32(mapped / lum)
 	return Color{R: clampUnit32(c.R * gain), G: clampUnit32(c.G * gain), B: clampUnit32(c.B * gain), A: c.A}
+}
+
+// sameColorSpace 安全判断两个色彩空间是否等价，对不可比较自定义Transform保守返回false
+// 入参: a 色彩空间A, b 色彩空间B
+// 返回: bool 是否等价
+func sameColorSpace(a, b ColorSpace) bool {
+	if a.Primaries != b.Primaries || a.Transfer != b.Transfer || a.Gamma != b.Gamma {
+		return false
+	}
+	if a.Transform == nil && b.Transform == nil {
+		return true
+	}
+	if a.Transform == nil || b.Transform == nil {
+		return false
+	}
+	return equalColorTransform(a.Transform, b.Transform)
+}
+
+// equalColorTransform 安全比对两个非空ColorTransform实例，不可比较类型保守返回false
+// 入参: a 变换A, b 变换B
+// 返回: bool 是否相等
+func equalColorTransform(a, b ColorTransform) (eq bool) {
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			eq = false
+		}
+	}()
+	return a == b
 }
 
 // decodeTransfer 按传递函数将编码分量解码为线性亮度
@@ -275,7 +311,7 @@ func encodeTransfer(cs ColorSpace, v float64) float64 {
 	}
 }
 
-// srgbToLinearFast 通过256项查找表与线性插值快速将[0,1]内sRGB分量解码为线性亮度，越界回退精确公式
+// srgbToLinearFast 通过256段查找表与线性插值快速将[0,1]内sRGB分量解码为线性亮度，越界回退精确公式
 // 入参: v sRGB分量
 // 返回: float32 线性分量
 func srgbToLinearFast(v float32) float32 {
@@ -289,7 +325,7 @@ func srgbToLinearFast(v float32) float32 {
 	return float32(srgbToLinear(float64(v)))
 }
 
-// linearToSRGBFast 通过4096项查找表与线性插值快速将[0,1]内线性亮度编码为sRGB分量，暗部与越界使用精确公式
+// linearToSRGBFast 通过4096段查找表与线性插值快速将[0,1]内线性亮度编码为sRGB分量，暗部与越界使用精确公式
 // 入参: v 线性分量
 // 返回: float32 sRGB分量
 func linearToSRGBFast(v float32) float32 {
@@ -335,7 +371,7 @@ func linearToSRGB(v float64) float64 {
 	return 1.055*math.Pow(v, 1.0/2.4) - 0.055
 }
 
-// rec2020ToLinearFast 通过256项查找表与线性插值快速将[0,1]内ITU-R BT.2020分量解码为线性亮度，暗部与越界使用精确公式
+// rec2020ToLinearFast 通过256段查找表与线性插值快速将[0,1]内ITU-R BT.2020分量解码为线性亮度，暗部与越界使用精确公式
 // 入参: v BT.2020分量
 // 返回: float32 线性分量
 func rec2020ToLinearFast(v float32) float32 {
@@ -355,7 +391,7 @@ func rec2020ToLinearFast(v float32) float32 {
 	return float32(rec2020ToLinear(float64(v)))
 }
 
-// linearToRec2020Fast 通过4096项查找表与线性插值快速将[0,1]内线性亮度编码为ITU-R BT.2020分量，暗部与越界使用精确公式
+// linearToRec2020Fast 通过4096段查找表与线性插值快速将[0,1]内线性亮度编码为ITU-R BT.2020分量，暗部与越界使用精确公式
 // 入参: v 线性分量
 // 返回: float32 BT.2020分量
 func linearToRec2020Fast(v float32) float32 {

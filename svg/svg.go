@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"image"
 	"image/color"
@@ -32,7 +33,7 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// 路径合并策略、光栅回退默认参数与内部定义ID前缀常量
+// 路径合并策略、光栅回退默认参数、长定义哈希阈值与内部定义ID前缀常量
 const (
 	PathMergeOff PathMergeMode = iota
 	PathMergeAuto
@@ -40,6 +41,7 @@ const (
 	defaultFallbackDPI        = 150.0
 	fallbackPlatformMaxPixels = int64(((uint64(1) << (31 + (^uint(0)>>63)*16)) - 1) / 4)
 	defIDPrefix               = "_d"
+	defHashKeyThreshold       = 256
 )
 
 // SVG容器帧类型枚举
@@ -103,11 +105,12 @@ type ForeignObject struct {
 	RawXML []byte
 }
 
-// DecodeOptions 配置SVG解析与场景构建的物理分辨率、默认视口、继承色与可选扩展回调
+// DecodeOptions 配置SVG解析与场景构建的物理分辨率、默认视口、资源限额、继承色与可选扩展回调
 type DecodeOptions struct {
 	DPI                  float64
 	DefaultWidth         float64
 	DefaultHeight        float64
+	Limits               gfxgo.Limits
 	CurrentColor         *gfxgo.Color
 	ResolveImage         func(ctx context.Context, href string) (*gfxgo.Surface, error)
 	ResolveText          func(ctx context.Context, span TextSpan) (gfxgo.Path, error)
@@ -138,14 +141,15 @@ type frameKind uint8
 
 // containerFrame 描述统一XML容器栈中的单个图层或语义标签节点，支持交错安全拆分重开与局部捕获
 type containerFrame struct {
-	kind        frameKind
-	openXML     string
-	reopenXML   string
-	closeXML    string
-	hidden      bool
-	capture     bool
-	captureRoot bool
-	deferred    bool
+	kind         frameKind
+	openXML      string
+	reopenXML    string
+	closeXML     string
+	hidden       bool
+	capture      bool
+	captureRoot  bool
+	deferred     bool
+	filterMargin int
 }
 
 // layerScanEntry 记录场景复杂度预扫描中的活动图层序号与隔离边界标记
@@ -163,10 +167,11 @@ type layerComplexityScanner struct {
 	rootBackdrop  bool
 }
 
-// defRegistry 维护文档级defs缓冲、内容去重索引、全文档ID占用集合、复用的PNG编码器与图像掩码字形缓存
+// defRegistry 维护文档级defs缓冲、短长模板双表内容去重索引、全文档ID占用集合、复用的PNG编码器与图像掩码字形缓存
 type defRegistry struct {
 	nextID     int
 	ids        map[string]string
+	largeIDs   map[[32]byte]string
 	usedIDs    map[string]struct{}
 	buf        bytes.Buffer
 	pngEnc     *gfxgo.PNGEncoder
@@ -177,34 +182,37 @@ type defRegistry struct {
 
 // encoder 实现gfxgo.Target与gfxgo.GlyphRunTarget接口，单遍构建SVG 2 defs定义区与正文图元流
 type encoder struct {
-	ctx           context.Context
-	opts          EncodeOptions
-	rootMat       gfxgo.Matrix
-	viewport      gfxgo.Rect
-	width         float64
-	height        float64
-	prec          int
-	fallbackDPI   float64
-	merge         PathMergeOptions
-	defs          *defRegistry
-	body          bytes.Buffer
-	frames        []containerFrame
-	hiddenDepth   int
-	layerSeq      int
-	captureLayers map[int]bool
-	captureDepth  int
-	captureRec    *gfxgo.Recorder
-	captureSpec   gfxgo.LayerSpec
-	captureMat    gfxgo.Matrix
-	captureBlend  string
-	hasPending    bool
-	pendingFill   string
-	pendingData   []byte
-	pendingCursor pathCursor
-	pendingBox    fixedBox
-	pendingOps    int
-	numBuf        [64]byte
-	pathBuf       []byte
+	ctx                 context.Context
+	opts                EncodeOptions
+	rootMat             gfxgo.Matrix
+	viewport            gfxgo.Rect
+	width               float64
+	height              float64
+	prec                int
+	fallbackDPI         float64
+	merge               PathMergeOptions
+	defs                *defRegistry
+	body                bytes.Buffer
+	frames              []containerFrame
+	hiddenDepth         int
+	layerSeq            int
+	captureLayers       map[int]bool
+	captureDepth        int
+	captureRec          *gfxgo.Recorder
+	captureSpec         gfxgo.LayerSpec
+	captureMat          gfxgo.Matrix
+	captureBlend        string
+	captureFilterCur    int
+	captureFilterMax    int
+	captureGlobalFilter bool
+	hasPending          bool
+	pendingFill         string
+	pendingData         []byte
+	pendingCursor       pathCursor
+	pendingBox          fixedBox
+	pendingOps          int
+	numBuf              [64]byte
+	pathBuf             []byte
 }
 
 // Encode 将不可变gfxgo.Scene序列化为紧凑SVG 2矢量文档
@@ -232,17 +240,26 @@ func Encode(ctx context.Context, scene *gfxgo.Scene, w io.Writer, opts EncodeOpt
 	if rootMat.IsZero() {
 		rootMat = gfxgo.Identity()
 	}
+	validDim := func(v float64) bool {
+		return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
 	width, height := opts.Width, opts.Height
-	if (width <= 0 || height <= 0) && scene != nil {
+	if !validDim(width) {
+		width = 0
+	}
+	if !validDim(height) {
+		height = 0
+	}
+	if (width == 0 || height == 0) && scene != nil {
 		b := scene.Bounds()
 		if !b.Empty() && !rootMat.IsIdentity() {
 			b = b.Transform(rootMat)
 		}
-		if width <= 0 {
-			width = max(b.Max.X, 0)
+		if width == 0 && validDim(b.Max.X) {
+			width = b.Max.X
 		}
-		if height <= 0 {
-			height = max(b.Max.Y, 0)
+		if height == 0 && validDim(b.Max.Y) {
+			height = b.Max.Y
 		}
 	}
 	var vp gfxgo.Rect
@@ -820,81 +837,6 @@ func (s *layerComplexityScanner) PopTag() error {
 	return nil
 }
 
-// viewportRect 返回当前编码器有效设备视口矩形（支持负坐标子视口）
-// 返回: gfxgo.Rect 视口矩形
-func (e *encoder) viewportRect() gfxgo.Rect {
-	if !e.viewport.Empty() {
-		return e.viewport
-	}
-	if e.width > 0 && e.height > 0 {
-		return gfxgo.RectXYWH(0, 0, e.width, e.height)
-	}
-	return gfxgo.Rect{}
-}
-
-// encodeScene 预扫描并编码完整场景（含可选背景色），遇不可隔离背景依赖层自动走整场安全光栅合成
-// 入参: scene 源场景, bg 可选背景色
-// 返回: error 导出或取消错误
-func (e *encoder) encodeScene(scene *gfxgo.Scene, bg *gfxgo.Color) error {
-	rootBackdrop, captureLayers, err := scanSceneComplexity(e.ctx, scene)
-	if err != nil {
-		return err
-	}
-	if rootBackdrop && scene != nil && !scene.Empty() {
-		bounds := e.viewportRect()
-		if bounds.Empty() {
-			bounds = scene.Bounds()
-			if !bounds.Empty() && !e.rootMat.IsIdentity() {
-				bounds = bounds.Transform(e.rootMat)
-			}
-		}
-		if !bounds.Empty() {
-			return e.rasterizeRootSceneFallback(scene, bounds, bg)
-		}
-		return nil
-	}
-	if bg != nil && bg.A > 0 {
-		vp := e.viewportRect()
-		if !vp.Empty() {
-			hex, a := formatHexColor(*bg)
-			e.body.WriteString(`<rect`)
-			if vp.Min.X != 0 {
-				e.body.WriteString(` x="`)
-				e.writeNum(&e.body, vp.Min.X)
-				e.body.WriteByte('"')
-			}
-			if vp.Min.Y != 0 {
-				e.body.WriteString(` y="`)
-				e.writeNum(&e.body, vp.Min.Y)
-				e.body.WriteByte('"')
-			}
-			e.body.WriteString(` width="`)
-			e.writeNum(&e.body, vp.Width())
-			e.body.WriteString(`" height="`)
-			e.writeNum(&e.body, vp.Height())
-			e.body.WriteString(`" fill="`)
-			e.body.WriteString(hex)
-			e.body.WriteByte('"')
-			if a < 1-1e-4 {
-				e.body.WriteString(` fill-opacity="`)
-				e.writeNum(&e.body, float64(a))
-				e.body.WriteByte('"')
-			}
-			e.body.WriteString(`/>`)
-		}
-	}
-	if scene == nil {
-		return nil
-	}
-	e.layerSeq = 0
-	e.captureLayers = captureLayers
-	if err := scene.Play(e.ctx, e); err != nil {
-		return err
-	}
-	e.finishFragment()
-	return nil
-}
-
 // Fill 输出矢量路径填充元素，支持合并纯色路径并对不可原生表达着色器执行局部光栅回退
 // 入参: path 路径, rule 填充规则, matrix 变换矩阵, paint 着色器
 // 返回: error 导出或取消错误
@@ -925,79 +867,6 @@ func (e *encoder) Fill(path gfxgo.Path, rule gfxgo.FillRule, matrix gfxgo.Matrix
 		return nil
 	}
 	return e.emitFillPath(path, rule, totalMat, paint.Kind == gfxgo.PaintSolid, fillAttr, opacity)
-}
-
-// emitFillPath 将已解析着色器的路径按合并策略或独立path元素写出
-// 入参: path 源路径, rule 填充规则, totalMat 设备变换矩阵, isSolid 是否纯色, fillAttr fill属性值, opacity 附加透明度
-// 返回: error 导出错误
-func (e *encoder) emitFillPath(path gfxgo.Path, rule gfxgo.FillRule, totalMat gfxgo.Matrix, isSolid bool, fillAttr string, opacity float32) error {
-	devPath := path
-	if !totalMat.IsIdentity() {
-		devPath = path.Transform(totalMat)
-		if devPath.Empty() {
-			return nil
-		}
-	}
-	if e.merge.Mode != PathMergeOff && isSolid && rule == gfxgo.FillNonZero && opacity >= 1-1e-4 {
-		if scale := quantScale(e.prec); scale > 0 {
-			curves := devPath.ToCurves(math.Pow(10, -float64(e.prec)) * 0.5)
-			if box, ops, ok := inspectCompactPath(curves, float64(scale)); ok {
-				if e.merge.Mode == PathMergeFull {
-					if e.hasPending && e.pendingFill != fillAttr {
-						e.flushPendingFill()
-					}
-					if !e.hasPending {
-						e.hasPending = true
-						e.pendingFill = fillAttr
-						e.pendingCursor = pathCursor{}
-						e.pendingData = e.pendingData[:0]
-					}
-					e.pendingData = appendCompactPath(e.pendingData, curves, e.prec, scale, &e.pendingCursor)
-					e.pendingOps += ops
-					return nil
-				}
-				maxExt := int64(math.Round(e.merge.MaxExtent * float64(scale)))
-				if e.hasPending && e.pendingFill == fillAttr {
-					uMinX, uMinY := min(e.pendingBox.minX, box.minX), min(e.pendingBox.minY, box.minY)
-					uMaxX, uMaxY := max(e.pendingBox.maxX, box.maxX), max(e.pendingBox.maxY, box.maxY)
-					if uMaxX-uMinX <= maxExt && uMaxY-uMinY <= maxExt && e.pendingOps+ops <= e.merge.MaxOps && len(e.pendingData) < e.merge.MaxBytes {
-						e.pendingBox = fixedBox{minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY}
-						e.pendingData = appendCompactPath(e.pendingData, curves, e.prec, scale, &e.pendingCursor)
-						e.pendingOps += ops
-						return nil
-					}
-				}
-				e.flushPendingFill()
-				e.hasPending = true
-				e.pendingFill = fillAttr
-				e.pendingBox = box
-				e.pendingOps = ops
-				e.pendingCursor = pathCursor{}
-				e.pendingData = appendCompactPath(e.pendingData[:0], curves, e.prec, scale, &e.pendingCursor)
-				return nil
-			}
-		}
-	}
-	e.flushPendingFill()
-	d := e.encodePathBytes(devPath)
-	if len(d) == 0 {
-		return nil
-	}
-	e.body.WriteString(`<path d="`)
-	e.body.Write(d)
-	e.body.WriteString(`" fill="`)
-	e.body.WriteString(fillAttr)
-	e.body.WriteByte('"')
-	if opacity < 1-1e-4 {
-		e.body.WriteString(` fill-opacity="`)
-		e.writeNum(&e.body, float64(opacity))
-		e.body.WriteByte('"')
-	}
-	if rule == gfxgo.FillEvenOdd {
-		e.body.WriteString(` fill-rule="evenodd"`)
-	}
-	e.body.WriteString(`/>`)
-	return nil
 }
 
 // Stroke 输出矢量路径描边元素，非等比变换或特殊对齐线帽自动展开为轮廓，复杂着色器走局部光栅回退
@@ -1292,7 +1161,7 @@ func (e *encoder) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo
 		rec := gfxgo.NewRecorder()
 		rec.SetMatrix(totalMat)
 		rec.DrawImage(surface, dst, filter, opacity)
-		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat))
+		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat), false, nil)
 	}
 	e.flushPendingFill()
 	href, err := e.surfaceHref(surface)
@@ -1323,7 +1192,7 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 		rec := gfxgo.NewRecorder()
 		rec.SetMatrix(totalMat)
 		rec.DrawMask(mask, dst, filter, paint)
-		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat))
+		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat), false, nil)
 	}
 	if paint.Kind == gfxgo.PaintSolid && e.opts.ImageHref == nil {
 		if paint.Color.A <= 0 {
@@ -1359,7 +1228,7 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 		rec := gfxgo.NewRecorder()
 		rec.SetMatrix(totalMat)
 		rec.DrawMask(mask, dst, filter, paint)
-		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat))
+		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat), false, nil)
 	}
 	fillAttr, opacity, ok, err := e.resolvePaint(paint, gfxgo.Identity())
 	if err != nil {
@@ -1369,7 +1238,7 @@ func (e *encoder) DrawMask(mask *gfxgo.Surface, dst gfxgo.Rect, matrix gfxgo.Mat
 		rec := gfxgo.NewRecorder()
 		rec.SetMatrix(totalMat)
 		rec.DrawMask(mask, dst, filter, paint)
-		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat))
+		return e.rasterizeSceneFallback(rec.Finish(), dst.Transform(totalMat), false, nil)
 	}
 	if fillAttr == "" {
 		return nil
@@ -1495,10 +1364,11 @@ func (e *encoder) PushLayer(spec gfxgo.LayerSpec, matrix gfxgo.Matrix) error {
 	}
 	totalMat := mulNormMatrix(e.rootMat, matrix)
 	if e.captureDepth > 0 {
+		fm := e.recordCaptureFilter(spec.Filter)
 		e.captureRec.SetMatrix(totalMat)
 		e.captureRec.PushLayer(spec)
 		e.captureDepth++
-		e.frames = append(e.frames, containerFrame{kind: frameLayer, capture: true})
+		e.frames = append(e.frames, containerFrame{kind: frameLayer, capture: true, filterMargin: fm})
 		return nil
 	}
 	if layerNeedsRaster(spec) || e.captureLayers[seq] {
@@ -1515,8 +1385,12 @@ func (e *encoder) PushLayer(spec gfxgo.LayerSpec, matrix gfxgo.Matrix) error {
 		e.captureSpec = innerSpec
 		e.captureMat = totalMat
 		e.captureBlend = outerBlend
+		e.captureFilterCur = 0
+		e.captureFilterMax = 0
+		e.captureGlobalFilter = false
+		fm := e.recordCaptureFilter(innerSpec.Filter)
 		e.captureDepth = 1
-		e.frames = append(e.frames, containerFrame{kind: frameLayer, capture: true, captureRoot: true})
+		e.frames = append(e.frames, containerFrame{kind: frameLayer, capture: true, captureRoot: true, filterMargin: fm})
 		return nil
 	}
 	e.flushPendingFill()
@@ -1572,31 +1446,36 @@ func (e *encoder) PushLayer(spec gfxgo.LayerSpec, matrix gfxgo.Matrix) error {
 		e.frames = append(e.frames, containerFrame{kind: frameLayer, hidden: true})
 		return nil
 	}
-	var attrs bytes.Buffer
-	if clipID != "" {
-		attrs.WriteString(` clip-path="url(#`)
-		attrs.WriteString(clipID)
-		attrs.WriteString(`)"`)
+	var outerAttrs bytes.Buffer
+	var innerClipID string
+	if boundsClipID != "" && clipID != "" {
+		outerAttrs.WriteString(` clip-path="url(#`)
+		outerAttrs.WriteString(boundsClipID)
+		outerAttrs.WriteString(`)"`)
+		innerClipID = clipID
+	} else if clipID != "" {
+		outerAttrs.WriteString(` clip-path="url(#`)
+		outerAttrs.WriteString(clipID)
+		outerAttrs.WriteString(`)"`)
 	} else if boundsClipID != "" {
-		attrs.WriteString(` clip-path="url(#`)
-		attrs.WriteString(boundsClipID)
-		attrs.WriteString(`)"`)
-		boundsClipID = ""
+		outerAttrs.WriteString(` clip-path="url(#`)
+		outerAttrs.WriteString(boundsClipID)
+		outerAttrs.WriteString(`)"`)
 	}
 	if spec.Opacity != nil && *spec.Opacity < 1-1e-4 {
-		attrs.WriteString(` opacity="`)
-		e.writeNum(&attrs, max(0, min(1, float64(*spec.Opacity))))
-		attrs.WriteByte('"')
+		outerAttrs.WriteString(` opacity="`)
+		e.writeNum(&outerAttrs, max(0, min(1, float64(*spec.Opacity))))
+		outerAttrs.WriteByte('"')
 	}
 	if blend := svgBlendName(spec.Blend); blend != "" {
-		attrs.WriteString(` style="mix-blend-mode:`)
-		attrs.WriteString(blend)
+		outerAttrs.WriteString(` style="mix-blend-mode:`)
+		outerAttrs.WriteString(blend)
 		if spec.Isolated {
-			attrs.WriteString(`;isolation:isolate`)
+			outerAttrs.WriteString(`;isolation:isolate`)
 		}
-		attrs.WriteByte('"')
+		outerAttrs.WriteByte('"')
 	} else if spec.Isolated {
-		attrs.WriteString(` style="isolation:isolate"`)
+		outerAttrs.WriteString(` style="isolation:isolate"`)
 	}
 	if spec.Mask != nil {
 		maskID, invisible, err := e.defineSoftMask(spec.Mask, totalMat, clipBounds)
@@ -1609,26 +1488,26 @@ func (e *encoder) PushLayer(spec gfxgo.LayerSpec, matrix gfxgo.Matrix) error {
 			return nil
 		}
 		if maskID != "" {
-			attrs.WriteString(` mask="url(#`)
-			attrs.WriteString(maskID)
-			attrs.WriteString(`)"`)
+			outerAttrs.WriteString(` mask="url(#`)
+			outerAttrs.WriteString(maskID)
+			outerAttrs.WriteString(`)"`)
 		}
 	}
-	if boundsClipID == "" && attrs.Len() == 0 {
+	if innerClipID == "" && outerAttrs.Len() == 0 {
 		e.frames = append(e.frames, containerFrame{kind: frameLayer})
 		return nil
 	}
 	var openBuf bytes.Buffer
 	closeStr := `</g>`
-	if boundsClipID != "" {
+	openBuf.WriteString(`<g`)
+	openBuf.Write(outerAttrs.Bytes())
+	openBuf.WriteByte('>')
+	if innerClipID != "" {
 		openBuf.WriteString(`<g clip-path="url(#`)
-		openBuf.WriteString(boundsClipID)
+		openBuf.WriteString(innerClipID)
 		openBuf.WriteString(`)">`)
 		closeStr = `</g></g>`
 	}
-	openBuf.WriteString(`<g`)
-	openBuf.Write(attrs.Bytes())
-	openBuf.WriteByte('>')
 	openStr := openBuf.String()
 	e.body.WriteString(openStr)
 	e.frames = append(e.frames, containerFrame{
@@ -1646,12 +1525,16 @@ func (e *encoder) PopLayer() error {
 	return e.popFrame(frameLayer)
 }
 
-// PushTag 输出安全合法的SVG语义分组元素，严格校验并去重NCName标识，防止与defs内部ID碰撞
+// PushTag 输出安全合法的SVG语义分组元素，隐藏图层内延迟丢弃且不占用ID集合，防止与defs内部ID碰撞
 // 入参: tag 标签信息
 // 返回: error 导出或取消错误
 func (e *encoder) PushTag(tag gfxgo.Tag) error {
 	if err := e.ctx.Err(); err != nil {
 		return err
+	}
+	if e.hiddenDepth > 0 {
+		e.frames = append(e.frames, containerFrame{kind: frameTag, deferred: true})
+		return nil
 	}
 	if e.captureDepth == 0 {
 		e.flushPendingFill()
@@ -1734,6 +1617,176 @@ func (e *encoder) PopTag() error {
 	return e.popFrame(frameTag)
 }
 
+// viewportRect 返回当前编码器有效设备视口矩形（支持负坐标子视口）
+// 返回: gfxgo.Rect 视口矩形
+func (e *encoder) viewportRect() gfxgo.Rect {
+	if !e.viewport.Empty() {
+		return e.viewport
+	}
+	if e.width > 0 && e.height > 0 {
+		return gfxgo.RectXYWH(0, 0, e.width, e.height)
+	}
+	return gfxgo.Rect{}
+}
+
+// encodeScene 预扫描并编码完整场景（含可选背景色），遇不可隔离背景依赖层自动走整场安全光栅合成
+// 入参: scene 源场景, bg 可选背景色
+// 返回: error 导出或取消错误
+func (e *encoder) encodeScene(scene *gfxgo.Scene, bg *gfxgo.Color) error {
+	rootBackdrop, captureLayers, err := scanSceneComplexity(e.ctx, scene)
+	if err != nil {
+		return err
+	}
+	if rootBackdrop && scene != nil && !scene.Empty() {
+		bounds := e.viewportRect()
+		if bounds.Empty() {
+			bounds = scene.Bounds()
+			if !bounds.Empty() && !e.rootMat.IsIdentity() {
+				bounds = bounds.Transform(e.rootMat)
+			}
+		}
+		if !bounds.Empty() {
+			return e.rasterizeSceneFallback(scene, bounds, true, bg)
+		}
+		return nil
+	}
+	if bg != nil && bg.A > 0 {
+		vp := e.viewportRect()
+		if !vp.Empty() {
+			hex, a := formatHexColor(*bg)
+			e.body.WriteString(`<rect`)
+			if vp.Min.X != 0 {
+				e.body.WriteString(` x="`)
+				e.writeNum(&e.body, vp.Min.X)
+				e.body.WriteByte('"')
+			}
+			if vp.Min.Y != 0 {
+				e.body.WriteString(` y="`)
+				e.writeNum(&e.body, vp.Min.Y)
+				e.body.WriteByte('"')
+			}
+			e.body.WriteString(` width="`)
+			e.writeNum(&e.body, vp.Width())
+			e.body.WriteString(`" height="`)
+			e.writeNum(&e.body, vp.Height())
+			e.body.WriteString(`" fill="`)
+			e.body.WriteString(hex)
+			e.body.WriteByte('"')
+			if a < 1-1e-4 {
+				e.body.WriteString(` fill-opacity="`)
+				e.writeNum(&e.body, float64(a))
+				e.body.WriteByte('"')
+			}
+			e.body.WriteString(`/>`)
+		}
+	}
+	if scene == nil {
+		return nil
+	}
+	e.layerSeq = 0
+	e.captureLayers = captureLayers
+	if err := scene.Play(e.ctx, e); err != nil {
+		return err
+	}
+	e.finishFragment()
+	return nil
+}
+
+// emitFillPath 将已解析着色器的路径按合并策略或独立path元素写出
+// 入参: path 源路径, rule 填充规则, totalMat 设备变换矩阵, isSolid 是否纯色, fillAttr fill属性值, opacity 附加透明度
+// 返回: error 导出错误
+func (e *encoder) emitFillPath(path gfxgo.Path, rule gfxgo.FillRule, totalMat gfxgo.Matrix, isSolid bool, fillAttr string, opacity float32) error {
+	devPath := path
+	if !totalMat.IsIdentity() {
+		devPath = path.Transform(totalMat)
+		if devPath.Empty() {
+			return nil
+		}
+	}
+	if e.merge.Mode != PathMergeOff && isSolid && rule == gfxgo.FillNonZero && opacity >= 1-1e-4 {
+		if scale := quantScale(e.prec); scale > 0 {
+			curves := devPath.ToCurves(math.Pow(10, -float64(e.prec)) * 0.5)
+			if box, ops, ok := inspectCompactPath(curves, float64(scale)); ok {
+				if e.merge.Mode == PathMergeFull {
+					if e.hasPending && e.pendingFill != fillAttr {
+						e.flushPendingFill()
+					}
+					if !e.hasPending {
+						e.hasPending = true
+						e.pendingFill = fillAttr
+						e.pendingCursor = pathCursor{}
+						e.pendingData = e.pendingData[:0]
+					}
+					e.pendingData = appendCompactPath(e.pendingData, curves, e.prec, scale, &e.pendingCursor)
+					e.pendingOps += ops
+					return nil
+				}
+				maxExt := int64(math.Round(e.merge.MaxExtent * float64(scale)))
+				if e.hasPending && e.pendingFill == fillAttr {
+					uMinX, uMinY := min(e.pendingBox.minX, box.minX), min(e.pendingBox.minY, box.minY)
+					uMaxX, uMaxY := max(e.pendingBox.maxX, box.maxX), max(e.pendingBox.maxY, box.maxY)
+					if uMaxX-uMinX <= maxExt && uMaxY-uMinY <= maxExt && e.pendingOps+ops <= e.merge.MaxOps && len(e.pendingData) < e.merge.MaxBytes {
+						e.pendingBox = fixedBox{minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY}
+						e.pendingData = appendCompactPath(e.pendingData, curves, e.prec, scale, &e.pendingCursor)
+						e.pendingOps += ops
+						return nil
+					}
+				}
+				e.flushPendingFill()
+				e.hasPending = true
+				e.pendingFill = fillAttr
+				e.pendingBox = box
+				e.pendingOps = ops
+				e.pendingCursor = pathCursor{}
+				e.pendingData = appendCompactPath(e.pendingData[:0], curves, e.prec, scale, &e.pendingCursor)
+				return nil
+			}
+		}
+	}
+	e.flushPendingFill()
+	d := e.encodePathBytes(devPath)
+	if len(d) == 0 {
+		return nil
+	}
+	e.body.WriteString(`<path d="`)
+	e.body.Write(d)
+	e.body.WriteString(`" fill="`)
+	e.body.WriteString(fillAttr)
+	e.body.WriteByte('"')
+	if opacity < 1-1e-4 {
+		e.body.WriteString(` fill-opacity="`)
+		e.writeNum(&e.body, float64(opacity))
+		e.body.WriteByte('"')
+	}
+	if rule == gfxgo.FillEvenOdd {
+		e.body.WriteString(` fill-rule="evenodd"`)
+	}
+	e.body.WriteString(`/>`)
+	return nil
+}
+
+// recordCaptureFilter 累计捕获层及其嵌套子图层的局部滤镜边距或全局滤镜标记，避免阴影模糊被截断
+// 入参: f 图层滤镜
+// 返回: int 本层贡献的局部滤镜边距
+func (e *encoder) recordCaptureFilter(f gfxgo.Filter) int {
+	if f == nil {
+		return 0
+	}
+	if lf, ok := f.(gfxgo.LocalFilter); ok && isZeroPreservingSVGFilter(f) {
+		m := lf.FilterMargin()
+		if m > 0 {
+			e.captureFilterCur += m
+			if e.captureFilterCur > e.captureFilterMax {
+				e.captureFilterMax = e.captureFilterCur
+			}
+			return m
+		}
+		return 0
+	}
+	e.captureGlobalFilter = true
+	return 0
+}
+
 // popFrame 从统一容器栈中安全弹出最近同类容器帧，交错弹出时逆序闭合上方容器并在移除后正序无重ID重开
 // 入参: targetKind 待弹出容器类别
 // 返回: error 局部光栅化或导出错误
@@ -1754,6 +1807,7 @@ func (e *encoder) popFrame(targetKind frameKind) error {
 			if e.captureRec != nil {
 				e.captureRec.PopLayer()
 			}
+			e.captureFilterCur = max(e.captureFilterCur-target.filterMargin, 0)
 			e.captureDepth--
 			copy(e.frames[idx:], e.frames[idx+1:])
 			e.frames = e.frames[:len(e.frames)-1]
@@ -1833,17 +1887,22 @@ func (e *encoder) closeFramesTo(base int) {
 	}
 }
 
-// flushCaptureLayer 结束当前局部复杂图层捕获，按滤镜边距与裁剪边界安全光栅化并输出为SVG image元素
+// flushCaptureLayer 结束当前局部复杂图层捕获，按累计滤镜边距与裁剪边界安全光栅化并输出为SVG image元素
 // 返回: error 光栅化或取消错误
 func (e *encoder) flushCaptureLayer() error {
 	rec := e.captureRec
 	spec := e.captureSpec
 	mat := e.captureMat
 	blend := e.captureBlend
+	filterMax := e.captureFilterMax
+	globalFilter := e.captureGlobalFilter
 	e.captureRec = nil
 	e.captureSpec = gfxgo.LayerSpec{}
 	e.captureMat = gfxgo.Matrix{}
 	e.captureBlend = ""
+	e.captureFilterCur = 0
+	e.captureFilterMax = 0
+	e.captureGlobalFilter = false
 	if rec == nil {
 		return nil
 	}
@@ -1852,19 +1911,17 @@ func (e *encoder) flushCaptureLayer() error {
 		return nil
 	}
 	bounds := sub.Bounds()
-	if spec.Filter != nil {
-		if lf, ok := spec.Filter.(gfxgo.LocalFilter); ok && isZeroPreservingSVGFilter(spec.Filter) {
-			if m := lf.FilterMargin(); m > 0 {
-				scale := e.fallbackDPI / unitBaseDPI(e.opts.Unit)
-				if !(scale > 0) || math.IsInf(scale, 0) {
-					scale = 1
-				}
-				pad := max(float64(m), float64(m)/scale) + 1
-				bounds = bounds.Expand(pad, pad)
-			}
-		} else if vp := e.viewportRect(); !vp.Empty() {
+	if globalFilter {
+		if vp := e.viewportRect(); !vp.Empty() {
 			bounds = vp
 		}
+	} else if filterMax > 0 {
+		scale := e.fallbackDPI / unitBaseDPI(e.opts.Unit)
+		if !(scale > 0) || math.IsInf(scale, 0) {
+			scale = 1
+		}
+		pad := max(float64(filterMax), float64(filterMax)/scale) + 1
+		bounds = bounds.Expand(pad, pad)
 	}
 	if spec.Bounds != nil {
 		if spec.Bounds.Empty() {
@@ -1885,7 +1942,7 @@ func (e *encoder) flushCaptureLayer() error {
 		e.body.WriteString(blend)
 		e.body.WriteString(`">`)
 	}
-	err := e.rasterizeSceneFallback(sub, bounds)
+	err := e.rasterizeSceneFallback(sub, bounds, false, nil)
 	if blend != "" {
 		e.flushPendingFill()
 		e.body.WriteString(`</g>`)
@@ -1934,13 +1991,29 @@ func (e *encoder) ensurePNGEncoder() *gfxgo.PNGEncoder {
 	return e.defs.pngEnc
 }
 
-// registerDef 按模板内容去重注册defs元素，自动隔离命名空间并跳过已占用ID防止碰撞
+// registerDef 按模板内容去重注册defs元素，长模板使用SHA-256键防大串驻留，自动跳过已占用ID防碰撞
 // 入参: prefix 含id属性开头的标签前缀, suffix id引号之后至闭合标签的完整模板
 // 返回: string 定义ID
 func (e *encoder) registerDef(prefix, suffix string) string {
-	key := prefix + "\x00" + suffix
-	if id, ok := e.defs.ids[key]; ok {
-		return id
+	var shortKey string
+	var hashKey [32]byte
+	useHash := len(suffix) > defHashKeyThreshold
+	if useHash {
+		h := sha256.New()
+		_, _ = io.WriteString(h, prefix)
+		_, _ = h.Write([]byte{0})
+		_, _ = io.WriteString(h, suffix)
+		h.Sum(hashKey[:0])
+		if e.defs.largeIDs != nil {
+			if id, ok := e.defs.largeIDs[hashKey]; ok {
+				return id
+			}
+		}
+	} else {
+		shortKey = prefix + "\x00" + suffix
+		if id, ok := e.defs.ids[shortKey]; ok {
+			return id
+		}
 	}
 	var id string
 	for {
@@ -1951,7 +2024,14 @@ func (e *encoder) registerDef(prefix, suffix string) string {
 		}
 	}
 	e.defs.usedIDs[id] = struct{}{}
-	e.defs.ids[key] = id
+	if useHash {
+		if e.defs.largeIDs == nil {
+			e.defs.largeIDs = make(map[[32]byte]string)
+		}
+		e.defs.largeIDs[hashKey] = id
+	} else {
+		e.defs.ids[shortKey] = id
+	}
 	e.defs.buf.WriteString(prefix)
 	e.defs.buf.WriteString(id)
 	e.defs.buf.WriteString(suffix)
@@ -2192,7 +2272,7 @@ func (e *encoder) rasterizeFillFallback(path gfxgo.Path, rule gfxgo.FillRule, to
 	rec := gfxgo.NewRecorder()
 	rec.SetMatrix(totalMat)
 	rec.Fill(path, rule, paint)
-	return e.rasterizeSceneFallback(rec.Finish(), devBounds)
+	return e.rasterizeSceneFallback(rec.Finish(), devBounds, false, nil)
 }
 
 // rasterizeStrokeFallback 将无法原生表达的描边图元在设备局部包围盒内光栅化并嵌入SVG
@@ -2206,13 +2286,13 @@ func (e *encoder) rasterizeStrokeFallback(path gfxgo.Path, style gfxgo.StrokeSty
 	rec := gfxgo.NewRecorder()
 	rec.SetMatrix(totalMat)
 	rec.Stroke(path, style, paint)
-	return e.rasterizeSceneFallback(rec.Finish(), clipped)
+	return e.rasterizeSceneFallback(rec.Finish(), clipped, false, nil)
 }
 
-// rasterizeSceneFallback 在指定设备区域内按安全预算光栅化子场景并输出为内联或外置image元素
-// 入参: scene 子场景, bounds 设备坐标区域
+// rasterizeSceneFallback 在指定设备区域内按安全预算光栅化局部或整场场景并输出为内联或外置image元素
+// 入参: scene 源场景, bounds 设备坐标区域, applyRootMat 是否叠乘编码器根变换矩阵, bg 可选背景色
 // 返回: error 导出或取消错误
-func (e *encoder) rasterizeSceneFallback(scene *gfxgo.Scene, bounds gfxgo.Rect) error {
+func (e *encoder) rasterizeSceneFallback(scene *gfxgo.Scene, bounds gfxgo.Rect, applyRootMat bool, bg *gfxgo.Color) error {
 	if err := e.ctx.Err(); err != nil {
 		return err
 	}
@@ -2227,58 +2307,9 @@ func (e *encoder) rasterizeSceneFallback(scene *gfxgo.Scene, bounds gfxgo.Rect) 
 	sx := float64(pxW) / bounds.Width()
 	sy := float64(pxH) / bounds.Height()
 	xf := gfxgo.Scale(sx, sy).Mul(gfxgo.Translate(-bounds.Min.X, -bounds.Min.Y))
-	var surf *gfxgo.Surface
-	var err error
-	pooled := e.opts.ImageHref == nil
-	if pooled {
-		surf, err = gfxgo.AcquireSurface(pxW, pxH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
-	} else {
-		surf, err = gfxgo.NewSurface(pxW, pxH, gfxgo.PixelRGBA8Premul, gfxgo.SRGB())
+	if applyRootMat {
+		xf = xf.Mul(e.rootMat)
 	}
-	if err != nil {
-		return err
-	}
-	if pooled {
-		defer surf.Release()
-	}
-	if err := gfxgo.Render(e.ctx, scene, surf, gfxgo.RenderOptions{
-		Transform: xf,
-		Limits:    e.opts.FallbackLimits,
-	}); err != nil {
-		return err
-	}
-	var href string
-	if e.opts.ImageHref != nil {
-		href, err = e.opts.ImageHref(surf)
-	} else {
-		href, err = encodeImagePNGDataURI(e.ctx, e.ensurePNGEncoder(), surf.ToImage(), surf.Opaque)
-	}
-	if err != nil || href == "" {
-		return err
-	}
-	e.flushPendingFill()
-	e.emitImageElement(href, bounds, gfxgo.Identity(), gfxgo.FilterBilinear, 1)
-	return nil
-}
-
-// rasterizeRootSceneFallback 在指定设备视口内按安全预算将含不可隔离背景合成的场景完整光栅化并输出为image元素
-// 入参: scene 源场景, bounds 设备坐标区域, bg 可选背景色
-// 返回: error 导出或取消错误
-func (e *encoder) rasterizeRootSceneFallback(scene *gfxgo.Scene, bounds gfxgo.Rect, bg *gfxgo.Color) error {
-	if err := e.ctx.Err(); err != nil {
-		return err
-	}
-	bounds = e.clipBoundsToViewport(bounds)
-	if bounds.Empty() || scene == nil || scene.Empty() {
-		return nil
-	}
-	pxW, pxH, _ := e.computeFallbackRasterDims(bounds)
-	if pxW <= 0 || pxH <= 0 {
-		return nil
-	}
-	sx := float64(pxW) / bounds.Width()
-	sy := float64(pxH) / bounds.Height()
-	xf := gfxgo.Scale(sx, sy).Mul(gfxgo.Translate(-bounds.Min.X, -bounds.Min.Y)).Mul(e.rootMat)
 	var surf *gfxgo.Surface
 	var err error
 	pooled := e.opts.ImageHref == nil

@@ -100,6 +100,8 @@ type compiledFlatPath struct {
 	hasLeft     []bool
 	spanBuf     []flatEdgeRowSpan
 	writePos    []int32
+	budget      *budget
+	memBytes    int64
 }
 
 // analyticRasterizer 实现基于256级解析面积覆盖、128x128位图活跃跨度稠密数组与24.8定点DDA的单遍零分配光栅化器
@@ -137,9 +139,19 @@ func releaseRasterizer(r *analyticRasterizer) {
 	if r == nil {
 		return
 	}
-	if r.dense && r.minY < r.maxY {
-		r.clearDenseActive()
-		r.minY = r.maxY
+	if r.dense {
+		if r.minY < r.maxY {
+			r.clearDenseActive()
+			r.minY = r.maxY
+		}
+	} else {
+		for _, row := range r.activeRows {
+			if int(row) < len(r.rowHead) {
+				r.rowHead[row] = -1
+			}
+		}
+		r.activeRows = r.activeRows[:0]
+		r.cells = r.cells[:0]
 	}
 	if cap(r.cells) > 8192 {
 		r.cells = nil
@@ -166,6 +178,11 @@ func releaseFlatPath(fp *compiledFlatPath) {
 	if fp == nil {
 		return
 	}
+	if fp.budget != nil && fp.memBytes > 0 {
+		fp.budget.releaseMemory(fp.memBytes)
+	}
+	fp.budget = nil
+	fp.memBytes = 0
 	if cap(fp.edges) > 65536 {
 		fp.edges = nil
 	} else {
@@ -214,8 +231,21 @@ func releaseFlatPath(fp *compiledFlatPath) {
 // 入参: path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
 // 返回: *compiledFlatPath 帧级分桶边表（无可见边时返回nil，使用完毕须调用releaseFlatPath归还）
 func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *compiledFlatPath {
+	fp, _ := compileFlatPathBudget(nil, path, m, region, tol)
+	return fp
+}
+
+// compileFlatPathBudget 在可选预算与取消上下文约束下将路径展平为帧级分桶边表
+// 入参: b 可选预算跟踪器, path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
+// 返回: *compiledFlatPath 帧级分桶边表, error 取消或预算错误
+func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangle, tol float64) (*compiledFlatPath, error) {
 	if path.Empty() || region.Empty() || !m.Finite() {
-		return nil
+		return nil, nil
+	}
+	if b != nil {
+		if err := b.checkContext(); err != nil {
+			return nil, err
+		}
 	}
 	if tol <= 0 {
 		tol = 0.25
@@ -224,21 +254,72 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 	minYf := float64(region.Min.Y)
 	maxYf := float64(region.Max.Y)
 	fp := flatPathPool.Get().(*compiledFlatPath)
-	needEdges := len(path.data.verbs) + 8
+	var trackedMem int64
+	fail := func(err error) (*compiledFlatPath, error) {
+		fp.budget = b
+		fp.memBytes = trackedMem
+		releaseFlatPath(fp)
+		return nil, err
+	}
+	addMem := func(n int64) error {
+		if b == nil || n <= 0 {
+			return nil
+		}
+		if err := b.addMemory(n); err != nil {
+			return err
+		}
+		trackedMem += n
+		return nil
+	}
+	needEdges := min(len(path.data.verbs)+8, 65536)
 	if cap(fp.edges) < needEdges {
 		fp.edges = make([]flatEdge, 0, needEdges)
 	}
 	edges := fp.edges[:0]
+	var buildErr error
+	var reportedEdges int64
+	var reportedEdgeMem int64
+	const flatEdgeBytes = 32
+	const flatEdgeRangeBytes = 8
+	const flatSpanBytes = 16
 	pushEdge := func(p0, p1 Point) {
+		if buildErr != nil {
+			return
+		}
 		if p0.Y == p1.Y || !(math.Abs(p0.X)+math.Abs(p0.Y)+math.Abs(p1.X)+math.Abs(p1.Y) <= 1e15) {
 			return
 		}
 		if (p0.Y <= minYf && p1.Y <= minYf) || (p0.Y >= maxYf && p1.Y >= maxYf) {
 			return
 		}
+		if len(edges) >= math.MaxInt32 {
+			buildErr = ErrLimit
+			return
+		}
 		edges = append(edges, flatEdge{x0: p0.X, y0: p0.Y, x1: p1.X, y1: p1.Y})
+		if b != nil && len(edges)&255 == 0 {
+			if err := b.checkContext(); err != nil {
+				buildErr = err
+				return
+			}
+			cur := int64(len(edges))
+			if err := b.addEdges(cur - reportedEdges); err != nil {
+				buildErr = err
+				return
+			}
+			reportedEdges = cur
+			needMem := cur * flatEdgeBytes
+			if err := addMem(needMem - reportedEdgeMem); err != nil {
+				buildErr = err
+				return
+			}
+			reportedEdgeMem = needMem
+		}
 	}
 	pushQuad := func(p0, p1, p2 Point) {
+		if buildErr != nil {
+			return
+		}
 		ax := p0.X - 2*p1.X + p2.X
 		ay := p0.Y - 2*p1.Y + p2.Y
 		dSq := ax*ax + ay*ay
@@ -266,6 +347,9 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		ddy := 2 * ay * dt2
 		prev := p0
 		for i := 1; i < n; i++ {
+			if buildErr != nil {
+				return
+			}
 			if i&31 == 0 {
 				t := float64(i) * dt
 				u := 1 - t
@@ -286,6 +370,9 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		pushEdge(prev, p2)
 	}
 	pushCubic := func(p0, p1, p2, p3 Point) {
+		if buildErr != nil {
+			return
+		}
 		d1x := p0.X - 2*p1.X + p2.X
 		d1y := p0.Y - 2*p1.Y + p2.Y
 		d2x := p1.X - 2*p2.X + p3.X
@@ -322,6 +409,9 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		ddy := dddy + 2*by*dt2
 		prev := p0
 		for i := 1; i < n; i++ {
+			if buildErr != nil {
+				return
+			}
 			if i&31 == 0 {
 				t := float64(i) * dt
 				u := 1 - t
@@ -353,7 +443,16 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 	if m.IsAffine() {
 		m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
 		pi, wi := 0, 0
-		for _, v := range verbs {
+		for vi, v := range verbs {
+			if buildErr != nil {
+				break
+			}
+			if b != nil && vi&63 == 0 {
+				if err := b.checkContext(); err != nil {
+					buildErr = err
+					break
+				}
+			}
 			switch v {
 			case VerbMove:
 				if hasOpen && cur != start {
@@ -408,13 +507,22 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 				cur, hasOpen = start, false
 			}
 		}
-		if hasOpen && cur != start {
+		if buildErr == nil && hasOpen && cur != start {
 			pushEdge(cur, start)
 		}
 	} else {
 		invTol := tol / max(m.MaxScale(), 1e-6)
 		pi, wi := 0, 0
-		for _, v := range verbs {
+		for vi, v := range verbs {
+			if buildErr != nil {
+				break
+			}
+			if b != nil && vi&63 == 0 {
+				if err := b.checkContext(); err != nil {
+					buildErr = err
+					break
+				}
+			}
 			switch v {
 			case VerbMove:
 				if hasOpen && cur != start {
@@ -473,14 +581,30 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 				cur, srcCur, hasOpen = start, srcStart, false
 			}
 		}
-		if hasOpen && cur != start {
+		if buildErr == nil && hasOpen && cur != start {
 			pushEdge(cur, start)
 		}
 	}
 	fp.edges = edges
+	if buildErr != nil {
+		return fail(buildErr)
+	}
 	if len(edges) == 0 {
-		releaseFlatPath(fp)
-		return nil
+		return fail(nil)
+	}
+	if b != nil {
+		if err := b.checkContext(); err != nil {
+			return fail(err)
+		}
+		if rem := int64(len(edges)) - reportedEdges; rem > 0 {
+			if err := b.addEdges(rem); err != nil {
+				return fail(err)
+			}
+		}
+		needMem := int64(len(edges)) * (flatEdgeBytes + flatEdgeRangeBytes)
+		if err := addMem(needMem - reportedEdgeMem); err != nil {
+			return fail(err)
+		}
 	}
 	totalRows := (region.Dy() + tileSize - 1) / tileSize
 	totalCols := (region.Dx() + tileSize - 1) / tileSize
@@ -542,8 +666,7 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		}
 	}
 	if minRow > maxRow {
-		releaseFlatPath(fp)
-		return nil
+		return fail(nil)
 	}
 	rowCount := maxRow - minRow + 1
 	fp.regionMinX = region.Min.X
@@ -562,6 +685,13 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		fp.colCount = colCount
 		fp.useTileX = true
 		nTiles := rowCount * colCount
+		lwCols := colCount + 1
+		lwTiles := rowCount * lwCols
+		lwNeed := lwTiles * tileSize
+		baseMem := int64(nTiles+1)*4 + int64(lwNeed)*4 + int64(lwTiles)
+		if err := addMem(baseMem); err != nil {
+			return fail(err)
+		}
 		if cap(fp.rowOff) < nTiles+1 {
 			fp.rowOff = make([]int32, nTiles+1)
 		} else {
@@ -569,9 +699,6 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 			clear(fp.rowOff)
 		}
 		rowOff := fp.rowOff
-		lwCols := colCount + 1
-		lwTiles := rowCount * lwCols
-		lwNeed := lwTiles * tileSize
 		if cap(fp.leftWinding) < lwNeed {
 			fp.leftWinding = make([]int32, lwNeed)
 		} else {
@@ -589,8 +716,15 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		if cap(spans) < len(edges) {
 			spans = make([]flatEdgeRowSpan, 0, len(edges))
 		}
-		var totalRefs int32
+		var totalRefs int64
+		var reportedSpanMem int64
 		for idx, e := range edges {
+			if b != nil && idx&255 == 0 {
+				if err := b.checkContext(); err != nil {
+					fp.spanBuf = spans
+					return fail(err)
+				}
+			}
 			er := edgeRanges[idx]
 			r0, r1 := int(er[0]), int(er[1])
 			dir := int32(1)
@@ -637,16 +771,29 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 				if c0 <= c1 {
 					rc0 := c0 - minCol
 					rc1 := c1 - minCol
+					addRefs := int64(rc1 - rc0 + 1)
+					if totalRefs > math.MaxInt32-addRefs {
+						fp.spanBuf = spans
+						return fail(ErrLimit)
+					}
 					spans = append(spans, flatEdgeRowSpan{
 						edgeIdx: int32(idx),
 						rowBase: int32(rowBase),
 						c0:      int32(rc0),
 						c1:      int32(rc1),
 					})
+					if b != nil && len(spans)&1023 == 0 {
+						curSpanMem := int64(len(spans)) * flatSpanBytes
+						if err := addMem(curSpanMem - reportedSpanMem); err != nil {
+							fp.spanBuf = spans
+							return fail(err)
+						}
+						reportedSpanMem = curSpanMem
+					}
 					for rc := rc0; rc <= rc1; rc++ {
 						rowOff[rowBase+rc+1]++
 					}
-					totalRefs += int32(rc1 - rc0 + 1)
+					totalRefs += addRefs
 				}
 				if firstLeftCol <= maxCol+1 {
 					startRelCol := firstLeftCol - minCol
@@ -683,6 +830,25 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 			}
 		}
 		fp.spanBuf = spans
+		if b != nil {
+			if err := b.checkContext(); err != nil {
+				return fail(err)
+			}
+			curSpanMem := int64(len(spans)) * flatSpanBytes
+			if err := addMem(curSpanMem - reportedSpanMem); err != nil {
+				return fail(err)
+			}
+		}
+		if totalRefs < 0 || totalRefs > math.MaxInt32 || uint64(totalRefs) > surfaceMaxAllocBytes/4 {
+			return fail(ErrLimit)
+		}
+		edgeIdxMem := totalRefs * 4
+		if nTiles > 256 {
+			edgeIdxMem += int64(nTiles) * 4
+		}
+		if err := addMem(edgeIdxMem); err != nil {
+			return fail(err)
+		}
 		for relRow := range rowCount {
 			lwRowBase := relRow * lwCols
 			for relCol := range lwCols {
@@ -713,9 +879,9 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 			rowOff[i] += rowOff[i-1]
 		}
 		if cap(fp.edgeIdx) < int(totalRefs) {
-			fp.edgeIdx = make([]int32, totalRefs)
+			fp.edgeIdx = make([]int32, int(totalRefs))
 		} else {
-			fp.edgeIdx = fp.edgeIdx[:totalRefs]
+			fp.edgeIdx = fp.edgeIdx[:int(totalRefs)]
 		}
 		edgeIdx := fp.edgeIdx
 		var stackPos [256]int32
@@ -736,9 +902,14 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 				writePos[bucket]++
 			}
 		}
-		return fp
+		fp.budget = b
+		fp.memBytes = trackedMem
+		return fp, nil
 	}
 	fp.useTileX = false
+	if err := addMem(int64(rowCount+1) * 4); err != nil {
+		return fail(err)
+	}
 	if cap(fp.rowOff) < rowCount+1 {
 		fp.rowOff = make([]int32, rowCount+1)
 	} else {
@@ -746,22 +917,37 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 		clear(fp.rowOff)
 	}
 	rowOff := fp.rowOff
-	var totalRefs int32
+	var totalRefs int64
 	for i := range edges {
+		if b != nil && i&255 == 0 {
+			if err := b.checkContext(); err != nil {
+				return fail(err)
+			}
+		}
 		er := edgeRanges[i]
 		r0, r1 := int(er[0]), int(er[1])
+		addRefs := int64(r1 - r0 + 1)
+		if totalRefs > math.MaxInt32-addRefs {
+			return fail(ErrLimit)
+		}
 		for row := r0; row <= r1; row++ {
 			rowOff[row-minRow+1]++
-			totalRefs++
 		}
+		totalRefs += addRefs
+	}
+	if totalRefs < 0 || totalRefs > math.MaxInt32 || uint64(totalRefs) > surfaceMaxAllocBytes/4 {
+		return fail(ErrLimit)
+	}
+	if err := addMem(totalRefs * 4); err != nil {
+		return fail(err)
 	}
 	for i := 1; i <= rowCount; i++ {
 		rowOff[i] += rowOff[i-1]
 	}
 	if cap(fp.edgeIdx) < int(totalRefs) {
-		fp.edgeIdx = make([]int32, totalRefs)
+		fp.edgeIdx = make([]int32, int(totalRefs))
 	} else {
-		fp.edgeIdx = fp.edgeIdx[:totalRefs]
+		fp.edgeIdx = fp.edgeIdx[:int(totalRefs)]
 	}
 	edgeIdx := fp.edgeIdx
 	var stackPos [64]int32
@@ -781,7 +967,9 @@ func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *
 			writePos[bucket]++
 		}
 	}
-	return fp
+	fp.budget = b
+	fp.memBytes = trackedMem
+	return fp, nil
 }
 
 // writeAlphaMaskSpan 通过SIMD或纯Go回退将单条覆盖率跨度写入Alpha8掩码行（可选与前序掩码按div255相乘）

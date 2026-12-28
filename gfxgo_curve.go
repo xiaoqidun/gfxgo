@@ -223,6 +223,110 @@ func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 	emit(p3)
 }
 
+// FlattenConic 将有理二次曲线按误差容限自适应细分为折线点流
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 弦高容差, emit 顶点输出回调（不含起点）
+func FlattenConic(p0, p1, p2 Point, w, tol float64, emit func(Point)) {
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	if !(w > 0 && w-w == 0) {
+		emit(p2)
+		return
+	}
+	if math.Abs(w-1) <= 1e-9 {
+		FlattenQuad(p0, p1, p2, tol, emit)
+		return
+	}
+	flattenConicRec(p0, p1, p2, w, tol, 0, emit)
+}
+
+// ConicToCubics 将有理二次曲线转换为误差受控的三次贝塞尔段列表
+// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, emit 三次段输出回调(c1,c2,end)
+func ConicToCubics(p0, p1, p2 Point, w, tol float64, emit func(Point, Point, Point)) {
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	if !(w > 0 && w-w == 0) {
+		emit(p0, p2, p2)
+		return
+	}
+	conicToCubicsRec(p0, p1, p2, w, tol, 0, emit)
+}
+
+// ArcToConics 将端点参数化椭圆弧精确分解为最多4段有理二次弧（每段<=90度）
+// 入参: start 起点, rx X半径, ry Y半径, xAxisRotDeg 旋转角度（度）, largeArc 大弧标志, sweep 顺时针标志, end 终点, emit 回调(ctrl,end,weight)
+// 返回: bool 是否产出弧段（退化为直线时返回false）
+func ArcToConics(start Point, rx, ry, xAxisRotDeg float64, largeArc, sweep bool, end Point, emit func(Point, Point, float64)) bool {
+	if !start.Finite() || !end.Finite() || xAxisRotDeg-xAxisRotDeg != 0 || rx-rx != 0 || ry-ry != 0 {
+		return false
+	}
+	dist := start.Dist(end)
+	if !(dist > DefaultEpsilon && dist-dist == 0) {
+		return false
+	}
+	rx, ry = math.Abs(rx), math.Abs(ry)
+	if !(rx > DefaultEpsilon && ry > DefaultEpsilon) {
+		return false
+	}
+	phi := xAxisRotDeg * math.Pi / 180.0
+	sinPhi, cosPhi := math.Sincos(phi)
+	dx2 := 0.5 * (start.X - end.X)
+	dy2 := 0.5 * (start.Y - end.Y)
+	x1p := cosPhi*dx2 + sinPhi*dy2
+	y1p := -sinPhi*dx2 + cosPhi*dy2
+	rxSq, rySq := rx*rx, ry*ry
+	x1pSq, y1pSq := x1p*x1p, y1p*y1p
+	lambda := x1pSq/rxSq + y1pSq/rySq
+	if lambda > 1 {
+		s := math.Sqrt(lambda)
+		rx *= s
+		ry *= s
+		rxSq, rySq = rx*rx, ry*ry
+	}
+	num := max(rxSq*rySq-rxSq*y1pSq-rySq*x1pSq, 0)
+	den := rxSq*y1pSq + rySq*x1pSq
+	coef := 0.0
+	if den > 1e-18 {
+		coef = math.Sqrt(num / den)
+	}
+	if largeArc == sweep {
+		coef = -coef
+	}
+	cxp := coef * (rx * y1p / ry)
+	cyp := coef * (-ry * x1p / rx)
+	cx := cosPhi*cxp - sinPhi*cyp + 0.5*(start.X+end.X)
+	cy := sinPhi*cxp + cosPhi*cyp + 0.5*(start.Y+end.Y)
+	ux, uy := (x1p-cxp)/rx, (y1p-cyp)/ry
+	vx, vy := (-x1p-cxp)/rx, (-y1p-cyp)/ry
+	theta1 := vectorAngle(1, 0, ux, uy)
+	dTheta := vectorAngle(ux, uy, vx, vy)
+	if !sweep && dTheta > 0 {
+		dTheta -= 2 * math.Pi
+	} else if sweep && dTheta < 0 {
+		dTheta += 2 * math.Pi
+	}
+	segs := max(int(math.Ceil(math.Abs(dTheta)/(0.5*math.Pi))), 1)
+	step := dTheta / float64(segs)
+	halfStep := 0.5 * step
+	w := math.Cos(halfStep)
+	if cx-cx != 0 || cy-cy != 0 || w-w != 0 || math.Abs(w) <= 1e-18 {
+		return false
+	}
+	invCos := 1.0 / w
+	for i := range segs {
+		a0 := theta1 + float64(i)*step
+		a1 := a0 + step
+		am := a0 + halfStep
+		p1 := ellipsePoint(cx, cy, rx, ry, cosPhi, sinPhi, am, invCos)
+		p2 := end
+		if i < segs-1 {
+			p2 = ellipsePoint(cx, cy, rx, ry, cosPhi, sinPhi, a1, 1)
+		}
+		emit(p1, p2, w)
+	}
+	return true
+}
+
 // appendFlatQuad 无闭包将二次贝塞尔前向差分细分顶点追加至目标切片
 // 入参: out 目标顶点切片, p0 起点, p1 控制点, p2 终点, tol 弦高容差
 // 返回: []Point 追加后的顶点切片
@@ -327,95 +431,6 @@ func appendFlatCubic(out []Point, p0, p1, p2, p3 Point, tol float64) []Point {
 		out = append(out, Point{X: x, Y: y})
 	}
 	return append(out, p3)
-}
-
-// FlattenConic 将有理二次曲线按误差容限自适应细分为折线点流
-// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 弦高容差, emit 顶点输出回调（不含起点）
-func FlattenConic(p0, p1, p2 Point, w, tol float64, emit func(Point)) {
-	if tol <= 0 {
-		tol = DefaultTolerance
-	}
-	if math.Abs(w-1) <= 1e-9 {
-		FlattenQuad(p0, p1, p2, tol, emit)
-		return
-	}
-	flattenConicRec(p0, p1, p2, w, tol, 0, emit)
-}
-
-// ConicToCubics 将有理二次曲线转换为误差受控的三次贝塞尔段列表
-// 入参: p0 起点, p1 控制点, p2 终点, w 权重, tol 容差, emit 三次段输出回调(c1,c2,end)
-func ConicToCubics(p0, p1, p2 Point, w, tol float64, emit func(Point, Point, Point)) {
-	if tol <= 0 {
-		tol = DefaultTolerance
-	}
-	conicToCubicsRec(p0, p1, p2, w, tol, 0, emit)
-}
-
-// ArcToConics 将端点参数化椭圆弧精确分解为最多4段有理二次弧（每段<=90度）
-// 入参: start 起点, rx X半径, ry Y半径, xAxisRotDeg 旋转角度（度）, largeArc 大弧标志, sweep 顺时针标志, end 终点, emit 回调(ctrl,end,weight)
-// 返回: bool 是否产出弧段（退化为直线时返回false）
-func ArcToConics(start Point, rx, ry, xAxisRotDeg float64, largeArc, sweep bool, end Point, emit func(Point, Point, float64)) bool {
-	if start.Dist(end) <= DefaultEpsilon {
-		return false
-	}
-	rx, ry = math.Abs(rx), math.Abs(ry)
-	if rx <= DefaultEpsilon || ry <= DefaultEpsilon {
-		return false
-	}
-	phi := xAxisRotDeg * math.Pi / 180.0
-	sinPhi, cosPhi := math.Sincos(phi)
-	dx2 := 0.5 * (start.X - end.X)
-	dy2 := 0.5 * (start.Y - end.Y)
-	x1p := cosPhi*dx2 + sinPhi*dy2
-	y1p := -sinPhi*dx2 + cosPhi*dy2
-	rxSq, rySq := rx*rx, ry*ry
-	x1pSq, y1pSq := x1p*x1p, y1p*y1p
-	lambda := x1pSq/rxSq + y1pSq/rySq
-	if lambda > 1 {
-		s := math.Sqrt(lambda)
-		rx *= s
-		ry *= s
-		rxSq, rySq = rx*rx, ry*ry
-	}
-	num := max(rxSq*rySq-rxSq*y1pSq-rySq*x1pSq, 0)
-	den := rxSq*y1pSq + rySq*x1pSq
-	coef := 0.0
-	if den > 1e-18 {
-		coef = math.Sqrt(num / den)
-	}
-	if largeArc == sweep {
-		coef = -coef
-	}
-	cxp := coef * (rx * y1p / ry)
-	cyp := coef * (-ry * x1p / rx)
-	cx := cosPhi*cxp - sinPhi*cyp + 0.5*(start.X+end.X)
-	cy := sinPhi*cxp + cosPhi*cyp + 0.5*(start.Y+end.Y)
-	ux, uy := (x1p-cxp)/rx, (y1p-cyp)/ry
-	vx, vy := (-x1p-cxp)/rx, (-y1p-cyp)/ry
-	theta1 := vectorAngle(1, 0, ux, uy)
-	dTheta := vectorAngle(ux, uy, vx, vy)
-	if !sweep && dTheta > 0 {
-		dTheta -= 2 * math.Pi
-	} else if sweep && dTheta < 0 {
-		dTheta += 2 * math.Pi
-	}
-	segs := max(int(math.Ceil(math.Abs(dTheta)/(0.5*math.Pi))), 1)
-	step := dTheta / float64(segs)
-	halfStep := 0.5 * step
-	w := math.Cos(halfStep)
-	invCos := 1.0 / w
-	for i := range segs {
-		a0 := theta1 + float64(i)*step
-		a1 := a0 + step
-		am := a0 + halfStep
-		p1 := ellipsePoint(cx, cy, rx, ry, cosPhi, sinPhi, am, invCos)
-		p2 := end
-		if i < segs-1 {
-			p2 = ellipsePoint(cx, cy, rx, ry, cosPhi, sinPhi, a1, 1)
-		}
-		emit(p1, p2, w)
-	}
-	return true
 }
 
 // flattenConicRec 平坦化有理二次曲线，常规权重走前向差分快路径，极端权重递归细分直至满足容差

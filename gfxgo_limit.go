@@ -62,18 +62,26 @@ func (b *budget) checkContext() error {
 	return b.ctx.Err()
 }
 
-// addMemory 记账新增在用临时内存字节数，配置上限且超限时回退并返回ErrLimit
+// addMemory 记账新增在用临时内存字节数，配置上限且超限时返回ErrLimit且不修改水位
 // 入参: bytes 字节数
 // 返回: error 预算错误
 func (b *budget) addMemory(bytes int64) error {
-	if bytes <= 0 || b.limits.MaxMemoryBytes <= 0 {
+	limit := b.limits.MaxMemoryBytes
+	if bytes <= 0 || limit <= 0 {
 		return nil
 	}
-	if b.mem.Add(bytes) > b.limits.MaxMemoryBytes {
-		b.mem.Add(-bytes)
+	if bytes > limit {
 		return ErrLimit
 	}
-	return nil
+	for {
+		cur := b.mem.Load()
+		if cur > limit-bytes {
+			return ErrLimit
+		}
+		if b.mem.CompareAndSwap(cur, cur+bytes) {
+			return nil
+		}
+	}
 }
 
 // releaseMemory 释放临时内存时扣减在用内存水位
@@ -85,15 +93,24 @@ func (b *budget) releaseMemory(bytes int64) {
 	b.mem.Add(-bytes)
 }
 
-// addEdges 记账新增光栅边数量，配置上限且超限时返回ErrLimit
+// addEdges 记账新增光栅边数量，配置上限且超限时返回ErrLimit且不修改计数
 // 入参: count 边数
 // 返回: error 预算错误
 func (b *budget) addEdges(count int64) error {
-	if count <= 0 || b.limits.MaxEdges <= 0 {
+	limit := b.limits.MaxEdges
+	if count <= 0 || limit <= 0 {
 		return nil
 	}
-	if b.edges.Add(count) > b.limits.MaxEdges {
+	if count > limit {
 		return ErrLimit
 	}
-	return nil
+	for {
+		cur := b.edges.Load()
+		if cur > limit-count {
+			return ErrLimit
+		}
+		if b.edges.CompareAndSwap(cur, cur+count) {
+			return nil
+		}
+	}
 }

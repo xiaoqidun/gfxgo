@@ -201,12 +201,15 @@ func Combine(left, right Path, op BoolOp, tol float64) (Path, error) {
 		case BoolSubtract:
 			return Simplify(left, FillNonZero, tol)
 		case BoolUnion, BoolXor:
-			ls, _ := Simplify(left, FillNonZero, tol)
-			rs, _ := Simplify(right, FillNonZero, tol)
-			var b PathBuilder
-			b.AddPath(ls, Identity())
-			b.AddPath(rs, Identity())
-			return b.takePath(), nil
+			const touchEps = 1e-6
+			if lb.Empty() || rb.Empty() || lb.Max.X+touchEps < rb.Min.X || rb.Max.X+touchEps < lb.Min.X || lb.Max.Y+touchEps < rb.Min.Y || rb.Max.Y+touchEps < lb.Min.Y {
+				ls, _ := Simplify(left, FillNonZero, tol)
+				rs, _ := Simplify(right, FillNonZero, tol)
+				var b PathBuilder
+				b.AddPath(ls, Identity())
+				b.AddPath(rs, Identity())
+				return b.takePath(), nil
+			}
 		}
 	}
 	if op == BoolIntersect {
@@ -219,27 +222,33 @@ func Combine(left, right Path, op BoolOp, tol float64) (Path, error) {
 				return rectPath(inter), nil
 			}
 			if !rb.Empty() && rb.Min.X >= lr.Min.X && rb.Min.Y >= lr.Min.Y && rb.Max.X <= lr.Max.X && rb.Max.Y <= lr.Max.Y {
-				return right, nil
+				if rp, rok := right.ConvexPolygon(); rok {
+					return normalizeConvexLoop(rp), nil
+				}
+				return Simplify(right, FillNonZero, tol)
 			}
 		} else if rr, rok := right.Rect(); rok {
 			if !lb.Empty() && lb.Min.X >= rr.Min.X && lb.Min.Y >= rr.Min.Y && lb.Max.X <= rr.Max.X && lb.Max.Y <= rr.Max.Y {
-				return left, nil
+				if lp, lok := left.ConvexPolygon(); lok {
+					return normalizeConvexLoop(lp), nil
+				}
+				return Simplify(left, FillNonZero, tol)
 			}
 		}
 		lp, lok := left.ConvexPolygon()
 		rp, rok := right.ConvexPolygon()
 		if lok && rok {
 			if ConvexContains(lp, rp) {
-				return right, nil
+				return normalizeConvexLoop(rp), nil
 			}
 			if ConvexContains(rp, lp) {
-				return left, nil
+				return normalizeConvexLoop(lp), nil
 			}
 			if pts, ok := ClipConvexPolygon(lp, rp); ok {
-				if len(pts) < 3 {
+				if len(pts) < 3 || math.Abs(signedPolyArea(pts)) <= 1e-12 {
 					return Path{}, nil
 				}
-				return polygonPath(pts), nil
+				return normalizeConvexLoop(pts), nil
 			}
 		}
 		if rok {
@@ -314,13 +323,11 @@ func IsConvexPolygon(points []Point) bool {
 	}
 	sign := 0.0
 	hasPrev := false
-	var firstOrigin, prevOrigin Point
 	var firstDX, firstDY, prevDX, prevDY float64
 	firstSignX, prevSignX, flipsX := 0, 0, 0
 	firstSignY, prevSignY, flipsY := 0, 0, 0
-	checkTurn := func(o0 Point, dx0, dy0 float64, o1 Point, dx1, dy1 float64) bool {
-		end1 := Point{X: o1.X + dx1, Y: o1.Y + dy1}
-		d := convexDistance(o0, end1, dx0, dy0)
+	checkTurn := func(dx0, dy0, dx1, dy1 float64) bool {
+		d := convexDistance(Point{}, Pt(dx1, dy1), dx0, dy0)
 		if math.IsNaN(d) || math.IsInf(d, 0) {
 			return false
 		}
@@ -375,14 +382,14 @@ func IsConvexPolygon(points []Point) bool {
 			prevSignY = sy
 		}
 		if !hasPrev {
-			firstOrigin, firstDX, firstDY = origin, dx, dy
+			firstDX, firstDY = dx, dy
 			hasPrev = true
-		} else if !checkTurn(prevOrigin, prevDX, prevDY, origin, dx, dy) {
+		} else if !checkTurn(prevDX, prevDY, dx, dy) {
 			return false
 		}
-		prevOrigin, prevDX, prevDY = origin, dx, dy
+		prevDX, prevDY = dx, dy
 	}
-	if !hasPrev || sign == 0 || !checkTurn(prevOrigin, prevDX, prevDY, firstOrigin, firstDX, firstDY) {
+	if !hasPrev || sign == 0 || !checkTurn(prevDX, prevDY, firstDX, firstDY) {
 		return false
 	}
 	if firstSignX != 0 && prevSignX != firstSignX {
@@ -519,6 +526,124 @@ func ConvexContains(outer, inner []Point) bool {
 	return true
 }
 
+// ClipBounds 精确计算路径按非零填充规则被轴对齐矩形裁剪后的紧凑包围盒
+// 单闭合非退化凸多边形全在裁剪框内时直接返回，常规单向轮廓走复用缓冲Sutherland-Hodgman直算，孔洞触边或非共线零面积自交场景自动回退完整布尔求交
+// 入参: subject 待裁剪路径, clip 轴对齐裁剪矩形, tol 曲线平坦化容差
+// 返回: Rect 裁剪后的紧凑外接矩形, bool 是否存在非空交集
+func ClipBounds(subject Path, clip Rect, tol float64) (Rect, bool) {
+	if subject.Empty() || clip.Empty() {
+		return Rect{}, false
+	}
+	sb := subject.Bounds()
+	if sb.Empty() || sb.Max.X <= clip.Min.X || sb.Min.X >= clip.Max.X || sb.Max.Y <= clip.Min.Y || sb.Min.Y >= clip.Max.Y {
+		return Rect{}, false
+	}
+	if sb.Min.X >= clip.Min.X && sb.Min.Y >= clip.Min.Y && sb.Max.X <= clip.Max.X && sb.Max.Y <= clip.Max.Y {
+		if _, ok := subject.ConvexPolygon(); ok {
+			return sb, true
+		}
+	}
+	if tol <= 0 {
+		tol = DefaultTolerance
+	}
+	sc := acquireStrokeScratch()
+	defer releaseStrokeScratch(sc)
+	flattenSubpathsInto(subject, tol, &sc.subs, &sc.flatPts)
+	var posBox, negBox Rect
+	hasPos, hasNeg := false, false
+	posArea, negArea := 0.0, 0.0
+	needFallback := false
+	for _, sp := range sc.subs {
+		poly := sc.flatPts[sp.start : sp.start+sp.count]
+		if len(poly) >= 2 && poly[len(poly)-1] == poly[0] {
+			poly = poly[:len(poly)-1]
+		}
+		if len(poly) < 3 {
+			continue
+		}
+		pMinX, pMaxX := poly[0].X, poly[0].X
+		pMinY, pMaxY := poly[0].Y, poly[0].Y
+		for _, pt := range poly[1:] {
+			pMinX, pMaxX = min(pMinX, pt.X), max(pMaxX, pt.X)
+			pMinY, pMaxY = min(pMinY, pt.Y), max(pMaxY, pt.Y)
+		}
+		if pMaxX <= clip.Min.X || pMinX >= clip.Max.X || pMaxY <= clip.Min.Y || pMinY >= clip.Max.Y {
+			continue
+		}
+		var clipped []Point
+		var box Rect
+		if pMinX >= clip.Min.X && pMaxX <= clip.Max.X && pMinY >= clip.Min.Y && pMaxY <= clip.Max.Y {
+			clipped = poly
+			box = Rect{Min: Point{X: pMinX, Y: pMinY}, Max: Point{X: pMaxX, Y: pMaxY}}
+		} else {
+			clipped = clipPolyToRect(poly, clip, &sc.left, &sc.right)
+			if len(clipped) < 3 {
+				continue
+			}
+			minX, maxX := clipped[0].X, clipped[0].X
+			minY, maxY := clipped[0].Y, clipped[0].Y
+			for _, pt := range clipped[1:] {
+				minX, maxX = min(minX, pt.X), max(maxX, pt.X)
+				minY, maxY = min(minY, pt.Y), max(maxY, pt.Y)
+			}
+			box = Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}}
+		}
+		area := signedPolyArea(clipped)
+		if math.Abs(area) <= 1e-12 {
+			if hasNonCollinearPoints(clipped) {
+				needFallback = true
+				break
+			}
+			continue
+		}
+		if area > 0 {
+			if !hasPos {
+				posBox = box
+				hasPos = true
+			} else {
+				posBox = posBox.Union(box)
+			}
+			posArea += area
+		} else {
+			if !hasNeg {
+				negBox = box
+				hasNeg = true
+			} else {
+				negBox = negBox.Union(box)
+			}
+			negArea += area
+		}
+	}
+	if !needFallback {
+		if !hasPos && !hasNeg {
+			return Rect{}, false
+		}
+		if hasPos && !hasNeg {
+			return posBox, !posBox.Empty()
+		}
+		if hasNeg && !hasPos {
+			return negBox, !negBox.Empty()
+		}
+		if math.Abs(posArea+negArea) > 1e-12 {
+			outer, inner := posBox, negBox
+			if -negArea > posArea {
+				outer, inner = negBox, posBox
+			}
+			if inner.Min.X > outer.Min.X+1e-9 && inner.Min.Y > outer.Min.Y+1e-9 && inner.Max.X < outer.Max.X-1e-9 && inner.Max.Y < outer.Max.Y-1e-9 {
+				return outer, !outer.Empty()
+			}
+		}
+	}
+	var rb PathBuilder
+	rb.AddRect(clip)
+	res, err := Combine(subject, rb.takePath(), BoolIntersect, tol)
+	if err != nil || res.Empty() {
+		return Rect{}, false
+	}
+	out := res.Bounds()
+	return out, !out.Empty()
+}
+
 // boolOpPredicate 返回指定布尔运算对应的左右环绕数归属谓词
 // 入参: op 布尔运算类型
 // 返回: func(int, int) bool 区域归属谓词
@@ -561,6 +686,9 @@ func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs
 	out := make([]contourSegs, 0, len(sc.subs))
 	for _, sp := range sc.subs {
 		pts := compactPolylineInto(sc.flatPts[sp.start:sp.start+sp.count], true, sc.compact[:0])
+		for len(pts) > 1 && pts[len(pts)-1].Sub(pts[0]).LenSq() <= 1e-18 {
+			pts = pts[:len(pts)-1]
+		}
 		sc.compact = pts
 		if len(pts) < 3 {
 			continue
@@ -571,9 +699,6 @@ func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs
 		for i := range pts {
 			a := pts[i]
 			b := pts[(i+1)%len(pts)]
-			if a.Dist(b) <= 1e-9 {
-				continue
-			}
 			sMinX, sMaxX := min(a.X, b.X), max(a.X, b.X)
 			sMinY, sMaxY := min(a.Y, b.Y), max(a.Y, b.Y)
 			minX, minY = min(minX, sMinX), min(minY, sMinY)
@@ -586,10 +711,6 @@ func extractClosedContours(path Path, tol float64, fromRight bool) []contourSegs
 				minY: sMinY,
 				maxY: sMaxY,
 			})
-		}
-		if len(allSegs)-segStart < 3 {
-			allSegs = allSegs[:segStart]
-			continue
 		}
 		ptStart := len(allPts)
 		allPts = append(allPts, pts...)
@@ -883,7 +1004,9 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 	} else {
 		weldEps = max(weldEps, 1e-7)
 	}
-	events := collectPlanarIntersections(all, sc)
+	bboxEps := max(1e-9, weldEps*2)
+	colTol := max(1e-9, weldEps)
+	events := collectPlanarIntersections(all, bboxEps, colTol, sc)
 	sc.events = events
 	slices.SortFunc(events, func(a, b splitEvent) int {
 		if c := cmp.Compare(a.segIdx, b.segIdx); c != 0 {
@@ -921,7 +1044,7 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 	}
 	leftIdx := buildWindingIndex(leftSegs, &sc.leftOffsets, &sc.leftWindSegs, &sc.windCounts, &sc.windCursor)
 	rightIdx := buildWindingIndex(rightSegs, &sc.rightOffsets, &sc.rightWindSegs, &sc.windCounts, &sc.windCursor)
-	probeEps := max(weldEps*4.0, maxCoord*1e-8)
+	probeEps := max(weldEps*4.0, max(span*1e-8, maxCoord*1e-10))
 	if cap(sc.kept) < len(edges) {
 		sc.kept = make([]directedEdge, 0, len(edges))
 	}
@@ -1161,10 +1284,10 @@ func weldAtomicEdges(rawEdges []atomicEdge, weldEps float64, sc *planarBoolScrat
 }
 
 // collectPlanarIntersections 使用Y桶分治、桶内X有序活动边表与超长边分流高效收集全部线段交点切分事件
-// 入参: all 全部原始线段切片（会被按minY/minX原地重排）, sc 复用工作区
+// 入参: all 全部原始线段切片（会被按minY/minX原地重排）, bboxEps 包围盒相交扩张容差, colTol 共线距离容差, sc 复用工作区
 // 返回: []splitEvent 扁平交点切分事件表
-func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEvent {
-	const eps = 1e-9
+func collectPlanarIntersections(all []polySeg, bboxEps, colTol float64, sc *planarBoolScratch) []splitEvent {
+	eps := bboxEps
 	n := len(all)
 	if cap(sc.events) < n*2 {
 		sc.events = make([]splitEvent, 0, n*2)
@@ -1190,7 +1313,7 @@ func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEve
 				if sj.maxX < si.minX-eps || sj.minX > si.maxX+eps {
 					continue
 				}
-				collectSegmentSplits(si, sj, int32(i), int32(j), &events)
+				collectSegmentSplits(si, sj, int32(i), int32(j), colTol, &events)
 			}
 		}
 		return events
@@ -1218,7 +1341,7 @@ func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEve
 				if sj.minX > si.maxX+eps {
 					break
 				}
-				collectSegmentSplits(si, sj, int32(i), int32(j), &events)
+				collectSegmentSplits(si, sj, int32(i), int32(j), colTol, &events)
 			}
 		}
 		return events
@@ -1330,7 +1453,7 @@ func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEve
 					if owner != bi {
 						continue
 					}
-					collectSegmentSplits(sa, sb, idxA, idxB, &events)
+					collectSegmentSplits(sa, sb, idxA, idxB, colTol, &events)
 				}
 				active = append(active[:w], idxA)
 			}
@@ -1357,7 +1480,7 @@ func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEve
 				if sb.maxY < sa.minY-eps || sb.minY > sa.maxY+eps {
 					continue
 				}
-				collectSegmentSplits(sa, sb, idxA, idxB, &events)
+				collectSegmentSplits(sa, sb, idxA, idxB, colTol, &events)
 			}
 		}
 		if totalShort > 0 {
@@ -1397,7 +1520,7 @@ func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEve
 					if sb.maxX < qMinX || sb.maxY < sa.minY-eps || sb.minY > sa.maxY+eps {
 						continue
 					}
-					collectSegmentSplits(sa, sb, int32(i), idxB, &events)
+					collectSegmentSplits(sa, sb, int32(i), idxB, colTol, &events)
 				}
 			}
 		}
@@ -1406,13 +1529,18 @@ func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEve
 }
 
 // collectSegmentSplits 计算两线段交点及共线重叠端点参数与共享坐标并追加到扁平切分事件表
-// 入参: s1 线段1, s2 线段2, i1 线段1索引, i2 线段2索引, events 扁平切分事件切片指针
-func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
+// 入参: s1 线段1, s2 线段2, i1 线段1索引, i2 线段2索引, colTol 共线距离容差, events 扁平切分事件切片指针
+func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, colTol float64, events *[]splitEvent) {
 	d1 := s1.b.Sub(s1.a)
 	d2 := s2.b.Sub(s2.a)
+	l1 := d1.LenSq()
+	l2 := d2.LenSq()
+	if l1 == 0 || l2 == 0 {
+		return
+	}
 	den := d1.Cross(d2)
 	diff := s2.a.Sub(s1.a)
-	if math.Abs(den) > 1e-12 {
+	if den*den > 1e-24*l1*l2 {
 		u := diff.Cross(d2) / den
 		v := diff.Cross(d1) / den
 		if u >= -1e-9 && u <= 1+1e-9 && v >= -1e-9 && v <= 1+1e-9 {
@@ -1453,19 +1581,17 @@ func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
 		}
 		return
 	}
-	if math.Abs(diff.Cross(d1)) > 1e-9*max(d1.Len(), 1) {
+	if math.Abs(diff.Cross(d1)) > colTol*d1.Len() {
 		return
 	}
-	l1 := d1.LenSq()
-	l2 := d2.LenSq()
-	if l1 > 1e-18 {
+	if l1 > 1e-24 {
 		for _, pt := range [2]Point{s2.a, s2.b} {
 			if u := pt.Sub(s1.a).Dot(d1) / l1; u > 1e-9 && u < 1-1e-9 {
 				*events = append(*events, splitEvent{segIdx: i1, t: u, pt: pt})
 			}
 		}
 	}
-	if l2 > 1e-18 {
+	if l2 > 1e-24 {
 		for _, pt := range [2]Point{s1.a, s1.b} {
 			if v := pt.Sub(s2.a).Dot(d2) / l2; v > 1e-9 && v < 1-1e-9 {
 				*events = append(*events, splitEvent{segIdx: i2, t: v, pt: pt})
@@ -1641,11 +1767,13 @@ func stitchDirectedEdges(edges []directedEdge, numNodes int, sc *planarBoolScrat
 		loop = loop[:0]
 		curIdx := startIdx
 		startNode := edges[curIdx].u
+		closed := false
 		for !edges[curIdx].used {
 			edges[curIdx].used = true
 			loop = append(loop, edges[curIdx].a)
 			nextNode := edges[curIdx].v
 			if nextNode == startNode {
+				closed = true
 				break
 			}
 			inAngle := edges[curIdx].angle + math.Pi
@@ -1669,10 +1797,12 @@ func stitchDirectedEdges(edges []directedEdge, numNodes int, sc *planarBoolScrat
 				}
 			}
 			if bestIdx < 0 {
-				loop = append(loop, edges[curIdx].b)
 				break
 			}
 			curIdx = bestIdx
+		}
+		if !closed {
+			continue
 		}
 		cleaned = simplifyCollinearLoopInto(loop, cleaned[:0])
 		if len(cleaned) >= 3 {
@@ -1755,8 +1885,8 @@ func clipLinearPathByConvex(subject Path, window []Point, tol float64) (Path, bo
 	if count == 0 {
 		return Path{}, true
 	}
-	if count == 1 && convexWindSign(singlePts) != 0 {
-		return b.takePath(), true
+	if count == 1 && IsConvexPolygon(singlePts) {
+		return normalizeConvexLoop(singlePts), true
 	}
 	res, err := Simplify(b.takePath(), FillNonZero, tol)
 	if err != nil {
@@ -1765,113 +1895,42 @@ func clipLinearPathByConvex(subject Path, window []Point, tol float64) (Path, bo
 	return res, true
 }
 
-// ClipBounds 精确计算路径按非零填充规则被轴对齐矩形裁剪后的紧凑包围盒
-// 对不产生孔洞触边退化的99.9%场景走O(N)栈上Sutherland-Hodgman直算，极端孔洞触边自动回退完整布尔求交
-// 入参: subject 待裁剪路径, clip 轴对齐裁剪矩形, tol 曲线平坦化容差
-// 返回: Rect 裁剪后的紧凑外接矩形, bool 是否存在非空交集
-func ClipBounds(subject Path, clip Rect, tol float64) (Rect, bool) {
-	if subject.Empty() || clip.Empty() {
-		return Rect{}, false
+// hasNonCollinearPoints 判断顶点序列是否存在非共线三点
+// 入参: pts 顶点序列
+// 返回: bool 是否存在非共线三点
+func hasNonCollinearPoints(pts []Point) bool {
+	if len(pts) < 3 {
+		return false
 	}
-	sb := subject.Bounds()
-	if sb.Empty() || sb.Max.X <= clip.Min.X || sb.Min.X >= clip.Max.X || sb.Max.Y <= clip.Min.Y || sb.Min.Y >= clip.Max.Y {
-		return Rect{}, false
-	}
-	if sb.Min.X >= clip.Min.X && sb.Min.Y >= clip.Min.Y && sb.Max.X <= clip.Max.X && sb.Max.Y <= clip.Max.Y {
-		return sb, true
-	}
-	if tol <= 0 {
-		tol = DefaultTolerance
-	}
-	sc := acquireStrokeScratch()
-	defer releaseStrokeScratch(sc)
-	flattenSubpathsInto(subject, tol, &sc.subs, &sc.flatPts)
-	var posBox, negBox Rect
-	hasPos, hasNeg := false, false
-	posArea, negArea := 0.0, 0.0
-	for _, sp := range sc.subs {
-		poly := sc.flatPts[sp.start : sp.start+sp.count]
-		if len(poly) >= 2 && poly[len(poly)-1] == poly[0] {
-			poly = poly[:len(poly)-1]
+	p0 := pts[0]
+	var base Point
+	baseLenSq := 0.0
+	start := 1
+	for start < len(pts) {
+		d := pts[start].Sub(p0)
+		if l2 := d.LenSq(); l2 > 1e-24 {
+			base = d
+			baseLenSq = l2
+			start++
+			break
 		}
-		if len(poly) < 3 {
+		start++
+	}
+	if baseLenSq == 0 {
+		return false
+	}
+	for i := start; i < len(pts); i++ {
+		d := pts[i].Sub(p0)
+		l2 := d.LenSq()
+		if l2 <= 1e-24 {
 			continue
 		}
-		pMinX, pMaxX := poly[0].X, poly[0].X
-		pMinY, pMaxY := poly[0].Y, poly[0].Y
-		for _, pt := range poly[1:] {
-			pMinX, pMaxX = min(pMinX, pt.X), max(pMaxX, pt.X)
-			pMinY, pMaxY = min(pMinY, pt.Y), max(pMaxY, pt.Y)
-		}
-		if pMaxX <= clip.Min.X || pMinX >= clip.Max.X || pMaxY <= clip.Min.Y || pMinY >= clip.Max.Y {
-			continue
-		}
-		var clipped []Point
-		var box Rect
-		if pMinX >= clip.Min.X && pMaxX <= clip.Max.X && pMinY >= clip.Min.Y && pMaxY <= clip.Max.Y {
-			clipped = poly
-			box = Rect{Min: Point{X: pMinX, Y: pMinY}, Max: Point{X: pMaxX, Y: pMaxY}}
-		} else {
-			clipped = clipPolyToRect(poly, clip, &sc.left, &sc.right)
-			if len(clipped) < 3 {
-				continue
-			}
-			minX, maxX := clipped[0].X, clipped[0].X
-			minY, maxY := clipped[0].Y, clipped[0].Y
-			for _, pt := range clipped[1:] {
-				minX, maxX = min(minX, pt.X), max(maxX, pt.X)
-				minY, maxY = min(minY, pt.Y), max(maxY, pt.Y)
-			}
-			box = Rect{Min: Point{X: minX, Y: minY}, Max: Point{X: maxX, Y: maxY}}
-		}
-		area := signedPolyArea(clipped)
-		if math.Abs(area) <= 1e-12 {
-			continue
-		}
-		if area > 0 {
-			if !hasPos {
-				posBox = box
-				hasPos = true
-			} else {
-				posBox = posBox.Union(box)
-			}
-			posArea += area
-		} else {
-			if !hasNeg {
-				negBox = box
-				hasNeg = true
-			} else {
-				negBox = negBox.Union(box)
-			}
-			negArea += area
+		c := base.Cross(d)
+		if c*c > 1e-18*baseLenSq*l2 {
+			return true
 		}
 	}
-	if !hasPos && !hasNeg {
-		return Rect{}, false
-	}
-	if hasPos && !hasNeg {
-		return posBox, !posBox.Empty()
-	}
-	if hasNeg && !hasPos {
-		return negBox, !negBox.Empty()
-	}
-	if math.Abs(posArea+negArea) > 1e-12 {
-		outer, inner := posBox, negBox
-		if -negArea > posArea {
-			outer, inner = negBox, posBox
-		}
-		if inner.Min.X > outer.Min.X+1e-9 && inner.Min.Y > outer.Min.Y+1e-9 && inner.Max.X < outer.Max.X-1e-9 && inner.Max.Y < outer.Max.Y-1e-9 {
-			return outer, !outer.Empty()
-		}
-	}
-	var rb PathBuilder
-	rb.AddRect(clip)
-	res, err := Combine(subject, rb.takePath(), BoolIntersect, tol)
-	if err != nil || res.Empty() {
-		return Rect{}, false
-	}
-	out := res.Bounds()
-	return out, !out.Empty()
+	return false
 }
 
 // clipPolyToRect 使用展开的4遍轴对齐Sutherland-Hodgman半平面裁剪多边形并持久化复用工作切片

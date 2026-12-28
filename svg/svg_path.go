@@ -162,14 +162,20 @@ func appendFixedCoord(buf []byte, q int64, prec int, scale int64, needSep bool) 
 	return append(buf, tmp[pos:]...)
 }
 
-// appendCompactPath 将路径按定点相对命令（M/m/h/v/l/q/c/z）追加到目标缓冲
+// appendCompactPath 将路径按定点相对命令（M/m/h/v/l/q/c/z）追加到目标缓冲，零长子路径输出h0保留退化描边线帽
 // 入参: buf 输出缓冲, path 仅含直线与标准贝塞尔的路径, prec 小数位数, scale 定点倍率, cur 坐标游标
 // 返回: []byte 追加后的切片
 func appendCompactPath(buf []byte, path gfxgo.Path, prec int, scale int64, cur *pathCursor) []byte {
 	fscale := float64(scale)
+	subHasDraw := false
+	subHasZeroLine := false
 	for seg := range path.Segments() {
 		switch seg.Verb {
 		case gfxgo.VerbMove:
+			if !subHasDraw && subHasZeroLine {
+				buf = append(buf, 'h', '0')
+				cur.lastCmd = 'h'
+			}
 			qx, qy, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
 			if !cur.hasPath {
 				buf = append(buf, 'M')
@@ -184,10 +190,13 @@ func appendCompactPath(buf []byte, path gfxgo.Path, prec int, scale int64, cur *
 			cur.curX, cur.curY = qx, qy
 			cur.startX, cur.startY = qx, qy
 			cur.lastCmd = 0
+			subHasDraw = false
+			subHasZeroLine = false
 		case gfxgo.VerbLine:
 			qx, qy, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
 			dx, dy := qx-cur.curX, qy-cur.curY
 			if dx != 0 || dy != 0 {
+				subHasDraw = true
 				if dy == 0 {
 					if cur.lastCmd != 'h' {
 						buf = append(buf, 'h')
@@ -217,8 +226,11 @@ func appendCompactPath(buf []byte, path gfxgo.Path, prec int, scale int64, cur *
 					buf = appendFixedCoord(buf, dy, prec, scale, true)
 					cur.curX, cur.curY = qx, qy
 				}
+			} else {
+				subHasZeroLine = true
 			}
 		case gfxgo.VerbQuad:
+			subHasDraw = true
 			qcx, qcy, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
 			qx, qy, _ := quantizeXY(seg.P1.X, seg.P1.Y, fscale)
 			if cur.lastCmd != 'q' {
@@ -233,6 +245,7 @@ func appendCompactPath(buf []byte, path gfxgo.Path, prec int, scale int64, cur *
 			buf = appendFixedCoord(buf, qy-cur.curY, prec, scale, true)
 			cur.curX, cur.curY = qx, qy
 		case gfxgo.VerbCubic:
+			subHasDraw = true
 			qc1x, qc1y, _ := quantizeXY(seg.P0.X, seg.P0.Y, fscale)
 			qc2x, qc2y, _ := quantizeXY(seg.P1.X, seg.P1.Y, fscale)
 			qx, qy, _ := quantizeXY(seg.P2.X, seg.P2.Y, fscale)
@@ -250,10 +263,15 @@ func appendCompactPath(buf []byte, path gfxgo.Path, prec int, scale int64, cur *
 			buf = appendFixedCoord(buf, qy-cur.curY, prec, scale, true)
 			cur.curX, cur.curY = qx, qy
 		case gfxgo.VerbClose:
+			subHasDraw = true
 			buf = append(buf, 'z')
 			cur.curX, cur.curY = cur.startX, cur.startY
 			cur.lastCmd = 'z'
 		}
+	}
+	if !subHasDraw && subHasZeroLine {
+		buf = append(buf, 'h', '0')
+		cur.lastCmd = 'h'
 	}
 	return buf
 }

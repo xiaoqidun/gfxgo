@@ -5578,6 +5578,9 @@ tcr_n_sign_ok:
 	BNE tcr_n_two_roots
 	FNEGD F2, F6
 	FDIVD F20, F6, F6
+	FSUBD F6, F6, F7
+	FCMPD F28, F7
+	BNE tcr_n_miss
 	FMULD F13, F6, F7
 	FADDD F12, F7, F7
 	FCMPD F23, F7
@@ -5596,6 +5599,9 @@ tcr_n_q0_ok:
 tcr_n_two_roots:
 	FDIVD F15, F4, F6
 	FDIVD F4, F3, F7
+	FSUBD F6, F6, F8
+	FCMPD F28, F8
+	BNE tcr_n_chk_t1
 	FMULD F13, F6, F8
 	FADDD F12, F8, F8
 	FCMPD F23, F8
@@ -5612,6 +5618,9 @@ tcr_n_t0_ok:
 	FMOVD F6, F9
 	MOVD $1, R10
 tcr_n_chk_t1:
+	FSUBD F7, F7, F8
+	FCMPD F28, F8
+	BNE tcr_n_fin
 	FMULD F13, F7, F8
 	FADDD F12, F8, F8
 	FCMPD F23, F8

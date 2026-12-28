@@ -108,6 +108,8 @@ type compiledImagePlan struct {
 	offY     int
 	src      *Surface
 	ownedSrc bool
+	budget   *budget
+	memBytes int64
 	xPlan    axisPlan
 	yPlan    axisPlan
 }
@@ -177,7 +179,7 @@ func scaleSurfaceInternal(ctx context.Context, src *Surface, dstW, dstH int, fil
 	scaleV := float64(src.Height) / float64(dstH)
 	useSrc := src
 	if filter == FilterAuto && src.Format == PixelRGBA8Premul && int64(src.Width)*int64(src.Height) >= 65536 && (scaleU >= 2.0 || scaleV >= 2.0) {
-		useSrc, scaleU, scaleV = buildMipmapRGBA8(src, scaleU, scaleV)
+		useSrc, scaleU, scaleV, _ = buildMipmapRGBA8(nil, src, scaleU, scaleV)
 		if useSrc != src {
 			defer useSrc.Release()
 		}
@@ -633,6 +635,9 @@ func releaseImageTileScratch(sc *imageTileScratch) {
 	if cap(sc.maskF32) > 1<<19 {
 		sc.maskF32 = nil
 	}
+	if cap(sc.slotTag) > 1<<14 {
+		sc.slotTag = nil
+	}
 	if cap(sc.srcOffs) > 1<<18 {
 		sc.srcOffs = nil
 	}
@@ -688,13 +693,17 @@ func mipmapRowOddYRGBA8(dst, r0, r1, r2 []byte, dstW int, w0, w1, w2, den uint32
 }
 
 // buildMipmapRGBA8 对高倍缩小(scale>=2)的任意奇偶尺寸RGBA8表面构建零相位偏移精确面积池化mipmap
-// 入参: src 源RGBA8表面, scaleU 源X轴缩小倍率, scaleV 源Y轴缩小倍率
-// 返回: *Surface 降采后表面（无需降采时返回src，否则为池化表面需调用方按需Release）, float64 新X倍率, float64 新Y倍率
-func buildMipmapRGBA8(src *Surface, scaleU, scaleV float64) (*Surface, float64, float64) {
+// 入参: b 可选预算跟踪器, src 源RGBA8表面, scaleU 源X轴缩小倍率, scaleV 源Y轴缩小倍率
+// 返回: *Surface 降采后表面（无需降采时返回src，否则为池化表面需调用方按需Release）, float64 新X倍率, float64 新Y倍率, int64 记账内存字节数
+func buildMipmapRGBA8(b *budget, src *Surface, scaleU, scaleV float64) (*Surface, float64, float64, int64) {
 	cur := src
 	su, sv := scaleU, scaleV
+	var curMem int64
 	var tmpBuf []byte
 	for (su >= 2.0 && cur.Width >= 4) || (sv >= 2.0 && cur.Height >= 4) {
+		if b != nil && b.checkContext() != nil {
+			break
+		}
 		doX := su >= 2.0 && cur.Width >= 4
 		doY := sv >= 2.0 && cur.Height >= 4
 		nw, nh := cur.Width, cur.Height
@@ -704,8 +713,20 @@ func buildMipmapRGBA8(src *Surface, scaleU, scaleV float64) (*Surface, float64, 
 		if doY {
 			nh >>= 1
 		}
+		nextMem, ok := checkedSurfaceMemBytes(nw, nh, PixelRGBA8Premul)
+		if !ok {
+			break
+		}
+		if b != nil {
+			if err := b.addMemory(nextMem); err != nil {
+				break
+			}
+		}
 		next, err := acquireSurfaceRaw(nw, nh, PixelRGBA8Premul, cur.Space)
 		if err != nil {
+			if b != nil {
+				b.releaseMemory(nextMem)
+			}
 			break
 		}
 		oddX := doX && cur.Width&1 != 0
@@ -781,16 +802,23 @@ func buildMipmapRGBA8(src *Surface, scaleU, scaleV float64) (*Surface, float64, 
 		}
 		if cur != src {
 			cur.Release()
+			if b != nil && curMem > 0 {
+				b.releaseMemory(curMem)
+			}
 		}
 		cur = next
+		curMem = nextMem
 	}
-	return cur, su, sv
+	if cur == src || b == nil {
+		curMem = 0
+	}
+	return cur, su, sv, curMem
 }
 
 // compileAxisAlignedImagePlan 在帧级预编译轴对齐图像的全图采样计划、按轴独立选核、可选2x mipmap与1:1对齐标记
-// 入参: img 图像冷数据, hasInv 逆矩阵是否有效, pxBounds 像素包围盒, region 帧渲染视口矩形
+// 入参: b 可选预算跟踪器, img 图像冷数据, hasInv 逆矩阵是否有效, pxBounds 像素包围盒, region 帧渲染视口矩形
 // 返回: *compiledImagePlan 预编译计划（非轴对齐或完全裁剪在外时返回nil）
-func compileAxisAlignedImagePlan(img *compiledImageData, hasInv bool, pxBounds, region image.Rectangle) *compiledImagePlan {
+func compileAxisAlignedImagePlan(b *budget, img *compiledImageData, hasInv bool, pxBounds, region image.Rectangle) *compiledImagePlan {
 	if !hasInv || img == nil || img.surface == nil || !img.invMatrix.IsAffine() {
 		return nil
 	}
@@ -821,8 +849,9 @@ func compileAxisAlignedImagePlan(img *compiledImageData, hasInv bool, pxBounds, 
 	}
 	filter := img.filter
 	useSrc := src
+	var mipMem int64
 	if filter == FilterAuto && src.Format == PixelRGBA8Premul && int64(src.Width)*int64(src.Height) >= 65536 && int64(clipped.Dx())*int64(clipped.Dy()) >= 1024 && (scaleU >= 2.0 || scaleV >= 2.0) {
-		useSrc, scaleU, scaleV = buildMipmapRGBA8(src, scaleU, scaleV)
+		useSrc, scaleU, scaleV, mipMem = buildMipmapRGBA8(b, src, scaleU, scaleV)
 		sxToPix = float64(useSrc.Width) / dstW
 		syToPix = float64(useSrc.Height) / dstH
 	}
@@ -843,6 +872,8 @@ func compileAxisAlignedImagePlan(img *compiledImageData, hasInv bool, pxBounds, 
 	plan.offY = 0
 	plan.src = useSrc
 	plan.ownedSrc = useSrc != src
+	plan.budget = b
+	plan.memBytes = mipMem
 	if axis0 {
 		plan.boxX, plan.boxY = boxU, boxV
 		buildAxisPlanInto(&plan.xPlan, clipped.Min.X, clipped.Max.X, img.dstRect.Min.X, dstW, useSrc.Width, inv[0], inv[2], baseFilter, boxU, scaleU)
@@ -1301,11 +1332,29 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 	}
 	estTaps := count * 2
 	if boxArea {
-		estTaps = count * (int(math.Ceil(scale)) + 2)
+		sCap := float64(srcLen)
+		if scale > 0 && scale < sCap {
+			sCap = scale
+		}
+		perDst := min(srcLen, int(math.Ceil(sCap))) + 2
+		if perDst < 2 {
+			perDst = 2
+		}
+		if count <= math.MaxInt/perDst && int64(count)*int64(perDst) <= 1<<24 {
+			estTaps = count * perDst
+		} else {
+			estTaps = min(count, 1<<20)
+		}
 	} else if filter == FilterNearest {
 		estTaps = count
 	} else if filter == FilterBicubic {
-		estTaps = count * 4
+		if count <= math.MaxInt/4 && int64(count)*4 <= 1<<24 {
+			estTaps = count * 4
+		} else {
+			estTaps = min(count, 1<<20)
+		}
+	} else if count > math.MaxInt/2 || int64(count)*2 > 1<<24 {
+		estTaps = min(count, 1<<20)
 	}
 	if cap(plan.taps) < estTaps {
 		plan.taps = make([]axisTap, 0, estTaps)
@@ -1337,6 +1386,7 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 		plan.taps = append(plan.taps, axisTap{idx: ci, w: w})
 	}
 	dstEnd := dstOrigin + dstSpan
+	srcLenF := float64(srcLen)
 	for d := dstMin; d < dstMax; d++ {
 		lp := invScale*(float64(d)+0.5) + invTrans
 		if lp < dstOrigin || lp > dstEnd {
@@ -1347,20 +1397,41 @@ func buildAxisPlanInto(plan *axisPlan, dstMin, dstMax int, dstOrigin, dstSpan fl
 		if boxArea {
 			h := scale * 0.5
 			lo, hi := u-h, u+h
-			i0 := int(math.Floor(lo))
-			i1 := int(math.Ceil(hi)) - 1
-			if i1 < i0 {
-				i1 = i0
-			}
-			invL := 1.0 / (hi - lo)
-			for i := i0; i <= i1; i++ {
-				ov := min(hi, float64(i+1)) - max(lo, float64(i))
-				if ov > 0 {
-					pushTap(off, i, float32(ov*invL))
+			if hi > lo {
+				invL := 1.0 / (hi - lo)
+				if lo < 0 {
+					if ov := min(hi, 0.0) - lo; ov > 0 {
+						pushTap(off, 0, float32(ov*invL))
+					}
+				}
+				inLo := max(lo, 0.0)
+				inHi := min(hi, srcLenF)
+				if inLo < inHi {
+					start := max(int(math.Floor(inLo)), 0)
+					end := min(int(math.Ceil(inHi))-1, srcLen-1)
+					for i := start; i <= end; i++ {
+						ov := min(inHi, float64(i+1)) - max(inLo, float64(i))
+						if ov > 0 {
+							pushTap(off, i, float32(ov*invL))
+						}
+					}
+				}
+				if hi > srcLenF {
+					if ov := hi - max(lo, srcLenF); ov > 0 {
+						pushTap(off, srcLen-1, float32(ov*invL))
+					}
 				}
 			}
 			if len(plan.taps) == off {
-				pushTap(off, int(math.Floor(u)), 1)
+				var fi int
+				if u <= 0 {
+					fi = 0
+				} else if u >= srcLenF {
+					fi = srcLen - 1
+				} else {
+					fi = int(math.Floor(u))
+				}
+				pushTap(off, fi, 1)
 			}
 			quantizeTapWeights(plan.taps, off, len(plan.taps))
 		} else {
@@ -3423,8 +3494,13 @@ func (p *compiledImagePlan) release() {
 	if p.ownedSrc && p.src != nil {
 		p.src.Release()
 	}
+	if p.budget != nil && p.memBytes > 0 {
+		p.budget.releaseMemory(p.memBytes)
+	}
 	p.src = nil
 	p.ownedSrc = false
+	p.budget = nil
+	p.memBytes = 0
 	trimAxisPlan(&p.xPlan)
 	trimAxisPlan(&p.yPlan)
 	compiledImagePlanPool.Put(p)

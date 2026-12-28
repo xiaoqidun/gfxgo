@@ -236,7 +236,7 @@ func simdFlateMatchLen(a, b []byte, maxLen int) int {
 	return simdFlateMatchLenGeneric(a, b, maxLen)
 }
 
-// simdFlateWriteSeqs 在非amd64平台回退优化纯Go 256项shortDistPack融合写出
+// simdFlateWriteSeqs 在非amd64/arm64平台回退优化纯Go 256项shortDistPack融合写出
 // 入参: st 序列比特流游标与查表状态
 // 返回: bool 恒为false
 func simdFlateWriteSeqs(_ *flateWriteSeqsState) bool {

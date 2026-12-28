@@ -120,12 +120,6 @@ type surfaceBufPool struct {
 	totalBytes atomic.Int64
 }
 
-// surfacePoolDefaultMaxBytes 按CPU核心数计算低水位强引用热池字节上限(16MiB..32MiB)
-// 返回: int64 强热池总字节上限
-func surfacePoolDefaultMaxBytes() int64 {
-	return min(max(int64(runtime.GOMAXPROCS(0))*(4<<20), 16<<20), 32<<20)
-}
-
 // init 预计算YCbCr到RGB精确整数查找表与1-bit位展开RGBA8查找表
 func init() {
 	for i := range 256 {
@@ -381,6 +375,12 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 	return dst, nil
 }
 
+// surfacePoolDefaultMaxBytes 按CPU核心数计算低水位强引用热池字节上限(16MiB..32MiB)
+// 返回: int64 强热池总字节上限
+func surfacePoolDefaultMaxBytes() int64 {
+	return min(max(int64(runtime.GOMAXPROCS(0))*(4<<20), 16<<20), 32<<20)
+}
+
 // surfacePoolTier 返回满足所需字节数的最小细化分档编号与档位容量，超出池范围返回-1
 // 入参: size 所需字节数
 // 返回: int 分档索引, int 档位容量
@@ -415,9 +415,28 @@ func validYCbCrImage(src *image.YCbCr, b image.Rectangle) bool {
 	if !validImagePixBuffer(src.Y, src.YOffset(b.Min.X, b.Min.Y), src.YStride, w, h) {
 		return false
 	}
+	var cw, ch int
+	switch src.SubsampleRatio {
+	case image.YCbCrSubsampleRatio444:
+		cw, ch = w, h
+	case image.YCbCrSubsampleRatio422:
+		cw, ch = (b.Max.X-1)/2-b.Min.X/2+1, h
+	case image.YCbCrSubsampleRatio420:
+		cw, ch = (b.Max.X-1)/2-b.Min.X/2+1, (b.Max.Y-1)/2-b.Min.Y/2+1
+	case image.YCbCrSubsampleRatio440:
+		cw, ch = w, (b.Max.Y-1)/2-b.Min.Y/2+1
+	case image.YCbCrSubsampleRatio411:
+		cw, ch = (b.Max.X-1)/4-b.Min.X/4+1, h
+	case image.YCbCrSubsampleRatio410:
+		cw, ch = (b.Max.X-1)/4-b.Min.X/4+1, (b.Max.Y-1)/2-b.Min.Y/2+1
+	default:
+		return false
+	}
+	if src.CStride < cw {
+		return false
+	}
 	c0 := src.COffset(b.Min.X, b.Min.Y)
-	cLast := src.COffset(b.Max.X-1, b.Max.Y-1)
-	return c0 >= 0 && cLast >= c0 && cLast < len(src.Cb) && cLast < len(src.Cr)
+	return validImagePixBuffer(src.Cb, c0, src.CStride, cw, ch) && validImagePixBuffer(src.Cr, c0, src.CStride, cw, ch)
 }
 
 // surfaceRowBytes 计算给定宽度与像素格式的单行有效字节数并检测整数溢出与系统可寻址上限
@@ -827,7 +846,7 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 	case packed1BitImage:
 		rowBytes := (w-1)/8 + 1
 		pix, stride, inverted := src.Packed1Bit()
-		if pix != nil && stride >= rowBytes && h <= len(pix)/stride {
+		if pix != nil && stride >= rowBytes && int64(len(pix)) >= int64(h-1)*int64(stride)+int64(rowBytes) {
 			return SurfaceFromGray1(w, h, stride, pix, inverted, space)
 		}
 	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
@@ -1367,7 +1386,7 @@ func (s *Surface) Packed1Bit() ([]byte, int, bool) {
 	return s.Data, s.Stride, s.invert1Bit
 }
 
-// AsRGBA 在格式为PixelRGBA8Premul时零拷贝返回*image.RGBA视图，否则返回nil
+// AsRGBA 在格式为PixelRGBA8Premul时零拷贝返回*image.RGBA视图，否则返回nil（池化表面调用Release后不可再访问返回视图）
 // 返回: *image.RGBA 共享像素视图
 func (s *Surface) AsRGBA() *image.RGBA {
 	if !s.valid() || s.Format != PixelRGBA8Premul {
@@ -1376,7 +1395,7 @@ func (s *Surface) AsRGBA() *image.RGBA {
 	return &image.RGBA{Pix: s.Data, Stride: s.Stride, Rect: image.Rect(0, 0, s.Width, s.Height)}
 }
 
-// ToImage 将表面转换为标准库image.Image，RGBA8表面优先零拷贝返回
+// ToImage 将表面转换为标准库image.Image，RGBA8表面优先零拷贝返回（池化表面调用Release后不可再访问零拷贝返回视图）
 // 返回: image.Image 标准图像对象
 func (s *Surface) ToImage() image.Image {
 	if !s.valid() {
@@ -1516,6 +1535,88 @@ func (s *Surface) RGBA8At(x, y int) color.RGBA {
 	}
 }
 
+// setPixelPremulRaw 仅写入指定坐标的预乘浮点像素而不修改Opaque元数据，供多线程瓦片渲染并发调用
+// 入参: x 横坐标, y 纵坐标, c 预乘浮点像素
+// 返回: bool 写入像素是否全不透明
+func (s *Surface) setPixelPremulRaw(x, y int, c Color) bool {
+	switch s.Format {
+	case PixelRGBA8Premul:
+		o := y*s.Stride + x*4
+		a := clampByte(float64(c.A) * 255.0)
+		s.Data[o] = clampByte(float64(c.R) * 255.0)
+		s.Data[o+1] = clampByte(float64(c.G) * 255.0)
+		s.Data[o+2] = clampByte(float64(c.B) * 255.0)
+		s.Data[o+3] = a
+		return a == 255
+	case PixelBGRA8Premul:
+		o := y*s.Stride + x*4
+		a := clampByte(float64(c.A) * 255.0)
+		s.Data[o] = clampByte(float64(c.B) * 255.0)
+		s.Data[o+1] = clampByte(float64(c.G) * 255.0)
+		s.Data[o+2] = clampByte(float64(c.R) * 255.0)
+		s.Data[o+3] = a
+		return a == 255
+	case PixelRGBA16Premul:
+		o := y*s.Stride + x*8
+		a := clampUint16(float64(c.A) * 65535.0)
+		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16(float64(c.R)*65535.0))
+		binary.LittleEndian.PutUint16(s.Data[o+2:], clampUint16(float64(c.G)*65535.0))
+		binary.LittleEndian.PutUint16(s.Data[o+4:], clampUint16(float64(c.B)*65535.0))
+		binary.LittleEndian.PutUint16(s.Data[o+6:], a)
+		return a == 65535
+	case PixelRGBA32FPremul:
+		o := y*s.Stride + x*16
+		binary.LittleEndian.PutUint32(s.Data[o:], math.Float32bits(c.R))
+		binary.LittleEndian.PutUint32(s.Data[o+4:], math.Float32bits(c.G))
+		binary.LittleEndian.PutUint32(s.Data[o+8:], math.Float32bits(c.B))
+		binary.LittleEndian.PutUint32(s.Data[o+12:], math.Float32bits(c.A))
+		return c.A >= 1
+	case PixelAlpha8:
+		a := clampByte(float64(c.A) * 255.0)
+		s.Data[y*s.Stride+x] = a
+		return a == 255
+	case PixelGray8:
+		s.Data[y*s.Stride+x] = clampByte((0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)) * 255.0)
+		return true
+	case PixelGray16:
+		o := y*s.Stride + x*2
+		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16((0.2126*float64(c.R)+0.7152*float64(c.G)+0.0722*float64(c.B))*65535.0))
+		return true
+	case PixelGray1:
+		white := (0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)) >= 0.5
+		if s.invert1Bit {
+			white = !white
+		}
+		o := y*s.Stride + (x >> 3)
+		mask := byte(1 << uint(7-(x&7)))
+		if white {
+			s.Data[o] |= mask
+		} else {
+			s.Data[o] &^= mask
+		}
+		return true
+	}
+	return true
+}
+
+// valid 检查像素表面尺寸、行跨度与底层字节缓冲长度是否一致
+// 返回: bool 是否合法可用
+func (s *Surface) valid() bool {
+	if s == nil || s.Width <= 0 || s.Height <= 0 {
+		return false
+	}
+	rowBytesInt, ok := surfaceRowBytes(s.Width, s.Format)
+	if !ok {
+		return false
+	}
+	rowBytes := int64(rowBytesInt)
+	if int64(s.Stride) < rowBytes {
+		return false
+	}
+	need := int64(s.Height-1)*int64(s.Stride) + rowBytes
+	return int64(len(s.Data)) >= need
+}
+
 // get 从低水位强热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
 // 入参: size 所需字节数
 // 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
@@ -1601,86 +1702,4 @@ func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
 	b.mu.Unlock()
 	p.totalBytes.Add(-allocCap)
 	p.overflow[tier].Put(pb)
-}
-
-// setPixelPremulRaw 仅写入指定坐标的预乘浮点像素而不修改Opaque元数据，供多线程瓦片渲染并发调用
-// 入参: x 横坐标, y 纵坐标, c 预乘浮点像素
-// 返回: bool 写入像素是否全不透明
-func (s *Surface) setPixelPremulRaw(x, y int, c Color) bool {
-	switch s.Format {
-	case PixelRGBA8Premul:
-		o := y*s.Stride + x*4
-		a := clampByte(float64(c.A) * 255.0)
-		s.Data[o] = clampByte(float64(c.R) * 255.0)
-		s.Data[o+1] = clampByte(float64(c.G) * 255.0)
-		s.Data[o+2] = clampByte(float64(c.B) * 255.0)
-		s.Data[o+3] = a
-		return a == 255
-	case PixelBGRA8Premul:
-		o := y*s.Stride + x*4
-		a := clampByte(float64(c.A) * 255.0)
-		s.Data[o] = clampByte(float64(c.B) * 255.0)
-		s.Data[o+1] = clampByte(float64(c.G) * 255.0)
-		s.Data[o+2] = clampByte(float64(c.R) * 255.0)
-		s.Data[o+3] = a
-		return a == 255
-	case PixelRGBA16Premul:
-		o := y*s.Stride + x*8
-		a := clampUint16(float64(c.A) * 65535.0)
-		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16(float64(c.R)*65535.0))
-		binary.LittleEndian.PutUint16(s.Data[o+2:], clampUint16(float64(c.G)*65535.0))
-		binary.LittleEndian.PutUint16(s.Data[o+4:], clampUint16(float64(c.B)*65535.0))
-		binary.LittleEndian.PutUint16(s.Data[o+6:], a)
-		return a == 65535
-	case PixelRGBA32FPremul:
-		o := y*s.Stride + x*16
-		binary.LittleEndian.PutUint32(s.Data[o:], math.Float32bits(c.R))
-		binary.LittleEndian.PutUint32(s.Data[o+4:], math.Float32bits(c.G))
-		binary.LittleEndian.PutUint32(s.Data[o+8:], math.Float32bits(c.B))
-		binary.LittleEndian.PutUint32(s.Data[o+12:], math.Float32bits(c.A))
-		return c.A >= 1
-	case PixelAlpha8:
-		a := clampByte(float64(c.A) * 255.0)
-		s.Data[y*s.Stride+x] = a
-		return a == 255
-	case PixelGray8:
-		s.Data[y*s.Stride+x] = clampByte((0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)) * 255.0)
-		return true
-	case PixelGray16:
-		o := y*s.Stride + x*2
-		binary.LittleEndian.PutUint16(s.Data[o:], clampUint16((0.2126*float64(c.R)+0.7152*float64(c.G)+0.0722*float64(c.B))*65535.0))
-		return true
-	case PixelGray1:
-		white := (0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)) >= 0.5
-		if s.invert1Bit {
-			white = !white
-		}
-		o := y*s.Stride + (x >> 3)
-		mask := byte(1 << uint(7-(x&7)))
-		if white {
-			s.Data[o] |= mask
-		} else {
-			s.Data[o] &^= mask
-		}
-		return true
-	}
-	return true
-}
-
-// valid 检查像素表面尺寸、行跨度与底层字节缓冲长度是否一致
-// 返回: bool 是否合法可用
-func (s *Surface) valid() bool {
-	if s == nil || s.Width <= 0 || s.Height <= 0 {
-		return false
-	}
-	rowBytesInt, ok := surfaceRowBytes(s.Width, s.Format)
-	if !ok {
-		return false
-	}
-	rowBytes := int64(rowBytesInt)
-	if int64(s.Stride) < rowBytes {
-		return false
-	}
-	need := int64(s.Height-1)*int64(s.Stride) + rowBytes
-	return int64(len(s.Data)) >= need
 }

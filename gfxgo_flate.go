@@ -425,6 +425,7 @@ func (w *ZlibWriter) CompressAppend(dst, src []byte) []byte {
 		w.fw = AcquireFlateWriter(io.Discard, w.level)
 	}
 	dst = w.fw.CompressAppend(dst, src)
+	w.closed = true
 	adler := simdAdler32Update(1, src)
 	return binary.BigEndian.AppendUint32(dst, adler)
 }

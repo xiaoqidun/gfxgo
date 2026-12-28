@@ -280,7 +280,6 @@ type JPEGStreamEncoder struct {
 	mcuCols     int
 	mcuRows     int
 	writtenY    int
-	mcuRowIdx   int
 	bw          *jpegBitWriter
 	prevY       int32
 	prevCb      int32
@@ -488,8 +487,8 @@ func makeJPEGBgSpec(bg *Color) jpegBgSpec {
 	}
 }
 
-// jpegCoeffTier 返回满足n个int16元素的最小分档索引与分档长度，超限返回-1
-// 入参: n 所需int16元素个数
+// jpegCoeffTier 返回满足n个uint32元素的最小分档索引与分档长度，超限返回-1
+// 入参: n 所需uint32元素个数
 // 返回: int 分档索引, int 分档元素个数
 func jpegCoeffTier(n int) (int, int) {
 	if n <= 0 || n > jpegMaxPooledCoeffLen {
@@ -3249,7 +3248,6 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []
 				return e.err
 			}
 		}
-		e.mcuRowIdx += nMR
 		return nil
 	}
 	var yBlocks [4][64]int32
@@ -3281,7 +3279,6 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []
 				e.tokens, e.prevCb = encodeJPEGBlockToTokens(&cb, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCb, 512, 768, e.tokens)
 				e.tokens, e.prevCr = encodeJPEGBlockToTokens(&cr, &e.chromQ, &e.optFreq.dcChrom, &e.optFreq.acChrom, e.prevCr, 512, 768, e.tokens)
 			}
-			e.mcuRowIdx++
 			continue
 		}
 		for mc := range e.mcuCols {
@@ -3312,7 +3309,6 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAMCUSlice(ctx context.Context, pix []
 				return e.err
 			}
 		}
-		e.mcuRowIdx++
 	}
 	return nil
 }
@@ -3390,7 +3386,6 @@ func (e *JPEGStreamEncoder) encodeStreamGrayMCUSlice(ctx context.Context, pix []
 				return e.err
 			}
 		}
-		e.mcuRowIdx += nMR
 		return nil
 	}
 	var blk [64]int32
@@ -3412,7 +3407,6 @@ func (e *JPEGStreamEncoder) encodeStreamGrayMCUSlice(ctx context.Context, pix []
 				extractGrayBytes8x8(pix, stride, e.width, sliceH, mx, my, &blk)
 				e.tokens, e.prevY = encodeJPEGBlockToTokens(&blk, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
 			}
-			e.mcuRowIdx++
 			continue
 		}
 		for mc := range e.mcuCols {
@@ -3433,7 +3427,6 @@ func (e *JPEGStreamEncoder) encodeStreamGrayMCUSlice(ctx context.Context, pix []
 				return e.err
 			}
 		}
-		e.mcuRowIdx++
 	}
 	return nil
 }
@@ -3518,7 +3511,6 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAGrayMCUSlice(ctx context.Context, pi
 				return e.err
 			}
 		}
-		e.mcuRowIdx += nMR
 		return nil
 	}
 	var blk [64]int32
@@ -3547,7 +3539,6 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAGrayMCUSlice(ctx context.Context, pi
 				extractRGBAGrayBlock8x8(pix, stride, e.width, sliceH, mx, my, premul, e.bg, &blk)
 				e.tokens, e.prevY = encodeJPEGBlockToTokens(&blk, &e.lumQ, &e.optFreq.dcLum, &e.optFreq.acLum, e.prevY, 0, 256, e.tokens)
 			}
-			e.mcuRowIdx++
 			continue
 		}
 		for mc := range e.mcuCols {
@@ -3575,7 +3566,6 @@ func (e *JPEGStreamEncoder) encodeStreamRGBAGrayMCUSlice(ctx context.Context, pi
 				return e.err
 			}
 		}
-		e.mcuRowIdx++
 	}
 	return nil
 }
