@@ -66,10 +66,19 @@ func (b *budget) checkContext() error {
 // 入参: bytes 字节数
 // 返回: error 预算错误
 func (b *budget) addMemory(bytes int64) error {
-	limit := b.limits.MaxMemoryBytes
-	if bytes <= 0 || limit <= 0 {
+	if bytes <= 0 || b.limits.MaxMemoryBytes <= 0 {
 		return nil
 	}
+	return b.addMemorySlow(bytes)
+}
+
+// addMemorySlow 在配置内存上限时执行无溢出CAS记账并在超限时保持原水位
+// 入参: bytes 正字节数
+// 返回: error 预算错误
+//
+//go:noinline
+func (b *budget) addMemorySlow(bytes int64) error {
+	limit := b.limits.MaxMemoryBytes
 	if bytes > limit {
 		return ErrLimit
 	}
@@ -97,10 +106,19 @@ func (b *budget) releaseMemory(bytes int64) {
 // 入参: count 边数
 // 返回: error 预算错误
 func (b *budget) addEdges(count int64) error {
-	limit := b.limits.MaxEdges
-	if count <= 0 || limit <= 0 {
+	if count <= 0 || b.limits.MaxEdges <= 0 {
 		return nil
 	}
+	return b.addEdgesSlow(count)
+}
+
+// addEdgesSlow 在配置边数上限时执行无溢出CAS记账并在超限时保持原计数
+// 入参: count 正边数
+// 返回: error 预算错误
+//
+//go:noinline
+func (b *budget) addEdgesSlow(count int64) error {
+	limit := b.limits.MaxEdges
 	if count > limit {
 		return ErrLimit
 	}

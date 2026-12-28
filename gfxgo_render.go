@@ -7287,11 +7287,12 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	if exceedsPixelLimit(region.Dx(), region.Dy(), b.limits.MaxPixels) {
 		return ErrLimit
 	}
-	cp := *dst
+	target := dst
 	if !sameColorSpace(opts.ColorSpace, ColorSpace{}) && !sameColorSpace(opts.ColorSpace, dst.Space) {
+		cp := *dst
 		cp.Space = opts.ColorSpace
+		target = &cp
 	}
-	target := &cp
 	fullRegion := region == image.Rect(0, 0, dst.Width, dst.Height)
 	applyEmptyBackground := func(hasBg bool, bgEnc Color) {
 		if !hasBg {
@@ -7314,14 +7315,24 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		return nil
 	}
 	prevOpaque := dst.Opaque
-	target.Opaque = opsPreserveOpaque(frame.ops, &frame.arena) &&
+	preserveOpaque := opsPreserveOpaque(frame.ops, &frame.arena)
+	renderOpaque := preserveOpaque &&
 		((frame.hasBg && colorOpaqueForFormat(frame.bgEncoded, target.Format)) || (!frame.hasBg && prevOpaque))
+	if target == dst {
+		if renderOpaque != dst.Opaque {
+			cp := *dst
+			cp.Opaque = renderOpaque
+			target = &cp
+		}
+	} else {
+		target.Opaque = renderOpaque
+	}
 	updateDstOpaque := func() {
 		if target.Format == PixelGray1 || target.Format == PixelGray8 || target.Format == PixelGray16 {
 			dst.Opaque = true
 			return
 		}
-		if !opsPreserveOpaque(frame.ops, &frame.arena) {
+		if !preserveOpaque {
 			dst.Opaque = false
 			return
 		}

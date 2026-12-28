@@ -230,24 +230,23 @@ func ToneMapHDR(c Color, peakNits float64) Color {
 // 入参: a 色彩空间A, b 色彩空间B
 // 返回: bool 是否等价
 func sameColorSpace(a, b ColorSpace) bool {
-	if a.Primaries != b.Primaries || a.Transfer != b.Transfer || a.Gamma != b.Gamma {
-		return false
-	}
 	if a.Transform == nil && b.Transform == nil {
-		return true
+		return a == b
 	}
-	if a.Transform == nil || b.Transform == nil {
-		return false
-	}
-	return equalColorTransform(a.Transform, b.Transform)
+	return sameColorSpaceSlow(a, b)
 }
 
-// equalColorTransform 安全比对两个非空ColorTransform实例，不可比较类型保守返回false
-// 入参: a 变换A, b 变换B
-// 返回: bool 是否相等
-func equalColorTransform(a, b ColorTransform) (eq bool) {
-	ta := reflect.TypeOf(a)
-	if ta != reflect.TypeOf(b) || !ta.Comparable() {
+// sameColorSpaceSlow 安全比对含自定义ColorTransform的色彩空间，不可比较类型保守返回false
+// 入参: a 色彩空间A, b 色彩空间B
+// 返回: bool 是否等价
+//
+//go:noinline
+func sameColorSpaceSlow(a, b ColorSpace) (eq bool) {
+	if a.Primaries != b.Primaries || a.Transfer != b.Transfer || a.Gamma != b.Gamma || a.Transform == nil || b.Transform == nil {
+		return false
+	}
+	ta := reflect.TypeOf(a.Transform)
+	if ta != reflect.TypeOf(b.Transform) || !ta.Comparable() {
 		return false
 	}
 	defer func() {
@@ -255,7 +254,7 @@ func equalColorTransform(a, b ColorTransform) (eq bool) {
 			eq = false
 		}
 	}()
-	return a == b
+	return a.Transform == b.Transform
 }
 
 // decodeTransfer 按传递函数将编码分量解码为线性亮度

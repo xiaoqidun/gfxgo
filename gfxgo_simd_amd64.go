@@ -1520,7 +1520,7 @@ func simdFillTwoCircleRadialGradSpan(dst []byte, lut *[1024]uint32, p *twoCircle
 	if count <= 0 {
 		return
 	}
-	if !simdHasAVX2 || count < 4 {
+	if !simdHasAVX2 || count < 4 || (p.a != 0 && !((p.a >= 1e-290 && p.a <= 1e290) || (p.a <= -1e-290 && p.a >= -1e290))) {
 		simdFillTwoCircleRadialGradSpanGeneric(dst, lut, p, lx, ly, count)
 		return
 	}

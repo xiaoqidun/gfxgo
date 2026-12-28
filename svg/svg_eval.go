@@ -657,7 +657,8 @@ func (e *evaluator) matchCSSRules(node *svgNode, chain []*svgNode) []matchedRule
 	ruleStamp := e.ruleStamp
 	rulePos := e.rulePos
 	visit := func(bucket []cssIndexedSelector) {
-		for _, cand := range bucket {
+		for i := range bucket {
+			cand := &bucket[i]
 			ri := cand.ruleIdx
 			if ruleStamp[ri] == stamp && matched[rulePos[ri]].spec >= cand.sel.spec {
 				continue
@@ -671,7 +672,7 @@ func (e *evaluator) matchCSSRules(node *svgNode, chain []*svgNode) []matchedRule
 			}
 			ruleStamp[ri] = stamp
 			rulePos[ri] = int32(len(matched))
-			r := rules[ri]
+			r := &rules[ri]
 			matched = append(matched, matchedRule{spec: cand.sel.spec, order: r.order, decls: r.decls, important: r.important})
 		}
 	}
@@ -713,34 +714,46 @@ func (e *evaluator) matchCSSRules(node *svgNode, chain []*svgNode) []matchedRule
 // 返回: computedStyle 最终计算样式
 func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*svgNode) computedStyle {
 	st := inheritStyle(parent)
-	for k, v := range node.attrs {
-		applyStyleProp(&st, k, v, parent, e.dpi)
+	if len(node.attrs) > 0 {
+		for k, v := range node.attrs {
+			applyStyleProp(&st, k, v, parent, e.dpi)
+		}
 	}
 	var matched []matchedRule
 	hasImportantRule := false
 	if len(e.doc.rules) > 0 {
 		matched = e.matchCSSRules(node, chain)
-		for _, mr := range matched {
-			for k, v := range mr.decls {
-				applyStyleProp(&st, k, v, parent, e.dpi)
+		for i := range matched {
+			mr := &matched[i]
+			if len(mr.decls) > 0 {
+				for k, v := range mr.decls {
+					applyStyleProp(&st, k, v, parent, e.dpi)
+				}
 			}
 			if len(mr.important) > 0 {
 				hasImportantRule = true
 			}
 		}
 	}
-	for k, v := range node.inline {
-		applyStyleProp(&st, k, v, parent, e.dpi)
+	if len(node.inline) > 0 {
+		for k, v := range node.inline {
+			applyStyleProp(&st, k, v, parent, e.dpi)
+		}
 	}
 	if hasImportantRule {
-		for _, mr := range matched {
-			for k, v := range mr.important {
-				applyStyleProp(&st, k, v, parent, e.dpi)
+		for i := range matched {
+			mr := &matched[i]
+			if len(mr.important) > 0 {
+				for k, v := range mr.important {
+					applyStyleProp(&st, k, v, parent, e.dpi)
+				}
 			}
 		}
 	}
-	for k, v := range node.inlineImportant {
-		applyStyleProp(&st, k, v, parent, e.dpi)
+	if len(node.inlineImportant) > 0 {
+		for k, v := range node.inlineImportant {
+			applyStyleProp(&st, k, v, parent, e.dpi)
+		}
 	}
 	return st
 }

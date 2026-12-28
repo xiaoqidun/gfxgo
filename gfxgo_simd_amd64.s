@@ -157,6 +157,12 @@ GLOBL simdNegInfF64<>(SB), RODATA|NOPTR, $8
 DATA simdNaNF64<>+0(SB)/8, $0x7ff8000000000000
 GLOBL simdNaNF64<>(SB), RODATA|NOPTR, $8
 
+DATA simdPosMaxF64<>+0(SB)/8, $0x7fefffffffffffff
+GLOBL simdPosMaxF64<>(SB), RODATA|NOPTR, $8
+
+DATA simdNegMaxF64<>+0(SB)/8, $0xffefffffffffffff
+GLOBL simdNegMaxF64<>(SB), RODATA|NOPTR, $8
+
 DATA simdGrayCh0Mask<>+0(SB)/8, $0x000000000000ffff
 DATA simdGrayCh0Mask<>+8(SB)/8, $0x000000000000ffff
 DATA simdGrayCh0Mask<>+16(SB)/8, $0x000000000000ffff
@@ -6110,7 +6116,7 @@ sab_done:
 	VZEROUPPER
 	RET
 
-TEXT ·fillTwoCircleRadialGradSpanAVX2(SB), NOSPLIT, $16-48
+TEXT ·fillTwoCircleRadialGradSpanAVX2(SB), NOSPLIT, $48-48
 	MOVQ dst+0(FP), DI
 	MOVQ lut+8(FP), SI
 	MOVQ p+16(FP), R8
@@ -6142,6 +6148,44 @@ tcr_bg_ready:
 	VMOVSD 72(R8), X4
 	VMULSD simdRadialFourD<>(SB), X4, X4
 	VMOVSD X4, 8(SP)
+	VXORPD X4, X4, X4
+	VMOVSD 40(R8), X5
+	TESTL R11, R11
+	JZ tcr_need_lo
+	VUCOMISD X4, X5
+	JAE tcr_no_lo
+	VMOVSD simdNegMaxF64<>(SB), X4
+	MOVL $1, R11
+	JMP tcr_store_lo
+tcr_need_lo:
+	MOVL $1, R11
+	JMP tcr_store_lo
+tcr_no_lo:
+	XORL R11, R11
+tcr_store_lo:
+	VMOVSD X4, 16(SP)
+	VMOVSD simdOneF64<>(SB), X4
+	TESTL R12, R12
+	JZ tcr_need_hi
+	VXORPD X6, X6, X6
+	VUCOMISD X6, X5
+	JBE tcr_no_hi
+	VMOVSD simdPosMaxF64<>(SB), X4
+	MOVL $1, R12
+	JMP tcr_store_hi
+tcr_need_hi:
+	MOVL $1, R12
+	JMP tcr_store_hi
+tcr_no_hi:
+	XORL R12, R12
+tcr_store_hi:
+	VMOVSD X4, 24(SP)
+	VMOVSD 32(R8), X4
+	VMULSD 40(R8), X4, X4
+	VMOVSD X4, 32(SP)
+	VMOVSD 56(R8), X4
+	VMULSD simdRadialFourD<>(SB), X4, X4
+	VMOVSD X4, 40(SP)
 	VBROADCASTSD 16(R8), Y12
 	VBROADCASTSD 24(R8), Y13
 	VBROADCASTSD 32(R8), Y14
@@ -6152,7 +6196,7 @@ tcr_loop:
 	VMULPD Y12, Y0, Y2
 	VMULPD Y13, Y1, Y3
 	VADDPD Y3, Y2, Y2
-	VMULPD Y15, Y14, Y3
+	VBROADCASTSD 32(SP), Y3
 	VADDPD Y3, Y2, Y2
 	VBROADCASTSD simdNegTwoF64<>(SB), Y3
 	VMULPD Y3, Y2, Y2
@@ -6162,15 +6206,14 @@ tcr_loop:
 	VBROADCASTSD 48(R8), Y4
 	VSUBPD Y4, Y3, Y3
 	VMULPD Y2, Y2, Y4
-	VBROADCASTSD 56(R8), Y5
-	VMULPD Y3, Y5, Y6
-	VBROADCASTSD simdRadialFourD<>(SB), Y7
-	VMULPD Y7, Y6, Y6
+	VBROADCASTSD 40(SP), Y6
+	VMULPD Y3, Y6, Y6
 	VSUBPD Y6, Y4, Y4
 	VXORPD Y11, Y11, Y11
 	VCMPPD $0x0D, Y11, Y4, Y10
 	VMAXPD Y11, Y4, Y4
 	VSQRTPD Y4, Y4
+	VBROADCASTSD 56(R8), Y5
 	VBROADCASTSD simdSignMaskF64<>(SB), Y6
 	VANDPD Y6, Y2, Y6
 	VORPD Y6, Y4, Y4
@@ -6192,43 +6235,42 @@ tcr_loop:
 	VXORPD Y11, Y11, Y11
 tcr_roots_ready:
 	VMULPD Y15, Y6, Y8
-	VADDPD Y14, Y8, Y8
-	VBROADCASTSD simdNegEpsF64<>(SB), Y9
-	VCMPPD $0x0D, Y9, Y8, Y8
-	VSUBPD Y6, Y6, Y2
-	VCMPPD $0x00, Y11, Y2, Y2
-	VANDPD Y2, Y8, Y8
-	TESTL R11, R11
-	JNZ tcr_t0_es
-	VCMPPD $0x0D, Y11, Y6, Y9
-	VANDPD Y9, Y8, Y8
-tcr_t0_es:
-	TESTL R12, R12
-	JNZ tcr_t0_ee
-	VBROADCASTSD simdOneF64<>(SB), Y9
-	VCMPPD $0x02, Y9, Y6, Y9
-	VANDPD Y9, Y8, Y8
-tcr_t0_ee:
-	VANDPD Y10, Y8, Y8
 	VMULPD Y15, Y7, Y9
+	VADDPD Y14, Y8, Y8
 	VADDPD Y14, Y9, Y9
-	VBROADCASTSD simdNegEpsF64<>(SB), Y2
-	VCMPPD $0x0D, Y2, Y9, Y9
-	VSUBPD Y7, Y7, Y2
-	VCMPPD $0x00, Y11, Y2, Y2
-	VANDPD Y2, Y9, Y9
 	TESTL R11, R11
-	JNZ tcr_t1_es
-	VCMPPD $0x0D, Y11, Y7, Y2
-	VANDPD Y2, Y9, Y9
-tcr_t1_es:
+	JZ tcr_no_lo_chk
+	VBROADCASTSD 16(SP), Y2
+	VCMPPD $0x0D, Y2, Y6, Y3
+	VANDPD Y10, Y3, Y3
+	VCMPPD $0x0D, Y2, Y7, Y4
+	VANDPD Y10, Y4, Y4
 	TESTL R12, R12
-	JNZ tcr_t1_ee
-	VBROADCASTSD simdOneF64<>(SB), Y2
-	VCMPPD $0x02, Y2, Y7, Y2
-	VANDPD Y2, Y9, Y9
-tcr_t1_ee:
-	VANDPD Y10, Y9, Y9
+	JZ tcr_bounds_done
+	VBROADCASTSD 24(SP), Y2
+	VCMPPD $0x02, Y2, Y6, Y5
+	VANDPD Y5, Y3, Y3
+	VCMPPD $0x02, Y2, Y7, Y5
+	VANDPD Y5, Y4, Y4
+	JMP tcr_bounds_done
+tcr_no_lo_chk:
+	TESTL R12, R12
+	JZ tcr_no_bounds
+	VBROADCASTSD 24(SP), Y2
+	VCMPPD $0x02, Y2, Y6, Y3
+	VANDPD Y10, Y3, Y3
+	VCMPPD $0x02, Y2, Y7, Y4
+	VANDPD Y10, Y4, Y4
+	JMP tcr_bounds_done
+tcr_no_bounds:
+	VMOVAPD Y10, Y3
+	VMOVAPD Y10, Y4
+tcr_bounds_done:
+	VBROADCASTSD simdNegEpsF64<>(SB), Y2
+	VCMPPD $0x0D, Y2, Y8, Y8
+	VCMPPD $0x0D, Y2, Y9, Y9
+	VANDPD Y3, Y8, Y8
+	VANDPD Y4, Y9, Y9
 	VBROADCASTSD simdNegInfF64<>(SB), Y2
 	VBLENDVPD Y8, Y6, Y2, Y6
 	VBLENDVPD Y9, Y7, Y2, Y7

@@ -97,6 +97,12 @@ GLOBL simdNegEpsF64N<>(SB), RODATA|NOPTR, $8
 DATA simdNegInfF64N<>+0(SB)/8, $0xfff0000000000000
 GLOBL simdNegInfF64N<>(SB), RODATA|NOPTR, $8
 
+DATA simdPosMaxF64N<>+0(SB)/8, $0x7fefffffffffffff
+GLOBL simdPosMaxF64N<>(SB), RODATA|NOPTR, $8
+
+DATA simdNegMaxF64N<>+0(SB)/8, $0xffefffffffffffff
+GLOBL simdNegMaxF64N<>(SB), RODATA|NOPTR, $8
+
 TEXT ·adler32NEON(SB), NOSPLIT, $0-28
 	MOVWU s1+0(FP), R0
 	MOVWU s2+4(FP), R1
@@ -5542,6 +5548,16 @@ TEXT ·fillTwoCircleRadialGradSpanNEON(SB), NOSPLIT, $0-48
 	MOVWU 80(R2), R5
 	MOVWU 84(R2), R6
 	MOVWU 88(R2), R7
+	FMOVD F28, F29
+	CBZ R5, tcr_n_lo_ready
+	MOVD $simdNegMaxF64N<>(SB), R4
+	FMOVD (R4), F29
+tcr_n_lo_ready:
+	FMOVD F25, F30
+	CBZ R6, tcr_n_hi_ready
+	MOVD $simdPosMaxF64N<>(SB), R4
+	FMOVD (R4), F30
+tcr_n_hi_ready:
 	MOVD $0, R8
 	CBZ R7, tcr_n_loop
 	MOVWU 92(R2), R8
@@ -5578,62 +5594,44 @@ tcr_n_sign_ok:
 	BNE tcr_n_two_roots
 	FNEGD F2, F6
 	FDIVD F20, F6, F6
-	FSUBD F6, F6, F7
-	FCMPD F28, F7
-	BNE tcr_n_miss
+	FCMPD F29, F6
+	BLT tcr_n_miss
+	BVS tcr_n_miss
+	FCMPD F30, F6
+	BGT tcr_n_miss
 	FMULD F13, F6, F7
 	FADDD F12, F7, F7
 	FCMPD F23, F7
 	BLT tcr_n_miss
 	BVS tcr_n_miss
-	CBNZ R5, tcr_n_q0_es
-	FCMPD F28, F6
-	BLT tcr_n_miss
-tcr_n_q0_es:
-	CBNZ R6, tcr_n_q0_ok
-	FCMPD F25, F6
-	BGT tcr_n_miss
-tcr_n_q0_ok:
 	FMOVD F6, F9
 	B tcr_n_hit
 tcr_n_two_roots:
 	FDIVD F15, F4, F6
 	FDIVD F4, F3, F7
-	FSUBD F6, F6, F8
-	FCMPD F28, F8
-	BNE tcr_n_chk_t1
+	FCMPD F29, F6
+	BLT tcr_n_chk_t1
+	BVS tcr_n_chk_t1
+	FCMPD F30, F6
+	BGT tcr_n_chk_t1
 	FMULD F13, F6, F8
 	FADDD F12, F8, F8
 	FCMPD F23, F8
 	BLT tcr_n_chk_t1
 	BVS tcr_n_chk_t1
-	CBNZ R5, tcr_n_t0_es
-	FCMPD F28, F6
-	BLT tcr_n_chk_t1
-tcr_n_t0_es:
-	CBNZ R6, tcr_n_t0_ok
-	FCMPD F25, F6
-	BGT tcr_n_chk_t1
-tcr_n_t0_ok:
 	FMOVD F6, F9
 	MOVD $1, R10
 tcr_n_chk_t1:
-	FSUBD F7, F7, F8
-	FCMPD F28, F8
-	BNE tcr_n_fin
+	FCMPD F29, F7
+	BLT tcr_n_fin
+	BVS tcr_n_fin
+	FCMPD F30, F7
+	BGT tcr_n_fin
 	FMULD F13, F7, F8
 	FADDD F12, F8, F8
 	FCMPD F23, F8
 	BLT tcr_n_fin
 	BVS tcr_n_fin
-	CBNZ R5, tcr_n_t1_es
-	FCMPD F28, F7
-	BLT tcr_n_fin
-tcr_n_t1_es:
-	CBNZ R6, tcr_n_t1_ok
-	FCMPD F25, F7
-	BGT tcr_n_fin
-tcr_n_t1_ok:
 	CBZ R10, tcr_n_t1_take
 	FCMPD F9, F7
 	BLE tcr_n_fin

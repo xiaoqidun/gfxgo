@@ -1622,15 +1622,15 @@ func packPNGRow(dst, src []byte, colorType, bitDepth byte, premul bool, scan *pn
 				return lastIdx
 			}
 			lastRaw = raw
-			a := byte(raw >> 24)
-			var key uint32
-			if !premul || a == 255 {
-				key = raw
-			} else {
-				key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), a, true)
-			}
-			lastIdx = scan.lookupPaletteIndex(key)
 			hasLast = true
+			if !premul || raw >= 0xFF000000 {
+				slot := ((raw * 0x9e3779b1) >> 23) & pngPalHashMask
+				if scan.hashKeys[slot] == raw && scan.hashVals[slot] != 0 {
+					lastIdx = byte(scan.hashVals[slot] - 1)
+					return lastIdx
+				}
+			}
+			lastIdx = scan.lookupPaletteCold(raw, premul)
 			return lastIdx
 		}
 		switch bitDepth {
@@ -1654,20 +1654,21 @@ func packPNGRow(dst, src []byte, colorType, bitDepth byte, premul bool, scan *pn
 			}
 		case 2:
 			di := 0
-			var acc byte
-			shift := uint(6)
-			for si := 0; si < n; si += 4 {
-				acc |= lookupRaw(binary.LittleEndian.Uint32(src[si:])) << shift
-				if shift == 0 {
-					dst[di] = acc
-					di++
-					acc = 0
-					shift = 6
-				} else {
+			si := 0
+			for ; si+16 <= n; si += 16 {
+				dst[di] = lookupRaw(binary.LittleEndian.Uint32(src[si:]))<<6 |
+					lookupRaw(binary.LittleEndian.Uint32(src[si+4:]))<<4 |
+					lookupRaw(binary.LittleEndian.Uint32(src[si+8:]))<<2 |
+					lookupRaw(binary.LittleEndian.Uint32(src[si+12:]))
+				di++
+			}
+			if si < n {
+				var acc byte
+				shift := uint(6)
+				for ; si < n; si += 4 {
+					acc |= lookupRaw(binary.LittleEndian.Uint32(src[si:])) << shift
 					shift -= 2
 				}
-			}
-			if shift != 6 {
 				dst[di] = acc
 			}
 		case 4:
@@ -1711,14 +1712,16 @@ func packPNGRow(dst, src []byte, colorType, bitDepth byte, premul bool, scan *pn
 				if !hasLast || raw != lastRaw {
 					lastRaw = raw
 					lastPair = uint64(raw) | uint64(raw)<<32
-					a := byte(raw >> 24)
-					var key uint32
-					if !premul || a == 255 {
-						key = raw
+					if !premul || raw >= 0xFF000000 {
+						slot := ((raw * 0x9e3779b1) >> 23) & pngPalHashMask
+						if scan.hashKeys[slot] == raw && scan.hashVals[slot] != 0 {
+							lastIdx = byte(scan.hashVals[slot] - 1)
+						} else {
+							lastIdx = scan.lookupPaletteCold(raw, premul)
+						}
 					} else {
-						key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), a, true)
+						lastIdx = scan.lookupPaletteCold(raw, premul)
 					}
-					lastIdx = scan.lookupPaletteIndex(key)
 					fill4 = uint32(lastIdx) * 0x01010101
 					fill8 = uint64(fill4) | uint64(fill4)<<32
 					hasLast = true
@@ -3055,8 +3058,10 @@ func (sc *pngStreamScanner) scanRowsRange(pix []byte, width, stride, y0, y1 int,
 			lastPair = uint64(raw) | uint64(raw)<<32
 			hasLast = true
 			var key uint32
-			if !premul || raw >= 0xFF000000 {
-				if !knownOpaque && raw < 0xFF000000 {
+			if raw >= 0xFF000000 {
+				key = raw
+			} else if !premul {
+				if !knownOpaque {
 					opaque = false
 				}
 				key = raw
@@ -3284,6 +3289,19 @@ func (s *pngScanResult) lookupPaletteIndex(key uint32) byte {
 		}
 		slot = (slot + 1) & pngPalHashMask
 	}
+}
+
+// lookupPaletteCold 在首槽未命中或半透明预乘像素时执行反预乘与安全开放寻址查表
+// 入参: raw 打包RGBA像素值, premul 是否为预乘像素
+// 返回: byte 调色板索引
+//
+//go:noinline
+func (s *pngScanResult) lookupPaletteCold(raw uint32, premul bool) byte {
+	key := raw
+	if premul && raw < 0xFF000000 {
+		key = pngUnpremulKey(byte(raw), byte(raw>>8), byte(raw>>16), byte(raw>>24), true)
+	}
+	return s.lookupPaletteIndex(key)
 }
 
 // flush 将位流拼接缓冲内累积字节写出到底层io.Writer
