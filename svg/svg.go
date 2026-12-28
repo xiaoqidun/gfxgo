@@ -757,7 +757,7 @@ func (s *layerComplexityScanner) Stroke(_ gfxgo.Path, _ gfxgo.StrokeStyle, _ gfx
 }
 
 // DrawGlyphRun 在复杂度预扫描中为空操作，避免触发字形轮廓展开
-// 入参: run 字形运行, matrix 变换矩阵, paint 着色器
+// 入参: run 定位字形序列, matrix 变换矩阵, paint 着色器
 // 返回: error 恒为nil
 func (s *layerComplexityScanner) DrawGlyphRun(_ gfxgo.GlyphRun, _ gfxgo.Matrix, _ gfxgo.Paint) error {
 	return nil

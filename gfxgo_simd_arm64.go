@@ -266,12 +266,12 @@ func unpackRGB24ToRGBA8NEON(dst, src *byte, count int)
 //go:noescape
 func premulNRGBA8RowNEON(dst, src *byte, count int) bool
 
-// boxBlurVStepNEON 使用ARM64 NEON内核执行8字节步进垂直盒滤除写与累加器融合更新
+// boxBlurVStepNEON 使用ARM64 NEON内核执行8字节步进垂直盒滤均值写出与累加器融合更新
 //
 //go:noescape
 func boxBlurVStepNEON(dst, addRow, subRow *byte, acc *uint32, n int, half, mul32 uint32)
 
-// boxBlurVWriteNEON 使用ARM64 NEON内核执行8字节步进垂直盒滤除写输出
+// boxBlurVWriteNEON 使用ARM64 NEON内核执行8字节步进垂直盒滤均值写出输出
 //
 //go:noescape
 func boxBlurVWriteNEON(dst *byte, acc *uint32, n int, half, mul32 uint32)
@@ -1179,7 +1179,7 @@ func simdPremulNRGBA8Row(dst, src []byte, count int) bool {
 	return opaque
 }
 
-// simdBoxBlurVStep 通过NEON内核执行垂直盒滤除写与累加器融合更新
+// simdBoxBlurVStep 通过NEON内核执行垂直盒滤均值写出与累加器融合更新
 // 入参: dst 输出行, addRow 入窗行, subRow 出窗行, acc 累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
 func simdBoxBlurVStep(dst, addRow, subRow []byte, acc []uint32, half, mul32 uint32) {
 	n := len(dst)
@@ -1200,7 +1200,7 @@ func simdBoxBlurVStep(dst, addRow, subRow []byte, acc []uint32, half, mul32 uint
 	}
 }
 
-// simdBoxBlurVWrite 通过NEON内核执行垂直盒滤除写输出
+// simdBoxBlurVWrite 通过NEON内核执行垂直盒滤均值写出输出
 // 入参: dst 输出行, acc 累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
 func simdBoxBlurVWrite(dst []byte, acc []uint32, half, mul32 uint32) {
 	n := len(dst)

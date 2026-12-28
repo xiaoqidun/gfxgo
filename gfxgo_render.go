@@ -161,7 +161,7 @@ type compiledLayerData struct {
 	hasClipFloat    bool
 }
 
-// glyphTileIndex 保存单调或局域化字形运行的按瓦片步长切片范围索引，实现单瓦片O(1)子切片裁剪
+// glyphTileIndex 保存有序或局部聚集字形序列的按瓦片步长切片范围索引，实现单瓦片O(1)子切片裁剪
 type glyphTileIndex struct {
 	minBucket int32
 	off       int32
@@ -213,7 +213,7 @@ type bandBatch struct {
 	wg        sync.WaitGroup
 }
 
-// patternCacheKey 标识单帧渲染期间可复用的预编译底纹瓷砖规格
+// patternCacheKey 标识单帧渲染期间可复用的预编译底纹单元规格
 type patternCacheKey struct {
 	sceneID uint64
 	bounds  Rect
@@ -223,7 +223,7 @@ type patternCacheKey struct {
 	h       int
 }
 
-// compiledPattern 保存帧内缓存的预渲染底纹表面及逻辑瓷砖框
+// compiledPattern 保存帧内缓存的预渲染底纹表面及逻辑底纹单元区域
 type compiledPattern struct {
 	surf *Surface
 	tile Rect
@@ -399,7 +399,7 @@ type sceneCompileState struct {
 	coldByKey   map[glyphCacheKey]int
 }
 
-// preparedRenderFrame 保存帧级编译后的紧凑命令热头、SoA冷数据仓库、静态灰阶证明、滤镜标记、池化瓦片分桶与背景编码
+// preparedRenderFrame 保存帧级编译后的紧凑命令热头、SoA冷数据仓库、静态灰阶判定、滤镜标记、池化瓦片分桶与背景编码
 type preparedRenderFrame struct {
 	ops             []compiledOp
 	arena           compiledOpArena
@@ -1691,7 +1691,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 	return nil
 }
 
-// prepareRenderFrame 从帧池复用并编译展平场景至紧凑热头与SoA冷仓库、并发展开描边、按需帧级展平跨瓦片路径、完成静态灰阶证明与瓦片分桶
+// prepareRenderFrame 从帧池复用并编译展平场景至紧凑热头与SoA冷仓库、并发展开描边、按需帧级展平跨瓦片路径、完成静态灰阶判定与瓦片分桶
 // 入参: b 预算跟踪器, scene 不可变场景, region 渲染视口, format 目标像素格式, space 目标色彩空间, opts 渲染选项, forceBins 是否强制执行瓦片分桶
 // 返回: *preparedRenderFrame 池化帧级只读渲染数据（调用方须调用release归还）, error 编译或取消错误
 func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format PixelFormat, space ColorSpace, opts RenderOptions, forceBins bool) (*preparedRenderFrame, error) {
@@ -1966,9 +1966,9 @@ func packedRGBAGray(px uint32) bool {
 	return r == g && g == b
 }
 
-// frameIsStaticGray 对整帧背景与全部已编译命令执行O(ops)静态色彩证明，仅当必然无彩色像素时返回true
+// frameIsStaticGray 对整帧背景与全部已编译命令执行O(ops)静态色彩判定，仅当必然无彩色像素时返回true
 // 入参: frame 已编译帧数据, space 目标色彩空间
-// 返回: bool 是否满足静态无损灰阶证明
+// 返回: bool 是否满足静态无损灰阶判定
 func frameIsStaticGray(frame *preparedRenderFrame, space ColorSpace) bool {
 	if !space.IsSRGB() && !space.IsLinear() {
 		return false
@@ -3216,8 +3216,8 @@ func buildGlyphTileIndexArena(arena *compiledOpArena, glyphs []compiledGlyph, mi
 	return idx
 }
 
-// compileGlyphRunOp 将定位字形运行编译为扁平Arena中的子像素Alpha8位图贴图指令，多核模式下将冷字形去重并纳入两阶段并发光栅化队列
-// 入参: st 帧级场景编译上下文, run 字形运行指针, m 设备矩阵, paint 着色器
+// compileGlyphRunOp 将定位字形序列编译为扁平Arena中的子像素Alpha8位图贴图指令，多核模式下将冷字形去重并纳入两阶段并发光栅化队列
+// 入参: st 帧级场景编译上下文, run 字形序列指针, m 设备矩阵, paint 着色器
 // 返回: error 预算或底纹编译错误
 func compileGlyphRunOp(st *sceneCompileState, run *GlyphRun, m Matrix, paint Paint) error {
 	if run == nil || len(run.Glyphs) == 0 {
@@ -3477,8 +3477,8 @@ func compileGlyphRunOp(st *sceneCompileState, run *GlyphRun, m Matrix, paint Pai
 	return nil
 }
 
-// expandGlyphRunToFills 将无法走Alpha8位图缓存的字形运行展开为共享着色器资源的精确矢量填充命令
-// 入参: st 帧级场景编译上下文, run 字形运行指针, m 设备矩阵, paint 着色器
+// expandGlyphRunToFills 将无法走Alpha8位图缓存的字形序列展开为共享着色器资源的精确矢量填充命令
+// 入参: st 帧级场景编译上下文, run 字形序列指针, m 设备矩阵, paint 着色器
 // 返回: error 预算或底纹编译错误
 func expandGlyphRunToFills(st *sceneCompileState, run *GlyphRun, m Matrix, paint Paint) error {
 	if run == nil || run.Outline == nil || len(run.Glyphs) == 0 {
@@ -3534,7 +3534,7 @@ func expandGlyphRunToFills(st *sceneCompileState, run *GlyphRun, m Matrix, paint
 	return nil
 }
 
-// computeLayerBounds 单遍预计算每个opPushLayer的配对opPopLayer索引、非隔离背景依赖与紧致子树设备包围盒
+// computeLayerBounds 单遍预计算每个opPushLayer的配对opPopLayer索引、非隔离背景依赖与紧凑子树设备包围盒
 // 入参: ops 展平后的命令列表, arena 冷数据仓库, regionBounds 渲染视口包围盒
 func computeLayerBounds(ops []compiledOp, arena *compiledOpArena, regionBounds Rect) {
 	type layerFrame struct {
@@ -3648,7 +3648,7 @@ func expandPixelRect(r image.Rectangle, m int) image.Rectangle {
 	)
 }
 
-// renderTile 在单个瓦片矩形内顺序执行命中的命令区间并处理嵌套图层合成、LocalFilter局部Halo离屏、帧级展平路径复用与工作区缓冲复用
+// renderTile 在单个瓦片矩形内顺序执行命中的命令区间并处理嵌套图层合成、LocalFilter局部邻域离屏、帧级展平路径复用与工作区缓冲复用
 // 入参: b 预算跟踪器, ws 瓦片工作区, ops 已展平热头列表, arena 冷数据仓库, spans 该瓦片命中的命令区间列表, dst 目标表面, dstOrigin 目标表面设备原点, frameRegion 整帧渲染视口矩形, tileRect 瓦片像素矩形, tileRow 当前瓦片行号(无分桶为-1), opts 渲染选项
 // 返回: error 渲染或取消错误
 func renderTile(b *budget, ws *tileWorkspace, ops []compiledOp, arena *compiledOpArena, spans []tileOpSpan, dst *Surface, dstOrigin image.Point, frameRegion, tileRect image.Rectangle, tileRow int, opts RenderOptions) error {
@@ -4385,7 +4385,7 @@ func sliceGlyphsByClip(arena *compiledOpArena, gd *compiledGlyphData, drawClip i
 }
 
 // drawCompiledGlyphRunFloatClip 在轴对齐浮点矩形裁剪下逐字形区分满覆盖核心区与1px亚像素边缘，核心区直通无掩码SIMD
-// 入参: cmd 编译后的字形运行热头, arena 冷数据仓库, gd 字形冷数据, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效整数裁剪矩形, floatClip 浮点裁剪矩形, floatInner 满覆盖整数核心矩形, opts 渲染选项
+// 入参: cmd 编译后的字形序列热头, arena 冷数据仓库, gd 字形冷数据, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效整数裁剪矩形, floatClip 浮点裁剪矩形, floatInner 满覆盖整数核心矩形, opts 渲染选项
 func drawCompiledGlyphRunFloatClip(cmd *compiledOp, arena *compiledOpArena, gd *compiledGlyphData, target *Surface, origin image.Point, tileRect, drawClip image.Rectangle, floatClip Rect, floatInner image.Rectangle, opts RenderOptions) {
 	glyphs := sliceGlyphsByClip(arena, gd, drawClip)
 	if len(glyphs) == 0 {
@@ -4676,7 +4676,7 @@ func frameLikelyHighColor(frame *preparedRenderFrame, region image.Rectangle) bo
 }
 
 // drawCompiledGlyphRun 将已缓存的字形Alpha8位图序列按瓦片范围裁剪并贴图合成至目标表面
-// 入参: cmd 编译后的字形运行热头, arena 冷数据仓库, gd 字形冷数据, target 目标表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态, ng 可选非隔离透明组, tr 可选形状跟踪器, opts 渲染选项
+// 入参: cmd 编译后的字形序列热头, arena 冷数据仓库, gd 字形冷数据, target 目标表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态, ng 可选非隔离透明组, tr 可选形状跟踪器, opts 渲染选项
 func drawCompiledGlyphRun(cmd *compiledOp, arena *compiledOpArena, gd *compiledGlyphData, target *Surface, origin image.Point, tileRect, drawClip image.Rectangle, clipMask []byte, ks *knockoutState, ng *nonIsolatedGroup, tr *shapeTracker, opts RenderOptions) {
 	glyphs := sliceGlyphsByClip(arena, gd, drawClip)
 	if len(glyphs) == 0 {
@@ -5945,9 +5945,9 @@ func evalGradientLUTAt(kind PaintKind, g *GradientSpec, lut *[1024]uint32, bgPx 
 	return 0, false
 }
 
-// compilePatternSurface 在场景编译阶段按各向异性缩放预光栅化底纹瓷砖（支持重叠平铺周期合并与帧内懒建去重缓存）
+// compilePatternSurface 在场景编译阶段按各向异性缩放预光栅化底纹单元（支持重叠平铺周期合并与帧内懒建去重缓存）
 // 入参: b 预算跟踪器, arena 冷数据仓库, paint 着色器, mat 图元设备矩阵, cache 帧内底纹缓存指针
-// 返回: *Surface 瓷砖像素表面, Rect 逻辑瓷砖区域, error 内存限额或渲染错误
+// 返回: *Surface 底纹单元表面, Rect 逻辑底纹单元区域, error 内存限额或渲染错误
 func compilePatternSurface(b *budget, arena *compiledOpArena, paint Paint, mat Matrix, cache *map[patternCacheKey]compiledPattern) (*Surface, Rect, error) {
 	if paint.Kind != PaintPattern || paint.Pattern == nil {
 		return nil, Rect{}, nil
@@ -6051,8 +6051,8 @@ func compilePatternSurface(b *budget, arena *compiledOpArena, paint Paint, mat M
 	return surf, tile, nil
 }
 
-// collapseSubpixelPattern 在周期平铺瓷砖于双轴均小于单设备像素时折叠为精确周期均值纯色，消除亚像素摩尔纹与高倍率盒式采样开销
-// 入参: paint 底纹着色器, patSurf 预渲染瓷砖表面, patTile 逻辑瓷砖框, paintInv 逆变换矩阵, hasPaintInv 逆矩阵是否有效
+// collapseSubpixelPattern 在周期平铺底纹单元于双轴均小于单设备像素时折叠为精确周期均值纯色，消除亚像素摩尔纹与高倍率盒式采样开销
+// 入参: paint 底纹着色器, patSurf 预渲染底纹单元表面, patTile 逻辑底纹单元区域, paintInv 逆变换矩阵, hasPaintInv 逆矩阵是否有效
 // 返回: Paint 折叠后的纯色着色器, bool 是否命中亚像素折叠
 func collapseSubpixelPattern(paint Paint, patSurf *Surface, patTile Rect, paintInv Matrix, hasPaintInv bool) (Paint, bool) {
 	if paint.Kind != PaintPattern || paint.Pattern == nil || paint.Pattern.Filter != FilterAuto || patSurf == nil || !hasPaintInv || !paintInv.IsAffine() || !patSurf.Space.IsSRGB() {
@@ -6825,7 +6825,7 @@ func writeBlendedPremulPixelInSpace(dst *Surface, x, y int, pm Color, srcSpace C
 	dst.setPixelPremulRaw(x, y, blendPremulInSpace(pm, cur, srcSpace, dst.Space, mode))
 }
 
-// blendPremulInSpaceCov 按几何覆盖率在工作色彩空间内插值底色与非保零源混合结果
+// blendPremulInSpaceCov 按几何覆盖率在工作色彩空间中对底色与混合结果做线性插值
 // 入参: src 源空间预乘色, dst 目标空间预乘底色, srcSpace 源色彩空间, dstSpace 目标色彩空间, cov 归一化覆盖率(0,1), mode 混合模式
 // 返回: Color 目标空间预乘结果
 func blendPremulInSpaceCov(src, dst Color, srcSpace, dstSpace ColorSpace, cov float32, mode BlendMode) Color {

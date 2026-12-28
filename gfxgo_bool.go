@@ -651,9 +651,9 @@ func ClipBounds(subject Path, clip Rect, tol float64) (Rect, bool) {
 	return out, !out.Empty()
 }
 
-// boolOpPredicate 返回指定布尔运算对应的左右环绕数归属谓词
+// boolOpPredicate 返回指定布尔运算对应的左右环绕数归属判定函数
 // 入参: op 布尔运算类型
-// 返回: func(int, int) bool 区域归属谓词
+// 返回: func(int, int) bool 区域归属判定函数
 func boolOpPredicate(op BoolOp) func(wL, wR int) bool {
 	return func(wL, wR int) bool {
 		inL, inR := wL != 0, wR != 0
@@ -996,7 +996,7 @@ func releasePlanarBoolScratch(sc *planarBoolScratch) {
 }
 
 // runPlanarBool 基于Y桶与X有序活动边表求交、4邻格顶点焊接去重与分带环绕分类执行稳健布尔区域提取
-// 入参: leftSegs 左路径边, rightSegs 右路径边, pred 区域归属谓词（左绕数与右绕数）
+// 入参: leftSegs 左路径边, rightSegs 右路径边, pred 区域归属判定函数（左绕数与右绕数）
 // 返回: Path 结果轮廓路径
 func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Path {
 	totalSegs := len(leftSegs) + len(rightSegs)
@@ -1723,7 +1723,7 @@ func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, colTol float64, events *
 	}
 }
 
-// buildWindingIndex 预过滤水平边并建立宽粒度CSR Y-Band条带绕数索引，复用工作切片并按minX升序支持左射线二分提前终止
+// buildWindingIndex 预过滤水平边并建立粗粒度CSR Y-Band条带绕数索引，复用工作切片并按minX升序支持左射线二分提前终止
 // 入参: segs 闭合多边形边集, offsetsBuf 复用偏移缓冲指针, segsBuf 复用边缓冲指针, countsBuf 复用计数缓冲指针, cursorBuf 复用游标缓冲指针
 // 返回: windingIndex 紧凑条带绕数索引
 func buildWindingIndex(segs []polySeg, offsetsBuf *[]int32, segsBuf *[]windSeg, countsBuf, cursorBuf *[]int32) windingIndex {

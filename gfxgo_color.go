@@ -203,7 +203,7 @@ func FromStdColor(c color.Color) Color {
 	return Color{R: float32(r) * inv, G: float32(g) * inv, B: float32(b) * inv, A: float32(a) / 65535.0}
 }
 
-// ToneMapHDR 对超出SDR范围的线性HDR颜色执行平滑亮压色调映射
+// ToneMapHDR 对超出SDR范围的线性HDR颜色执行平滑高光压缩色调映射
 // 入参: c 线性HDR颜色, peakNits 峰值亮度（0采用1000）
 // 返回: Color 映射到SDR范围的线性颜色
 func ToneMapHDR(c Color, peakNits float64) Color {

@@ -1198,7 +1198,7 @@ func writePNGPhysChunk(w io.Writer, phys *PNGPhys, dpi float64) error {
 	return writePNGChunk(w, "pHYs", payload[:])
 }
 
-// writePNGPaletteChunks 将color.NRGBA调色板写出为标准PLTE与按需紧致tRNS块
+// writePNGPaletteChunks 将color.NRGBA调色板写出为标准PLTE与按需紧凑tRNS块
 // 入参: w 输出流, pal 调色板切片(1..256)
 // 返回: error 写入错误
 func writePNGPaletteChunks(w io.Writer, pal []color.NRGBA) error {
@@ -3347,7 +3347,7 @@ func (s *pngBitStitcher) alignForStored() error {
 	return nil
 }
 
-// append 按64-bit移位快路将单个条带的完整字节与尾部残留比特无Z_SYNC_FLUSH拼接写入位流
+// append 按64-bit移位快路径将单个条带的完整字节与尾部残留比特无Z_SYNC_FLUSH拼接写入位流
 // 入参: data 条带已编码整字节切片, tailByte 尾部低位残留比特, tailBits 尾部有效比特数(0..7), usedStored 该条带是否含Stored块
 // 返回: error 写入错误
 func (s *pngBitStitcher) append(data []byte, tailByte byte, tailBits uint, usedStored bool) error {

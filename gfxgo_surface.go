@@ -41,7 +41,7 @@ const (
 	surfaceMaxAllocBytes       = (uint64(1) << (31 + (^uint(0)>>63)*16)) - 1
 )
 
-// surfacePoolMaxTotalBytes、surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存低水位强热池上限、分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
+// surfacePoolMaxTotalBytes、surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存低水位常驻热池上限、分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
 var (
 	surfacePoolMaxTotalBytes = surfacePoolDefaultMaxBytes()
 	surfacePoolSizes         = [surfacePoolSmallTiers]int{
@@ -113,7 +113,7 @@ type surfacePoolBucket struct {
 	entries []*pooledBuf
 }
 
-// surfaceBufPool 对4MiB及以下常规条带维持低水位强引用热池(总上限<=32MiB)，超出强热槽或大于4MiB的大缓冲全部溢流至sync.Pool随GC自动回收
+// surfaceBufPool 对4MiB及以下常规条带维持低水位常驻强引用热池(总上限<=32MiB)，超出常驻热槽或大于4MiB的大缓冲全部溢流至sync.Pool随GC自动回收
 type surfaceBufPool struct {
 	buckets    [surfacePoolSmallTiers]surfacePoolBucket
 	overflow   [surfacePoolSmallTiers]sync.Pool
@@ -375,8 +375,8 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 	return dst, nil
 }
 
-// surfacePoolDefaultMaxBytes 按CPU核心数计算低水位强引用热池字节上限(16MiB..32MiB)
-// 返回: int64 强热池总字节上限
+// surfacePoolDefaultMaxBytes 按CPU核心数计算低水位常驻热池字节上限(16MiB..32MiB)
+// 返回: int64 常驻热池总字节上限
 func surfacePoolDefaultMaxBytes() int64 {
 	return min(max(int64(runtime.GOMAXPROCS(0))*(4<<20), 16<<20), 32<<20)
 }
@@ -1617,7 +1617,7 @@ func (s *Surface) valid() bool {
 	return int64(len(s.Data)) >= need
 }
 
-// get 从低水位强热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
+// get 从低水位常驻热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
 // 入参: size 所需字节数
 // 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
 func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
@@ -1663,7 +1663,7 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 	return pb.buf[:size], pb, pb.gen.Add(1)
 }
 
-// put 凭借出代际CAS原子幂等归还分档缓冲切片，4MiB及以下受低水位强热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
+// put 凭借出代际CAS原子幂等归还分档缓冲切片，4MiB及以下受低水位常驻热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
 // 入参: pb 池归还句柄, expected 借出时的奇数代际
 func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
 	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {

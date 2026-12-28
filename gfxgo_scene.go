@@ -96,14 +96,14 @@ type layerCmd struct {
 	matIdx   int
 }
 
-// glyphRunCmd 保存单条定位字形运行指令的扁平索引参数
+// glyphRunCmd 保存单条定位字形序列指令的扁平索引参数
 type glyphRunCmd struct {
 	runIdx   int
 	paintIdx int
 	matIdx   int
 }
 
-// glyphRunSpan 记录字形运行在扁平glyphItems Arena中的切片起止区间，start<0表示零拷贝外部切片
+// glyphRunSpan 记录字形序列在扁平glyphItems Arena中的切片起止区间，start<0表示零拷贝外部切片
 type glyphRunSpan struct {
 	start int
 	end   int
@@ -421,14 +421,14 @@ func (r *Recorder) DrawMask(mask *Surface, dst Rect, filter FilterMode, paint Pa
 	r.unionBounds(dst.Transform(cur))
 }
 
-// DrawGlyphRun 录制一条原生定位字形运行指令，将Glyphs追加至扁平Arena以消除逐次独立堆分配
-// 入参: run 字形运行配置, paint 填充着色器
+// DrawGlyphRun 录制一条原生定位字形序列指令，将Glyphs追加至扁平Arena以消除逐次独立堆分配
+// 入参: run 字形序列配置, paint 填充着色器
 func (r *Recorder) DrawGlyphRun(run GlyphRun, paint Paint) {
 	r.recordGlyphRun(run, paint, false)
 }
 
-// DrawGlyphRunOwned 零拷贝录制一条定位字形运行指令，直接接管调用方不再修改的run.Glyphs切片所有权
-// 入参: run 字形运行配置, paint 填充着色器
+// DrawGlyphRunOwned 零拷贝录制一条定位字形序列指令，直接接管调用方不再修改的run.Glyphs切片所有权
+// 入参: run 字形序列配置, paint 填充着色器
 func (r *Recorder) DrawGlyphRunOwned(run GlyphRun, paint Paint) {
 	r.recordGlyphRun(run, paint, true)
 }
@@ -600,8 +600,8 @@ func (r *Recorder) recordStroke(pi int, bounds Rect, style StrokeStyle, paint Pa
 	}
 }
 
-// recordGlyphRun 执行字形运行指令的扁平Arena或零拷贝录制及保守包围盒更新
-// 入参: run 字形运行配置, paint 填充着色器, owned 是否零拷贝接管run.Glyphs所有权
+// recordGlyphRun 执行字形序列指令的扁平Arena或零拷贝录制及保守包围盒更新
+// 入参: run 字形序列配置, paint 填充着色器, owned 是否零拷贝接管run.Glyphs所有权
 func (r *Recorder) recordGlyphRun(run GlyphRun, paint Paint, owned bool) {
 	if len(run.Glyphs) == 0 {
 		return

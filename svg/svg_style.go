@@ -553,7 +553,7 @@ func stripImportantSuffix(v string) (string, bool) {
 	return strings.TrimSpace(v[:j-1]), true
 }
 
-// parseStyleDecls 剥离注释并以词法感知方式解析CSS声明块，分别收集普通声明与!important高优先级声明
+// parseStyleDecls 剥离注释并跳过引号与括号安全解析CSS声明块，分别收集普通声明与!important高优先级声明
 // 入参: raw CSS声明块文本
 // 返回: map[string]string 普通声明映射, map[string]string !important声明映射
 func parseStyleDecls(raw string) (map[string]string, map[string]string) {
@@ -655,7 +655,7 @@ func parseStyleDecls(raw string) (map[string]string, map[string]string) {
 	return normal, important
 }
 
-// parseInlineStyle 以引号与括号词法感知方式解析内联CSS style声明串，剥离注释并按!important优先级合并
+// parseInlineStyle 跳过引号与括号安全解析内联CSS style声明串，剥离注释并按!important优先级合并
 // 入参: raw style属性文本
 // 返回: map[string]string 小写属性映射
 func parseInlineStyle(raw string) map[string]string {
@@ -758,7 +758,7 @@ func parseCSSBlock(text string, startOrder int) []cssRule {
 	return rules
 }
 
-// stripCSSComments 以引号字符串词法感知方式移除CSS文本中的块注释
+// stripCSSComments 跳过引号字符串安全移除CSS文本中的块注释
 // 入参: s 原始CSS文本
 // 返回: string 去除注释后的文本
 func stripCSSComments(s string) string {
@@ -802,7 +802,7 @@ func stripCSSComments(s string) string {
 	return sb.String()
 }
 
-// skipAtRule 以引号字符串与括号词法感知方式跳过CSS中以@开头的规则或嵌套块
+// skipAtRule 在忽略引号与括号内容的前提下跳过CSS中以@开头的规则或嵌套块
 // 入参: s CSS文本, pos @起始偏移
 // 返回: int 跳过后的位置
 func skipAtRule(s string, pos int) int {

@@ -1133,7 +1133,7 @@ func buildJPEGDecHuff(h *jpegDecHuff, counts, vals []byte) bool {
 	return true
 }
 
-// decodeJPEGBlock 使用局部寄存器位流与10位LUT内联快路解码单个8x8块并反量化，返回最新DC、非零行位图、是否纯DC块及纯DC像素值
+// decodeJPEGBlock 使用局部寄存器位流与10位LUT内联快路径解码单个8x8块并反量化，返回最新DC、非零行位图、是否纯DC块及纯DC像素值
 // 入参: br 位流读取器, dcH DC解码表, acH AC解码表, qt 量化表(ZigZag序), prevDC 上一块DC值, blk 自然序反量化系数缓冲
 // 返回: int32 更新后DC值, uint8 非零行位图, bool 是否仅含DC非零项, uint8 若纯DC块时的8位输出值
 func decodeJPEGBlock(br *jpegBitReader, dcH, acH *jpegDecHuff, qt *[64]int32, prevDC int32, blk *[64]int32) (int32, uint8, bool, uint8) {
@@ -1651,7 +1651,7 @@ func decodeJPEGRSTParallel(ctx context.Context, data []byte, f *jpegDecFrame, sp
 	return !failed.Load(), nil
 }
 
-// decodeAndWriteMCU 解码单个MCU（含DC-only快通与IDCT）并按色彩空间与子采样格式直写Gray8、RGBA8或CMYK目标区域
+// decodeAndWriteMCU 解码单个MCU（含纯DC快路径与IDCT）并按色彩空间与子采样格式直写Gray8、RGBA8或CMYK目标区域
 // 入参: br 位流读取器, f 帧配置, work 复用工作块, prevDC 分量DC预测状态, dst 目标像素缓冲, stride 行跨度, mx/my MCU左上像素坐标, outGray 是否输出单字节Gray8
 // 返回: bool 是否解码无误
 func decodeAndWriteMCU(br *jpegBitReader, f *jpegDecFrame, work *jpegDecMCUWork, prevDC *[4]int32, dst []byte, stride, mx, my int, outGray bool) bool {
@@ -2288,7 +2288,7 @@ func (c *CMYKImage) AsCMYK() *image.CMYK {
 	return &image.CMYK{Pix: c.Data, Stride: c.Stride, Rect: image.Rect(0, 0, c.Width, c.Height)}
 }
 
-// refill 快速将比特流重填至至少32位，连续4字节无0xFF时走SWAR单次32位加载快路
+// refill 快速将比特流重填至至少32位，连续4字节无0xFF时走SWAR单次32位加载快路径
 func (br *jpegBitReader) refill() {
 	if br.marker == 0 && br.nBits <= 32 && br.pos+4 <= br.end {
 		w := binary.BigEndian.Uint32(br.data[br.pos:])

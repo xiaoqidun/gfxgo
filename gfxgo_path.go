@@ -557,7 +557,7 @@ func trimSegArcLen(seg *trimSeg, a, b float64) float64 {
 	return trimSegAdaptiveArcLen(seg, a, b, whole, tol, 0)
 }
 
-// trimSegParamAtLen 通过带二分保界的牛顿-拉夫逊混合迭代反解弧长target对应的精确曲线参数t
+// trimSegParamAtLen 结合区间二分与牛顿迭代反解弧长target对应的精确曲线参数t
 // 入参: seg 原生几何段指针, target 目标弧长
 // 返回: float64 曲线参数[0,1]
 func trimSegParamAtLen(seg *trimSeg, target float64) float64 {
@@ -602,7 +602,7 @@ func trimSegParamAtLen(seg *trimSeg, target float64) float64 {
 	return 0.5 * (lo + hi)
 }
 
-// trimSegSub 使用de Casteljau或有理二次Blossom极形式精确切分原生路径段在[t0,t1]上的子段
+// trimSegSub 使用de Casteljau细分算法（含齐次有理二次曲线）精确切分原生路径段在[t0,t1]上的子段
 // 入参: seg 原生几何段指针, t0 起始参数, t1 终止参数
 // 返回: trimSeg 精确切分后的原生子段
 func trimSegSub(seg *trimSeg, t0, t1 float64) trimSeg {

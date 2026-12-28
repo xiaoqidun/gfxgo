@@ -57,7 +57,7 @@ type SpreadMode uint8
 // GradientInterpolation 定义渐变色标插值所采用的色彩空间
 type GradientInterpolation uint8
 
-// ColorStop 表示渐变在归一化位置处的颜色停止点
+// ColorStop 表示渐变在归一化位置处的色标
 type ColorStop struct {
 	Offset float64
 	Color  Color

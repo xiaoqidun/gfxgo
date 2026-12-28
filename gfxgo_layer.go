@@ -53,7 +53,7 @@ type LocalFilter interface {
 	FilterMargin() int
 }
 
-// LayerSpec 配置统一合成图层的裁剪、不透明度、混合模式、隔离/挖空、软蒙版与滤镜挂点
+// LayerSpec 配置统一合成图层的裁剪、不透明度、混合模式、隔离/挖空、软蒙版与滤镜
 type LayerSpec struct {
 	Clip           Path
 	ClipRule       FillRule

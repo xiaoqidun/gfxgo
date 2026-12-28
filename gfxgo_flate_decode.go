@@ -255,7 +255,7 @@ func DecompressZlibAppend(dst, src []byte) ([]byte, error) {
 
 // buildFlateCodeTable 构建动态头19符号码长Huffman单级7-bit查找表
 // 入参: lens 19个码长数组, tab 目标128项查找表
-// 返回: error 码树超额分配或不完整错误
+// 返回: error 码表溢出或不完整错误
 func buildFlateCodeTable(lens []uint8, tab *[128]uint32) error {
 	var count [8]int
 	total := 0
@@ -518,7 +518,7 @@ func buildFlateDistTable(lens []uint8, tab *[flateDecDistTabSz]uint32) error {
 	return nil
 }
 
-// copyFlateMatchFast 在输出缓冲具备至少16字节安全尾距时融合短匹配宽字与长匹配向量化拷贝展开LZ77/RLE
+// copyFlateMatchFast 在输出缓冲末尾至少有16字节余量时融合短匹配宽字与长匹配向量化拷贝展开LZ77/RLE
 // 入参: buf 输出切片（len需大于等于w+matchLen+16）, w 当前写入偏移, dist 回溯距离, matchLen 匹配长度
 func copyFlateMatchFast(buf []byte, w, dist, matchLen int) {
 	if dist >= matchLen {

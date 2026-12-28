@@ -502,7 +502,7 @@ func jpegCoeffTier(n int) (int, int) {
 	return -1, n
 }
 
-// acquireJPEGCoeffBuf 从受尺寸分档与总字节上限管控的强热池与sync.Pool溢流层借用Token缓冲
+// acquireJPEGCoeffBuf 从受尺寸分档与总字节上限管控的常驻热池与sync.Pool溢流层借用Token缓冲
 // 入参: n 预估所需uint32元素容量
 // 返回: *jpegCoeffBuf 池缓冲封装, []uint32 长度为0的目标切片
 func acquireJPEGCoeffBuf(n int) (*jpegCoeffBuf, []uint32) {
@@ -1320,7 +1320,7 @@ func releaseJPEGBitWriter(bw *jpegBitWriter) {
 	jpegBitWriterPool.Put(bw)
 }
 
-// writeJPEGStuffed64 使用精确无借位SWAR掩码与零循环单0xFF快路执行ITU-T T.81 0xFF00字节填充写出
+// writeJPEGStuffed64 使用精确无借位SWAR掩码与零循环单0xFF快路径执行ITU-T T.81 0xFF00字节填充写出
 // 入参: buf 目标字节切片, pos 当前写偏移, w 待写出64位大端字
 // 返回: int 更新后的写偏移
 func writeJPEGStuffed64(buf []byte, pos int, w uint64) int {
@@ -1935,7 +1935,7 @@ func rgba16x16AllOpaque(pix []byte, stride int) bool {
 	return true
 }
 
-// extractRGBABytesMCU420 使用SIMD不透明快通、SIMD背景融合或标量查表提取16x16预乘RGBA宏块亮度与色度块
+// extractRGBABytesMCU420 使用SIMD不透明快路径、SIMD背景融合或标量查表提取16x16预乘RGBA宏块亮度与色度块
 // 入参: pix 首像素起始切片, stride 行字节跨度, w/h 尺寸, mx/my 宏块坐标, full 是否完整在界内, bg 背景色参数, yBlocks/cb/cr 输出块
 func extractRGBABytesMCU420(pix []byte, stride, w, h, mx, my int, full bool, bg jpegBgSpec, yBlocks *[4][64]int32, cb, cr *[64]int32) {
 	if full {
@@ -2001,7 +2001,7 @@ func premulNRGBAPixel(r, g, b, a byte) (byte, byte, byte) {
 		byte(((uint32(b) * 257 * a32) / 255) >> 8)
 }
 
-// extractNRGBABytesMCU420 使用SIMD不透明快通、SIMD无溢出预乘/背景融合或标量查表提取*image.NRGBA的16x16宏块亮度与2x2色度块
+// extractNRGBABytesMCU420 使用SIMD不透明快路径、SIMD无溢出预乘/背景融合或标量查表提取*image.NRGBA的16x16宏块亮度与2x2色度块
 // 入参: pix 首像素起始切片, stride 行字节跨度, w/h 尺寸, mx/my 宏块坐标, full 是否完整在界内, bg 背景色参数, yBlocks/cb/cr 输出块
 func extractNRGBABytesMCU420(pix []byte, stride, w, h, mx, my int, full bool, bg jpegBgSpec, yBlocks *[4][64]int32, cb, cr *[64]int32) {
 	if full {
@@ -2187,7 +2187,7 @@ func extractRGBAGrayBlock8x8(pix []byte, stride, w, h, mx, my int, premul bool, 
 	}
 }
 
-// encodeJPEGStripeDirect 将指定MCU行区间直接执行纯色快通、FDCT、量化与Huffman编码写入位流
+// encodeJPEGStripeDirect 将指定MCU行区间直接执行纯色快路径、FDCT、量化与Huffman编码写入位流
 // 入参: ctx 取消Context, bw 位流写入器, img 源图像, bounds 有效矩形, startRow/endRow MCU行范围, mcuCols 每行MCU数, isGray 灰度标记, bg 背景色参数, lumQ/chromQ 量化表, 四组Huffman表
 // 返回: error 编码、写入或取消错误
 func encodeJPEGStripeDirect(ctx context.Context, bw *jpegBitWriter, img image.Image, bounds image.Rectangle, startRow, endRow, mcuCols int, isGray bool, bg jpegBgSpec,

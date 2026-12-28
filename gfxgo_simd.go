@@ -1412,7 +1412,7 @@ func simdPremulNRGBA8RowGeneric(dst, src []byte, count int) bool {
 	return allOpaque
 }
 
-// simdBoxBlurVStepGeneric 以纯Go执行单行垂直盒式模糊32-bit定点除写并融合更新行累加器
+// simdBoxBlurVStepGeneric 以纯Go执行单行垂直盒式模糊32-bit定点均值写出并融合更新行累加器
 // 入参: dst 输出行, addRow 入窗行, subRow 出窗行, acc 32-bit累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
 func simdBoxBlurVStepGeneric(dst, addRow, subRow []byte, acc []uint32, half, mul32 uint32) {
 	n := len(dst)
@@ -1430,7 +1430,7 @@ func simdBoxBlurVStepGeneric(dst, addRow, subRow []byte, acc []uint32, half, mul
 	}
 }
 
-// simdBoxBlurVWriteGeneric 以纯Go执行单行垂直盒式模糊32-bit定点除写输出
+// simdBoxBlurVWriteGeneric 以纯Go执行单行垂直盒式模糊32-bit定点均值写出输出
 // 入参: dst 输出行, acc 32-bit累加器, half 舍入偏置, mul32 32-bit定点倒数乘子
 func simdBoxBlurVWriteGeneric(dst []byte, acc []uint32, half, mul32 uint32) {
 	n := len(dst)

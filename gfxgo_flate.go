@@ -83,7 +83,7 @@ func NewFlateWriter(w io.Writer, level int) (*FlateWriter, error) {
 	return newPNGFlateWriter(w, level), nil
 }
 
-// AcquireFlateWriter 从有界强热槽或溢流复用池借出并初始化高速DEFLATE流式压缩器
+// AcquireFlateWriter 从有界常驻热槽或溢流复用池借出并初始化高速DEFLATE流式压缩器
 // 入参: w 目标输出流, level 压缩级别(-1默认, 0..9)
 // 返回: *FlateWriter 压缩器实例
 func AcquireFlateWriter(w io.Writer, level int) *FlateWriter {
@@ -98,7 +98,7 @@ func AcquireFlateWriter(w io.Writer, level int) *FlateWriter {
 	return newPNGFlateWriter(w, level)
 }
 
-// ReleaseFlateWriter 解绑输出流并归还FlateWriter至有界强热槽或溢流复用池
+// ReleaseFlateWriter 解绑输出流并归还FlateWriter至有界常驻热槽或溢流复用池
 // 入参: fw 压缩器实例
 func ReleaseFlateWriter(fw *FlateWriter) {
 	if fw == nil {

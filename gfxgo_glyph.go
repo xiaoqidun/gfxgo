@@ -39,7 +39,7 @@ var defaultGlyphCache = NewGlyphCache(defaultGlyphCacheBytes)
 // GlyphOutlineFunc 按字形编号按需返回字形局部轮廓路径，无可见轮廓时返回false
 type GlyphOutlineFunc func(gid uint32) (Path, bool)
 
-// GlyphItem 描述字形运行中单个定位字形的编号与基线坐标
+// GlyphItem 描述字形序列中单个定位字形的编号与基线坐标
 type GlyphItem struct {
 	GID uint32
 	X   float64
@@ -75,7 +75,7 @@ type glyphCacheKey struct {
 	rule   FillRule
 }
 
-// glyphBitmap 保存紧致裁剪后的只读字形Alpha8覆盖率位图及相对整像素原点的偏移
+// glyphBitmap 保存紧凑裁剪后的只读字形Alpha8覆盖率位图及相对整像素原点的偏移
 type glyphBitmap struct {
 	offsetX int
 	offsetY int
@@ -210,9 +210,9 @@ func prepareGlyphRasterSpec(p Path, linMat Matrix, subXY uint8) (Matrix, image.R
 	return subMat, pb, true, true
 }
 
-// rasterizeGlyphBitmap 将已校验包围盒的字形轮廓解析光栅化并紧致裁剪为只读Alpha8位图
+// rasterizeGlyphBitmap 将已校验包围盒的字形轮廓解析光栅化并紧凑裁剪为只读Alpha8位图
 // 入参: p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差, rawBuf 可选复用临时缓冲指针
-// 返回: *glyphBitmap 紧致裁剪后的只读字形位图
+// 返回: *glyphBitmap 紧凑裁剪后的只读字形位图
 func rasterizeGlyphBitmap(p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64, rawBuf *[]byte) *glyphBitmap {
 	w, h := pb.Dx(), pb.Dy()
 	ras := acquireRasterizer(pb)

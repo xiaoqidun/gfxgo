@@ -54,7 +54,7 @@ const (
 	pngFlateAbsLimit    = ^uint32(0) - (1 << 24)
 )
 
-// RFC 1951字面量、长度、距离、固定Huffman打包查表与强热压缩器池
+// RFC 1951字面量、长度、距离、固定Huffman打包查表与常驻热压缩器池
 var (
 	pngFlateLenBase = [29]uint16{
 		3, 4, 5, 6, 7, 8, 9, 10,
@@ -96,7 +96,7 @@ var (
 	flateGlobalWriterPool      = flateWriterHotPool{maxHot: flateHotPoolDefaultMax()}
 )
 
-// flateWriterHotPool 对FlateWriter维护有界强热槽，防止GC频繁回收大状态结构，超出上限时平滑溢流至sync.Pool
+// flateWriterHotPool 对FlateWriter维护有界常驻热槽，防止GC频繁回收大状态结构，超出上限时平滑溢流至sync.Pool
 type flateWriterHotPool struct {
 	mu       sync.Mutex
 	slots    []*FlateWriter
@@ -228,20 +228,20 @@ func init() {
 	}
 }
 
-// flateHotPoolDefaultMax 按CPU核数计算FlateWriter强热池有界槽位数(4..16)
-// 返回: int 强热槽位上限
+// flateHotPoolDefaultMax 按CPU核数计算FlateWriter常驻热池有界槽位数(4..16)
+// 返回: int 常驻热槽位上限
 func flateHotPoolDefaultMax() int {
 	return min(max(runtime.GOMAXPROCS(0), 4), 16)
 }
 
-// acquirePNGFlateWriter 从强热池借出并重置高速DEFLATE编码器
+// acquirePNGFlateWriter 从常驻热池借出并重置高速DEFLATE编码器
 // 入参: w 目标输出流, level 压缩级别(0..9或-1默认)
 // 返回: *FlateWriter 编码器实例
 func acquirePNGFlateWriter(w io.Writer, level int) *FlateWriter {
 	return AcquireFlateWriter(w, level)
 }
 
-// releasePNGFlateWriter 解绑输出流并归还DEFLATE编码器至强热池
+// releasePNGFlateWriter 解绑输出流并归还DEFLATE编码器至常驻热池
 // 入参: fw 编码器实例
 func releasePNGFlateWriter(fw *FlateWriter) {
 	ReleaseFlateWriter(fw)
@@ -677,7 +677,7 @@ func pngFlateExtendMatch(buf []byte, a, b, maxLen int) int {
 	return n
 }
 
-// get 从有界强热槽或溢流sync.Pool借出FlateWriter，无可用实例时返回nil
+// get 从有界常驻热槽或溢流sync.Pool借出FlateWriter，无可用实例时返回nil
 // 返回: *FlateWriter 缓存的编码器实例
 func (p *flateWriterHotPool) get() *FlateWriter {
 	p.mu.Lock()
@@ -695,7 +695,7 @@ func (p *flateWriterHotPool) get() *FlateWriter {
 	return nil
 }
 
-// put 归还FlateWriter至有界强热槽，满载时平滑溢流至sync.Pool随GC回收
+// put 归还FlateWriter至有界常驻热槽，满载时平滑溢流至sync.Pool随GC回收
 // 入参: fw 编码器实例
 func (p *flateWriterHotPool) put(fw *FlateWriter) {
 	if fw == nil {
@@ -1919,7 +1919,7 @@ func (w *FlateWriter) close() error {
 	return w.bw.flushAligned()
 }
 
-// compressFastSeg 执行Level 1..3 15-bit单表4字节绝对偏移哈希、零游程快路与自适应步长高速LZ77压缩
+// compressFastSeg 执行Level 1..3 15-bit单表4字节绝对偏移哈希、零游程快路径与自适应步长高速LZ77压缩
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 	win := w.win[:bufEnd+8]
@@ -2073,7 +2073,7 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 	w.miss = miss
 }
 
-// compressBucket4Seg 执行Level 4..5 15-bit 4路4B哈希桶、15-bit绝对偏移3B哈希表、长游程快路与自适应高熵加速LZ77压缩
+// compressBucket4Seg 执行Level 4..5 15-bit 4路4B哈希桶、15-bit绝对偏移3B哈希表、长游程快路径与自适应高熵加速LZ77压缩
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 	win := w.win[:bufEnd+8]

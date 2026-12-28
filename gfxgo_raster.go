@@ -47,7 +47,7 @@ var (
 	ciuraGaps = [...]int{44842, 19930, 8858, 3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1}
 )
 
-// aaCell 保存单个像素在当前扫描行内的累计穿行高度与二倍面积
+// aaCell 保存单个像素在当前扫描行内的累计垂直覆盖高度与二倍面积
 type aaCell struct {
 	x     int32
 	cover int32
@@ -2709,7 +2709,7 @@ func (r *analyticRasterizer) sweepToAlphaMask(rule FillRule, dst []byte, stride 
 	return minX, minY, maxX, maxY
 }
 
-// sweepSolidRGBA8 零闭包仅扫活跃跨度将解析光栅器覆盖率直接合成纯色到RGBA8 sRGB表面（无裁剪常规混合外提快路）
+// sweepSolidRGBA8 零闭包仅扫活跃跨度将解析光栅器覆盖率直接合成纯色到RGBA8 sRGB表面（无裁剪常规混合外提快路径）
 // 入参: rule 填充规则, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码, px 预乘纯色, blend 混合模式
 func (r *analyticRasterizer) sweepSolidRGBA8(rule FillRule, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte, px color.RGBA, blend BlendMode) {
 	if r.minY >= r.maxY {
