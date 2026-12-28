@@ -51,29 +51,32 @@ type polySeg struct {
 	maxY float64
 }
 
-// quantPt 表示量化网格整数坐标键，消除浮点微小漂移导致的拓扑断链
-type quantPt struct {
-	x, y int64
+// weldRef 保存顶点焊接排序用的网格单元键、浮点坐标与端点索引
+type weldRef struct {
+	gx, gy int64
+	x, y   float64
+	ep     int32
 }
 
 // atomicEdge 保存平面划分后互不相交的规范化无向原子边
 type atomicEdge struct {
 	a, b Point
-	u, v quantPt
+	u, v int32
 }
 
 // directedEdge 保存分类后保留的边界有向边
 type directedEdge struct {
-	u, v  quantPt
+	u, v  int32
 	a, b  Point
 	angle float64
 	used  bool
 }
 
-// splitEvent 表示单条边上的交点切分参数，用于扁平事件表替代每边独立切片
+// splitEvent 表示单条边上的交点切分参数与共享交点坐标，用于扁平事件表替代每边独立切片
 type splitEvent struct {
 	segIdx int32
 	t      float64
+	pt     Point
 }
 
 // windSeg 保存预过滤后的非水平边紧凑几何信息，供Y-Band CSR按minX有序左射线绕数查询使用
@@ -124,7 +127,12 @@ type planarBoolScratch struct {
 	windCounts    []int32
 	windCursor    []int32
 	kept          []directedEdge
-	nodes         []quantPt
+	weldRefs      []weldRef
+	weldParent    []int32
+	weldNodeID    []int32
+	weldPoints    []Point
+	cellStart     []int32
+	cellEnd       []int32
 	nodeOff       []int32
 	loop          []Point
 	cleaned       []Point
@@ -805,8 +813,23 @@ func releasePlanarBoolScratch(sc *planarBoolScratch) {
 	if cap(sc.kept) > planarBoolMaxEventCap {
 		sc.kept = nil
 	}
-	if cap(sc.nodes) > planarBoolMaxEventCap {
-		sc.nodes = nil
+	if cap(sc.weldRefs) > planarBoolMaxEventCap*2 {
+		sc.weldRefs = nil
+	}
+	if cap(sc.weldParent) > planarBoolMaxEventCap*2 {
+		sc.weldParent = nil
+	}
+	if cap(sc.weldNodeID) > planarBoolMaxEventCap*2 {
+		sc.weldNodeID = nil
+	}
+	if cap(sc.weldPoints) > planarBoolMaxEventCap {
+		sc.weldPoints = nil
+	}
+	if cap(sc.cellStart) > planarBoolMaxEventCap {
+		sc.cellStart = nil
+	}
+	if cap(sc.cellEnd) > planarBoolMaxEventCap {
+		sc.cellEnd = nil
 	}
 	if cap(sc.nodeOff) > planarBoolMaxEventCap {
 		sc.nodeOff = nil
@@ -820,7 +843,7 @@ func releasePlanarBoolScratch(sc *planarBoolScratch) {
 	planarBoolScratchPool.Put(sc)
 }
 
-// runPlanarBool 基于Y桶与X有序活动边表求交、零map切片归并去重与分带环绕分类执行稳健布尔区域提取
+// runPlanarBool 基于Y桶与X有序活动边表求交、4邻格顶点焊接去重与分带环绕分类执行稳健布尔区域提取
 // 入参: leftSegs 左路径边, rightSegs 右路径边, pred 区域归属谓词(左绕数,右绕数)
 // 返回: Path 结果轮廓路径
 func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Path {
@@ -836,17 +859,29 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 	all := append(sc.all[:0], leftSegs...)
 	all = append(all, rightSegs...)
 	sc.all = all
-	maxCoord := 1.0
-	for _, s := range all {
-		maxCoord = max(maxCoord, max(math.Abs(s.a.X), math.Abs(s.a.Y)))
-		maxCoord = max(maxCoord, max(math.Abs(s.b.X), math.Abs(s.b.Y)))
+	minX, maxX := all[0].minX, all[0].maxX
+	minY, maxY := all[0].minY, all[0].maxY
+	for _, s := range all[1:] {
+		if s.minX < minX {
+			minX = s.minX
+		}
+		if s.maxX > maxX {
+			maxX = s.maxX
+		}
+		if s.minY < minY {
+			minY = s.minY
+		}
+		if s.maxY > maxY {
+			maxY = s.maxY
+		}
 	}
-	gridScale := 1e6
-	if maxCoord > 1e6 {
-		gridScale = 1e12 / maxCoord
-	}
-	quantize := func(p Point) quantPt {
-		return quantPt{x: int64(math.Round(p.X * gridScale)), y: int64(math.Round(p.Y * gridScale))}
+	maxCoord := max(1.0, max(max(math.Abs(minX), math.Abs(maxX)), max(math.Abs(minY), math.Abs(maxY))))
+	span := max(maxX-minX, maxY-minY)
+	weldEps := max(maxCoord*1e-11, span*1e-9)
+	if span > 0 && span < 1e-3 {
+		weldEps = max(weldEps, max(1e-10, span*1e-5))
+	} else {
+		weldEps = max(weldEps, 1e-7)
 	}
 	events := collectPlanarIntersections(all, sc)
 	sc.events = events
@@ -861,57 +896,32 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 		sc.rawEdges = make([]atomicEdge, 0, needEdges)
 	}
 	rawEdges := sc.rawEdges[:0]
-	addAtomic := func(s polySeg, t0, t1 float64) {
-		p0 := s.a.Lerp(s.b, t0)
-		p1 := s.a.Lerp(s.b, t1)
-		u, v := quantize(p0), quantize(p1)
-		if u == v {
-			return
-		}
-		if u.x < v.x || (u.x == v.x && u.y < v.y) {
-			rawEdges = append(rawEdges, atomicEdge{a: p0, b: p1, u: u, v: v})
-		} else {
-			rawEdges = append(rawEdges, atomicEdge{a: p1, b: p0, u: v, v: u})
-		}
-	}
 	evPos := 0
 	for i, s := range all {
 		prevT := 0.0
+		prevPt := s.a
 		for evPos < len(events) && events[evPos].segIdx == int32(i) {
-			t := events[evPos].t
+			ev := events[evPos]
 			evPos++
-			if t-prevT <= 1e-10 {
+			if ev.t-prevT <= 1e-10 {
 				continue
 			}
-			addAtomic(s, prevT, t)
-			prevT = t
+			rawEdges = append(rawEdges, atomicEdge{a: prevPt, b: ev.pt})
+			prevT = ev.t
+			prevPt = ev.pt
 		}
 		if 1.0-prevT > 1e-10 {
-			addAtomic(s, prevT, 1.0)
+			rawEdges = append(rawEdges, atomicEdge{a: prevPt, b: s.b})
 		}
 	}
 	sc.rawEdges = rawEdges
-	slices.SortFunc(rawEdges, func(x, y atomicEdge) int {
-		if c := cmp.Compare(x.u.x, y.u.x); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.u.y, y.u.y); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.v.x, y.v.x); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.v.y, y.v.y)
-	})
-	edges := rawEdges[:0]
-	for i := range rawEdges {
-		if len(edges) == 0 || edges[len(edges)-1].u != rawEdges[i].u || edges[len(edges)-1].v != rawEdges[i].v {
-			edges = append(edges, rawEdges[i])
-		}
+	edges, numNodes := weldAtomicEdges(rawEdges, weldEps, sc)
+	if len(edges) == 0 {
+		return Path{}
 	}
 	leftIdx := buildWindingIndex(leftSegs, &sc.leftOffsets, &sc.leftWindSegs, &sc.windCounts, &sc.windCursor)
 	rightIdx := buildWindingIndex(rightSegs, &sc.rightOffsets, &sc.rightWindSegs, &sc.windCounts, &sc.windCursor)
-	probeEps := max(1.0/gridScale*4.0, maxCoord*1e-8)
+	probeEps := max(weldEps*4.0, maxCoord*1e-8)
 	if cap(sc.kept) < len(edges) {
 		sc.kept = make([]directedEdge, 0, len(edges))
 	}
@@ -942,18 +952,212 @@ func runPlanarBool(leftSegs, rightSegs []polySeg, pred func(wL, wR int) bool) Pa
 	}
 	sc.kept = kept
 	slices.SortFunc(kept, func(x, y directedEdge) int {
-		if c := cmp.Compare(x.u.x, y.u.x); c != 0 {
+		if c := cmp.Compare(x.u, y.u); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(x.u.y, y.u.y); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(x.v.x, y.v.x); c != 0 {
-			return c
-		}
-		return cmp.Compare(x.v.y, y.v.y)
+		return cmp.Compare(x.v, y.v)
 	})
-	return stitchDirectedEdges(kept, sc)
+	return stitchDirectedEdges(kept, numNodes, sc)
+}
+
+// weldAtomicEdges 基于4邻格空间扫描与并查集将焊接半径内的近邻端点聚类为统一顶点编号，消除固定网格半整数边界撕裂
+// 入参: rawEdges 待焊接原始原子边切片, weldEps 顶点焊接半径, sc 复用工作区
+// 返回: []atomicEdge 规范化去重后的有效原子边切片, int 唯一顶点总数
+func weldAtomicEdges(rawEdges []atomicEdge, weldEps float64, sc *planarBoolScratch) ([]atomicEdge, int) {
+	if len(rawEdges) == 0 {
+		return rawEdges[:0], 0
+	}
+	m2 := len(rawEdges) * 2
+	if cap(sc.weldRefs) < m2 {
+		sc.weldRefs = make([]weldRef, 0, m2)
+	}
+	refs := sc.weldRefs[:0]
+	invCell := 1.0 / (weldEps * (1.0 + 1e-6))
+	for i, e := range rawEdges {
+		refs = append(refs,
+			weldRef{gx: int64(math.Floor(e.a.X * invCell)), gy: int64(math.Floor(e.a.Y * invCell)), x: e.a.X, y: e.a.Y, ep: int32(i << 1)},
+			weldRef{gx: int64(math.Floor(e.b.X * invCell)), gy: int64(math.Floor(e.b.Y * invCell)), x: e.b.X, y: e.b.Y, ep: int32((i << 1) | 1)},
+		)
+	}
+	sc.weldRefs = refs
+	slices.SortFunc(refs, func(a, b weldRef) int {
+		if c := cmp.Compare(a.gx, b.gx); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.gy, b.gy); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.x, b.x); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.y, b.y); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ep, b.ep)
+	})
+	if cap(sc.weldParent) < m2 {
+		sc.weldParent = make([]int32, m2)
+	}
+	parent := sc.weldParent[:m2]
+	for i := range m2 {
+		parent[i] = int32(i)
+	}
+	find := func(x int32) int32 {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(a, b int32) {
+		ra, rb := find(a), find(b)
+		if ra == rb {
+			return
+		}
+		if ra < rb {
+			parent[rb] = ra
+		} else {
+			parent[ra] = rb
+		}
+	}
+	cellStart := sc.cellStart[:0]
+	cellEnd := sc.cellEnd[:0]
+	for i := 0; i < m2; {
+		gx, gy := refs[i].gx, refs[i].gy
+		start := i
+		i++
+		for i < m2 && refs[i].gx == gx && refs[i].gy == gy {
+			if refs[i].x == refs[i-1].x && refs[i].y == refs[i-1].y {
+				union(int32(i-1), int32(i))
+			}
+			i++
+		}
+		cellStart = append(cellStart, int32(start))
+		cellEnd = append(cellEnd, int32(i))
+	}
+	sc.cellStart = cellStart
+	sc.cellEnd = cellEnd
+	weldEpsSq := weldEps * weldEps
+	weldCellPair := func(s1, e1, s2, e2 int32) {
+		for i := s1; i < e1; i++ {
+			if i > s1 && refs[i].x == refs[i-1].x && refs[i].y == refs[i-1].y {
+				continue
+			}
+			xi, yi := refs[i].x, refs[i].y
+			for j := s2; j < e2; j++ {
+				if j > s2 && refs[j].x == refs[j-1].x && refs[j].y == refs[j-1].y {
+					continue
+				}
+				if find(i) == find(j) {
+					continue
+				}
+				dx, dy := refs[j].x-xi, refs[j].y-yi
+				if dx*dx+dy*dy <= weldEpsSq {
+					union(i, j)
+				}
+			}
+		}
+	}
+	numCells := len(cellStart)
+	for c := range numCells {
+		s, e := cellStart[c], cellEnd[c]
+		for i := s; i < e; i++ {
+			if i > s && refs[i].x == refs[i-1].x && refs[i].y == refs[i-1].y {
+				continue
+			}
+			xi, yi := refs[i].x, refs[i].y
+			for j := i + 1; j < e; j++ {
+				if refs[j].x == refs[j-1].x && refs[j].y == refs[j-1].y {
+					continue
+				}
+				if find(i) == find(j) {
+					continue
+				}
+				dx, dy := refs[j].x-xi, refs[j].y-yi
+				if dx*dx+dy*dy <= weldEpsSq {
+					union(i, j)
+				}
+			}
+		}
+		gx, gy := refs[s].gx, refs[s].gy
+		if c+1 < numCells {
+			r := refs[cellStart[c+1]]
+			if r.gx == gx && r.gy == gy+1 {
+				weldCellPair(s, e, cellStart[c+1], cellEnd[c+1])
+			}
+		}
+		lo, hi := c+1, numCells
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			r := refs[cellStart[mid]]
+			if r.gx < gx+1 || (r.gx == gx+1 && r.gy < gy-1) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		for nc := lo; nc < numCells; nc++ {
+			r := refs[cellStart[nc]]
+			if r.gx != gx+1 || r.gy > gy+1 {
+				break
+			}
+			weldCellPair(s, e, cellStart[nc], cellEnd[nc])
+		}
+	}
+	if cap(sc.weldNodeID) < m2 {
+		sc.weldNodeID = make([]int32, m2)
+	}
+	nodeID := sc.weldNodeID[:m2]
+	for i := range m2 {
+		nodeID[i] = -1
+	}
+	nodePts := sc.weldPoints[:0]
+	for i := range m2 {
+		r := find(int32(i))
+		vid := nodeID[r]
+		if vid < 0 {
+			vid = int32(len(nodePts))
+			nodeID[r] = vid
+			nodePts = append(nodePts, Point{X: refs[r].x, Y: refs[r].y})
+		}
+		ep := refs[i].ep
+		ei := ep >> 1
+		if ep&1 == 0 {
+			rawEdges[ei].u = vid
+			rawEdges[ei].a = nodePts[vid]
+		} else {
+			rawEdges[ei].v = vid
+			rawEdges[ei].b = nodePts[vid]
+		}
+	}
+	sc.weldPoints = nodePts
+	w := 0
+	for i := range rawEdges {
+		e := rawEdges[i]
+		if e.u == e.v {
+			continue
+		}
+		if e.u > e.v {
+			e.u, e.v = e.v, e.u
+			e.a, e.b = e.b, e.a
+		}
+		rawEdges[w] = e
+		w++
+	}
+	rawEdges = rawEdges[:w]
+	slices.SortFunc(rawEdges, func(x, y atomicEdge) int {
+		if c := cmp.Compare(x.u, y.u); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.v, y.v)
+	})
+	edges := rawEdges[:0]
+	for i := range rawEdges {
+		if len(edges) == 0 || edges[len(edges)-1].u != rawEdges[i].u || edges[len(edges)-1].v != rawEdges[i].v {
+			edges = append(edges, rawEdges[i])
+		}
+	}
+	return edges, len(nodePts)
 }
 
 // collectPlanarIntersections 使用Y桶分治、桶内X有序活动边表与超长边分流高效收集全部线段交点切分事件
@@ -1201,7 +1405,7 @@ func collectPlanarIntersections(all []polySeg, sc *planarBoolScratch) []splitEve
 	return events
 }
 
-// collectSegmentSplits 计算两线段交点及共线重叠端点参数并追加到扁平切分事件表
+// collectSegmentSplits 计算两线段交点及共线重叠端点参数与共享坐标并追加到扁平切分事件表
 // 入参: s1 线段1, s2 线段2, i1 线段1索引, i2 线段2索引, events 扁平切分事件切片指针
 func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
 	d1 := s1.b.Sub(s1.a)
@@ -1212,11 +1416,39 @@ func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
 		u := diff.Cross(d2) / den
 		v := diff.Cross(d1) / den
 		if u >= -1e-9 && u <= 1+1e-9 && v >= -1e-9 && v <= 1+1e-9 {
-			if u > 1e-9 && u < 1-1e-9 {
-				*events = append(*events, splitEvent{segIdx: i1, t: u})
+			in1 := u > 1e-9 && u < 1-1e-9
+			in2 := v > 1e-9 && v < 1-1e-9
+			if !in1 && !in2 {
+				return
 			}
-			if v > 1e-9 && v < 1-1e-9 {
-				*events = append(*events, splitEvent{segIdx: i2, t: v})
+			var pt Point
+			switch {
+			case u <= 1e-9:
+				pt = s1.a
+			case u >= 1-1e-9:
+				pt = s1.b
+			case v <= 1e-9:
+				pt = s2.a
+			case v >= 1-1e-9:
+				pt = s2.b
+			default:
+				pt = s1.a.Lerp(s1.b, u)
+				if s1.a.X == s1.b.X {
+					pt.X = s1.a.X
+				} else if s2.a.X == s2.b.X {
+					pt.X = s2.a.X
+				}
+				if s1.a.Y == s1.b.Y {
+					pt.Y = s1.a.Y
+				} else if s2.a.Y == s2.b.Y {
+					pt.Y = s2.a.Y
+				}
+			}
+			if in1 {
+				*events = append(*events, splitEvent{segIdx: i1, t: u, pt: pt})
+			}
+			if in2 {
+				*events = append(*events, splitEvent{segIdx: i2, t: v, pt: pt})
 			}
 		}
 		return
@@ -1229,14 +1461,14 @@ func collectSegmentSplits(s1, s2 polySeg, i1, i2 int32, events *[]splitEvent) {
 	if l1 > 1e-18 {
 		for _, pt := range [2]Point{s2.a, s2.b} {
 			if u := pt.Sub(s1.a).Dot(d1) / l1; u > 1e-9 && u < 1-1e-9 {
-				*events = append(*events, splitEvent{segIdx: i1, t: u})
+				*events = append(*events, splitEvent{segIdx: i1, t: u, pt: pt})
 			}
 		}
 	}
 	if l2 > 1e-18 {
 		for _, pt := range [2]Point{s1.a, s1.b} {
 			if v := pt.Sub(s2.a).Dot(d2) / l2; v > 1e-9 && v < 1-1e-9 {
-				*events = append(*events, splitEvent{segIdx: i2, t: v})
+				*events = append(*events, splitEvent{segIdx: i2, t: v, pt: pt})
 			}
 		}
 	}
@@ -1377,51 +1609,25 @@ func windUpperBound(segs []windSeg, x float64) int {
 	return lo
 }
 
-// findQuantPtNode 在按(x,y)升序排列的顶点表中二分查找目标顶点索引，未命中返回-1
-// 入参: nodes 有序顶点表, target 待查量化顶点
-// 返回: int 顶点编号（未命中返回-1）
-func findQuantPtNode(nodes []quantPt, target quantPt) int {
-	lo, hi := 0, len(nodes)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		p := nodes[mid]
-		if p.x < target.x || (p.x == target.x && p.y < target.y) {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < len(nodes) && nodes[lo] == target {
-		return lo
-	}
-	return -1
-}
-
-// stitchDirectedEdges 在已按起点排序的有向边切片上构建紧凑整型顶点偏移并将边界边串接为简化闭合轮廓路径
-// 入参: edges 按(u.x,u.y,v.x,v.y)有序的边界有向边集合, sc 复用工作区
+// stitchDirectedEdges 在已按起点编号排序的有向边切片上构建O(1)顶点出边偏移并将边界边串接为简化闭合轮廓路径
+// 入参: edges 按(u,v)有序的边界有向边集合, numNodes 顶点总数, sc 复用工作区
 // 返回: Path 闭合轮廓路径
-func stitchDirectedEdges(edges []directedEdge, sc *planarBoolScratch) Path {
-	if len(edges) == 0 {
+func stitchDirectedEdges(edges []directedEdge, numNodes int, sc *planarBoolScratch) Path {
+	if len(edges) == 0 || numNodes == 0 {
 		return Path{}
 	}
-	if cap(sc.nodes) < len(edges) {
-		sc.nodes = make([]quantPt, 0, len(edges))
+	if cap(sc.nodeOff) < numNodes+1 {
+		sc.nodeOff = make([]int32, numNodes+1)
 	}
-	if cap(sc.nodeOff) < len(edges)+1 {
-		sc.nodeOff = make([]int32, 0, len(edges)+1)
-	}
-	nodes := sc.nodes[:0]
-	nodeOff := sc.nodeOff[:0]
-	for i := range edges {
-		u := edges[i].u
-		if len(nodes) == 0 || nodes[len(nodes)-1] != u {
-			nodes = append(nodes, u)
-			nodeOff = append(nodeOff, int32(i))
+	nodeOff := sc.nodeOff[:numNodes+1]
+	edgeIdx := 0
+	for vid := range numNodes {
+		nodeOff[vid] = int32(edgeIdx)
+		for edgeIdx < len(edges) && edges[edgeIdx].u == int32(vid) {
+			edgeIdx++
 		}
 	}
-	nodeOff = append(nodeOff, int32(len(edges)))
-	sc.nodes = nodes
-	sc.nodeOff = nodeOff
+	nodeOff[numNodes] = int32(edgeIdx)
 	out := PathBuilder{
 		verbs:  make([]Verb, 0, len(edges)+len(edges)/3+4),
 		points: make([]Point, 0, len(edges)),
@@ -1445,23 +1651,21 @@ func stitchDirectedEdges(edges []directedEdge, sc *planarBoolScratch) Path {
 			inAngle := edges[curIdx].angle + math.Pi
 			bestIdx := -1
 			bestTurn := math.MaxFloat64
-			if nid := findQuantPtNode(nodes, nextNode); nid >= 0 {
-				eStart, eEnd := int(nodeOff[nid]), int(nodeOff[nid+1])
-				for ci := eStart; ci < eEnd; ci++ {
-					if edges[ci].used {
-						continue
-					}
-					turn := edges[ci].angle - inAngle
-					for turn <= 0 {
-						turn += 2 * math.Pi
-					}
-					for turn > 2*math.Pi {
-						turn -= 2 * math.Pi
-					}
-					if turn < bestTurn {
-						bestTurn = turn
-						bestIdx = ci
-					}
+			eStart, eEnd := int(nodeOff[nextNode]), int(nodeOff[nextNode+1])
+			for ci := eStart; ci < eEnd; ci++ {
+				if edges[ci].used {
+					continue
+				}
+				turn := edges[ci].angle - inAngle
+				for turn <= 0 {
+					turn += 2 * math.Pi
+				}
+				for turn > 2*math.Pi {
+					turn -= 2 * math.Pi
+				}
+				if turn < bestTurn {
+					bestTurn = turn
+					bestIdx = ci
 				}
 			}
 			if bestIdx < 0 {
