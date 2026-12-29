@@ -31,6 +31,26 @@ func adler32NEON(s1, s2 uint32, p *byte, n int) uint32
 //go:noescape
 func packRGBAtoRGB24NEON(dst, src *byte, count int)
 
+// packRGBAtoGray8NEON 使用NEON四路解交织内核将灰度RGBA像素批量紧凑打包为8位灰度序列
+//
+//go:noescape
+func packRGBAtoGray8NEON(dst, src *byte, count int)
+
+// unpackGray8ToRGBA8NEON 使用NEON VST4交织内核将8位灰度行批量展开为不透明RGBA8行
+//
+//go:noescape
+func unpackGray8ToRGBA8NEON(dst, src *byte, count int)
+
+// flateDecodeHuffFastAsm 使用ARM64全寄存器与NEON宽字拷贝内核执行DEFLATE Huffman高速解压热循环
+//
+//go:noescape
+func flateDecodeHuffFastAsm(st *flateDecodeFastState)
+
+// flateSlideHashNEON 使用NEON饱和减法将16位DEFLATE哈希表偏移整体滑移shift字节
+//
+//go:noescape
+func flateSlideHashNEON(tbl *uint16, n int, shift uint32)
+
 // pngRowNoneSADNEON 使用NEON内核按16字节步进计算None滤波行带提前剪枝SAD
 //
 //go:noescape
@@ -65,6 +85,16 @@ func blendSolidSpanNEON(dst *byte, srcRGBA uint32, inv uint32, count int)
 //
 //go:noescape
 func blitGlyphRectSolidNEON(dst *byte, dstStride int, alpha *byte, alphaStride int, srcRGBA uint32, w, h int, dstOpaque uint32)
+
+// blitGlyphRectAlphaNEON 使用NEON内核整块执行半透明预乘纯色字形2D矩形Alpha8覆盖率SrcOver合成
+//
+//go:noescape
+func blitGlyphRectAlphaNEON(dst *byte, dstStride int, alpha *byte, alphaStride int, srcRGBA uint32, w, h int)
+
+// blitGlyphRunSolidNEON 使用NEON单次调用批量执行多个已裁剪不透明纯色字形2D矩形合成
+//
+//go:noescape
+func blitGlyphRunSolidNEON(items *glyphBlitItem, count int, dstStride int, srcRGBA uint32, dstOpaque uint32)
 
 // blendPremulRowNEON 使用NEON内核执行预乘RGBA8源行SrcOver合成
 //
@@ -336,6 +366,21 @@ func sampleAffineBilinearRGBA8NEON(dst, src *byte, srcStride int, uFix, vFix, du
 //go:noescape
 func fillTwoCircleRadialGradSpanNEON(dst *byte, lut *uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int)
 
+// cmykToRGBA8RowNEON 使用NEON VLD4/VST4无除法内核将CMYK像素行精确转换为不透明RGBA8行
+//
+//go:noescape
+func cmykToRGBA8RowNEON(dst, src *byte, count int)
+
+// mipmapOddXRGBA8NEON 使用NEON无除法定点倒数乘子内核执行奇数宽RGBA8水平面积降采
+//
+//go:noescape
+func mipmapOddXRGBA8NEON(dst, src *byte, dstW int, half, mul32 uint32)
+
+// mipmapOddYRGBA8NEON 使用NEON无除法定点倒数乘子内核执行奇数高三行RGBA8垂直面积降采
+//
+//go:noescape
+func mipmapOddYRGBA8NEON(dst, r0, r1, r2 *byte, nBytes int, w0, w1, w2, half, mul32 uint32)
+
 // simdAdler32Update 通过NEON内核增量更新Adler-32校验和并处理尾段
 // 入参: adler 当前校验和, p 待累加字节切片
 // 返回: uint32 更新后校验和
@@ -369,6 +414,84 @@ func simdPackRGBAtoRGB24(dst, src []byte, count int) {
 	if vec < count {
 		simdPackRGBAtoRGB24Generic(dst[vec*3:], src[vec*4:], count-vec)
 	}
+}
+
+// simdPackRGBAtoGray8 通过NEON VLD4/VST1内核将灰度RGBA像素批量打包为8位灰度序列
+// 入参: dst 输出Gray8切片, src 源RGBA切片, count 像素数
+func simdPackRGBAtoGray8(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 16 {
+		simdPackRGBAtoGray8Generic(dst, src, count)
+		return
+	}
+	_ = dst[count-1]
+	_ = src[count*4-1]
+	vec := count &^ 15
+	packRGBAtoGray8NEON(&dst[0], &src[0], vec)
+	if vec < count {
+		simdPackRGBAtoGray8Generic(dst[vec:], src[vec*4:], count-vec)
+	}
+}
+
+// simdUnpackGray8ToRGBA8 通过NEON VST4内核将8位灰度行批量展开为不透明RGBA8行
+// 入参: dst 目标RGBA8切片, src 源Gray8切片, count 像素数
+func simdUnpackGray8ToRGBA8(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 16 {
+		simdUnpackGray8ToRGBA8Generic(dst, src, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count-1]
+	vec := count &^ 15
+	unpackGray8ToRGBA8NEON(&dst[0], &src[0], vec)
+	if vec < count {
+		simdUnpackGray8ToRGBA8Generic(dst[vec*4:], src[vec:], count-vec)
+	}
+}
+
+// simdFlateDecodeHuffFast 调用ARM64全寄存器汇编内核执行DEFLATE Huffman高速解压热循环
+// 入参: st 解压状态
+// 返回: bool 恒为true
+func simdFlateDecodeHuffFast(st *flateDecodeFastState) bool {
+	flateDecodeHuffFastAsm(st)
+	return true
+}
+
+// simdFlateSlideHash 通过NEON VUQSUB内核滑移16位DEFLATE哈希表偏移
+// 入参: tbl 待滑移哈希表切片, shift 滑窗字节数
+func simdFlateSlideHash(tbl []uint16, shift uint16) {
+	n := len(tbl)
+	if n == 0 || shift == 0 {
+		return
+	}
+	if n < 16 {
+		simdFlateSlideHashGeneric(tbl, shift)
+		return
+	}
+	vec := n &^ 15
+	flateSlideHashNEON(&tbl[0], vec, uint32(shift))
+	if vec < n {
+		simdFlateSlideHashGeneric(tbl[vec:], shift)
+	}
+}
+
+// simdFlateFastScan 在arm64平台返回false回退纯Go优化快速LZ77扫描
+// 入参: st 扫描状态
+// 返回: bool 恒为false
+func simdFlateFastScan(_ *flateFastScanState) bool {
+	return false
+}
+
+// simdFlateBucket4Scan 在arm64平台返回false回退纯Go 64-bit打包4路桶LZ77扫描
+// 入参: st 扫描状态
+// 返回: bool 恒为false
+func simdFlateBucket4Scan(_ *flateBucket4ScanState) bool {
+	return false
 }
 
 // simdPNGRowNoneSAD 通过NEON内核计算None滤波行带提前剪枝SAD
@@ -499,10 +622,6 @@ func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride
 	if w <= 0 || h <= 0 {
 		return
 	}
-	if w < 4 {
-		simdBlitGlyphRectSolidGeneric(dst, dstStride, alpha, alphaStride, r, g, b, w, h, dstOpaque)
-		return
-	}
 	_ = dst[(h-1)*dstStride+w*4-1]
 	_ = alpha[(h-1)*alphaStride+w-1]
 	srcRGBA := uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
@@ -511,6 +630,33 @@ func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride
 		opFlag = 1
 	}
 	blitGlyphRectSolidNEON(&dst[0], dstStride, &alpha[0], alphaStride, srcRGBA, w, h, opFlag)
+}
+
+// simdBlitGlyphRectAlpha 通过NEON 2D矩形整块内核执行半透明预乘纯色字形SrcOver合成
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, sr/sg/sb/sa 源预乘RGBA, w 宽度, h 高度
+func simdBlitGlyphRectAlpha(dst []byte, dstStride int, alpha []byte, alphaStride int, sr, sg, sb, sa uint8, w, h int) {
+	if w <= 0 || h <= 0 || sa == 0 {
+		return
+	}
+	_ = dst[(h-1)*dstStride+w*4-1]
+	_ = alpha[(h-1)*alphaStride+w-1]
+	srcRGBA := uint32(sr) | uint32(sg)<<8 | uint32(sb)<<16 | uint32(sa)<<24
+	blitGlyphRectAlphaNEON(&dst[0], dstStride, &alpha[0], alphaStride, srcRGBA, w, h)
+}
+
+// simdBlitGlyphRunSolid 通过NEON单次调用批量贴图多个已裁剪不透明纯色字形
+// 入参: items 待贴图字形项切片, dstStride 目标行字节跨度, r/g/b 源不透明RGB, dstOpaque 目标表面是否全不透明
+func simdBlitGlyphRunSolid(items []glyphBlitItem, dstStride int, r, g, b uint8, dstOpaque bool) {
+	n := len(items)
+	if n == 0 {
+		return
+	}
+	srcRGBA := uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
+	var opFlag uint32
+	if dstOpaque {
+		opFlag = 1
+	}
+	blitGlyphRunSolidNEON(&items[0], n, dstStride, srcRGBA, opFlag)
 }
 
 // simdBlendPremulRow 通过NEON内核执行预乘RGBA8行SrcOver合成
@@ -757,6 +903,67 @@ func simdMipmap1x2RGBA8(dst, r0, r1 []byte, count int) {
 	mipmap1x2RGBA8NEON(&dst[0], &r0[0], &r1[0], vec)
 	if vec < count {
 		simdMipmap1x2RGBA8Generic(dst[vec*4:], r0[vec*4:], r1[vec*4:], count-vec)
+	}
+}
+
+// simdCMYKToRGBA8Row 通过NEON 8像素无除法内核将CMYK像素行精确转换为不透明RGBA8行
+// 入参: dst 目标RGBA8行切片, src 源CMYK行切片, count 像素数
+func simdCMYKToRGBA8Row(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 8 {
+		simdCMYKToRGBA8RowGeneric(dst, src, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	vec := count &^ 7
+	cmykToRGBA8RowNEON(&dst[0], &src[0], vec)
+	if vec < count {
+		simdCMYKToRGBA8RowGeneric(dst[vec*4:], src[vec*4:], count-vec)
+	}
+}
+
+// simdMipmapOddXRGBA8 通过NEON定点倒数乘子内核执行奇数宽RGBA8水平降采
+// 入参: dst 目标RGBA8行, src 源RGBA8行, srcW 源宽(2*dstW+1), dstW 目标宽
+func simdMipmapOddXRGBA8(dst, src []byte, srcW, dstW int) {
+	if dstW <= 0 {
+		return
+	}
+	den := uint32(srcW)
+	if den > 4096 {
+		simdMipmapOddXRGBA8Generic(dst, src, srcW, dstW)
+		return
+	}
+	_ = dst[dstW*4-1]
+	_ = src[srcW*4-1]
+	half := den >> 1
+	mul32 := uint32(((uint64(1) << 32) + uint64(den) - 1) / uint64(den))
+	mipmapOddXRGBA8NEON(&dst[0], &src[0], dstW, half, mul32)
+}
+
+// simdMipmapOddYRGBA8 通过NEON定点倒数乘子内核执行奇数高三行RGBA8垂直降采
+// 入参: dst 目标行, r0/r1/r2 连续三行源数据, dstW 像素宽, w0/w1/w2 权重, den 总权重分母
+func simdMipmapOddYRGBA8(dst, r0, r1, r2 []byte, dstW int, w0, w1, w2, den uint32) {
+	if dstW <= 0 {
+		return
+	}
+	if dstW < 2 || den > 4096 {
+		simdMipmapOddYRGBA8Generic(dst, r0, r1, r2, dstW, w0, w1, w2, den)
+		return
+	}
+	n := dstW * 4
+	_ = dst[n-1]
+	_ = r0[n-1]
+	_ = r1[n-1]
+	_ = r2[n-1]
+	half := den >> 1
+	mul32 := uint32(((uint64(1) << 32) + uint64(den) - 1) / uint64(den))
+	vecB := n &^ 7
+	mipmapOddYRGBA8NEON(&dst[0], &r0[0], &r1[0], &r2[0], vecB, w0, w1, w2, half, mul32)
+	if vecB < n {
+		simdMipmapOddYRGBA8Generic(dst[vecB:], r0[vecB:], r1[vecB:], r2[vecB:], (n-vecB)>>2, w0, w1, w2, den)
 	}
 }
 

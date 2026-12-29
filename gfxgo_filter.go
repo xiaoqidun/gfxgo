@@ -24,7 +24,7 @@ import (
 
 // 滤镜临时缓冲上限、跨平台安全边距上限、单趟盒式模糊最大窗口宽度与并发阈值常量
 const (
-	filterScratchMaxBytes      = 36 << 20
+	filterScratchMaxBytes      = 4 << 20
 	filterMaxMargin            = math.MaxInt32 / 8
 	blurMaxBoxWidth            = 1 << 23
 	filterParallelMinPixels    = 65536

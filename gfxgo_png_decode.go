@@ -293,11 +293,14 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 	opaque := true
 	if hdr.interlace == 0 {
 		rowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
-		rb := acquirePNGDecRowBuf((rowBytes + 1) * 2)
+		lineLen := rowBytes + 1
+		rb := acquirePNGDecRowBuf(lineLen * 2)
 		defer releasePNGDecRowBuf(rb)
 		buf := rb.buf
-		curBuf := buf[:rowBytes+1]
-		prevBuf := buf[rowBytes+1:]
+		curBuf := buf[:lineLen]
+		prevBuf := buf[lineLen:]
+		var prevRow []byte
+		prevZeroCopy := false
 		for y := range hdr.height {
 			if y&31 == 0 {
 				if cerr := ctx.Err(); cerr != nil {
@@ -305,20 +308,28 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 					return nil, cerr
 				}
 			}
-			if _, rerr := io.ReadFull(zr, curBuf); rerr != nil {
+			if prevZeroCopy && zr.fr.outWrite-zr.fr.outRead < lineLen {
+				copy(prevBuf[1:], prevRow)
+				prevRow = prevBuf[1:]
+				prevZeroCopy = false
+			}
+			line, zc, rerr := zr.readPNGLine(curBuf)
+			if rerr != nil {
 				surf.Release()
 				return nil, errPNGCorrupt
 			}
-			ft := curBuf[0]
+			ft := line[0]
 			if ft > 4 {
 				surf.Release()
 				return nil, errPNGCorrupt
 			}
-			curRow := curBuf[1:]
-			if y == 0 {
-				UnfilterPNGRow(ft, curRow, nil, bpp)
-			} else {
-				UnfilterPNGRow(ft, curRow, prevBuf[1:], bpp)
+			curRow := line[1:]
+			if ft != 0 {
+				if y == 0 {
+					UnfilterPNGRow(ft, curRow, nil, bpp)
+				} else {
+					UnfilterPNGRow(ft, curRow, prevRow, bpp)
+				}
 			}
 			dstRow := surf.Data[y*surf.Stride:]
 			if directGray8 || directGray1 {
@@ -339,7 +350,14 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 					opaque = false
 				}
 			}
-			curBuf, prevBuf = prevBuf, curBuf
+			if zc {
+				prevRow = curRow
+				prevZeroCopy = true
+			} else {
+				prevRow = curBuf[1:]
+				prevZeroCopy = false
+				curBuf, prevBuf = prevBuf, curBuf
+			}
 		}
 	} else {
 		maxRowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
@@ -353,8 +371,11 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 				continue
 			}
 			rowBytes := pngScanlineBytes(pw, hdr.colorType, hdr.bitDepth)
-			curBuf := buf[:rowBytes+1]
-			prevBuf := buf[maxRowBytes+1 : maxRowBytes+1+rowBytes+1]
+			lineLen := rowBytes + 1
+			curBuf := buf[:lineLen]
+			prevBuf := buf[maxRowBytes+1 : maxRowBytes+1+lineLen]
+			var prevRow []byte
+			prevZeroCopy := false
 			stepX := pngAdam7StepX[pass]
 			startX := pngAdam7StartX[pass]
 			stepY := pngAdam7StepY[pass]
@@ -366,20 +387,28 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 						return nil, cerr
 					}
 				}
-				if _, rerr := io.ReadFull(zr, curBuf); rerr != nil {
+				if prevZeroCopy && zr.fr.outWrite-zr.fr.outRead < lineLen {
+					copy(prevBuf[1:], prevRow)
+					prevRow = prevBuf[1:]
+					prevZeroCopy = false
+				}
+				line, zc, rerr := zr.readPNGLine(curBuf)
+				if rerr != nil {
 					surf.Release()
 					return nil, errPNGCorrupt
 				}
-				ft := curBuf[0]
+				ft := line[0]
 				if ft > 4 {
 					surf.Release()
 					return nil, errPNGCorrupt
 				}
-				curRow := curBuf[1:]
-				if py == 0 {
-					UnfilterPNGRow(ft, curRow, nil, bpp)
-				} else {
-					UnfilterPNGRow(ft, curRow, prevBuf[1:], bpp)
+				curRow := line[1:]
+				if ft != 0 {
+					if py == 0 {
+						UnfilterPNGRow(ft, curRow, nil, bpp)
+					} else {
+						UnfilterPNGRow(ft, curRow, prevRow, bpp)
+					}
 				}
 				dy := startY + py*stepY
 				dstRow := surf.Data[dy*surf.Stride:]
@@ -399,13 +428,18 @@ func decodePNGToSurfaceInternal(ctx context.Context, data []byte, pooled bool) (
 						opaque = false
 					}
 				}
-				curBuf, prevBuf = prevBuf, curBuf
+				if zc {
+					prevRow = curRow
+					prevZeroCopy = true
+				} else {
+					prevRow = curBuf[1:]
+					prevZeroCopy = false
+					curBuf, prevBuf = prevBuf, curBuf
+				}
 			}
 		}
 	}
-	var drain [1]byte
-	n, derr := zr.Read(drain[:])
-	if n != 0 || (derr != nil && derr != io.EOF) {
+	if ferr := zr.finishPNG(); ferr != nil {
 		surf.Release()
 		return nil, errPNGCorrupt
 	}
@@ -467,11 +501,14 @@ func decodePNGToNRGBAInternal(ctx context.Context, data []byte, pooled bool) (*N
 	opaque := true
 	if hdr.interlace == 0 {
 		rowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
-		rb := acquirePNGDecRowBuf((rowBytes + 1) * 2)
+		lineLen := rowBytes + 1
+		rb := acquirePNGDecRowBuf(lineLen * 2)
 		defer releasePNGDecRowBuf(rb)
 		buf := rb.buf
-		curBuf := buf[:rowBytes+1]
-		prevBuf := buf[rowBytes+1:]
+		curBuf := buf[:lineLen]
+		prevBuf := buf[lineLen:]
+		var prevRow []byte
+		prevZeroCopy := false
 		for y := range hdr.height {
 			if y&31 == 0 {
 				if cerr := ctx.Err(); cerr != nil {
@@ -479,20 +516,28 @@ func decodePNGToNRGBAInternal(ctx context.Context, data []byte, pooled bool) (*N
 					return nil, cerr
 				}
 			}
-			if _, rerr := io.ReadFull(zr, curBuf); rerr != nil {
+			if prevZeroCopy && zr.fr.outWrite-zr.fr.outRead < lineLen {
+				copy(prevBuf[1:], prevRow)
+				prevRow = prevBuf[1:]
+				prevZeroCopy = false
+			}
+			line, zc, rerr := zr.readPNGLine(curBuf)
+			if rerr != nil {
 				out.Release()
 				return nil, errPNGCorrupt
 			}
-			ft := curBuf[0]
+			ft := line[0]
 			if ft > 4 {
 				out.Release()
 				return nil, errPNGCorrupt
 			}
-			curRow := curBuf[1:]
-			if y == 0 {
-				UnfilterPNGRow(ft, curRow, nil, bpp)
-			} else {
-				UnfilterPNGRow(ft, curRow, prevBuf[1:], bpp)
+			curRow := line[1:]
+			if ft != 0 {
+				if y == 0 {
+					UnfilterPNGRow(ft, curRow, nil, bpp)
+				} else {
+					UnfilterPNGRow(ft, curRow, prevRow, bpp)
+				}
 			}
 			dstRow := out.Data[y*out.Stride:]
 			rowOpaque, derr := decodePNGScanlineToNRGBA8(dstRow, curRow, hdr.width, 0, 1, &hdr, &palNRGBA, palOpaque)
@@ -503,7 +548,14 @@ func decodePNGToNRGBAInternal(ctx context.Context, data []byte, pooled bool) (*N
 			if !rowOpaque {
 				opaque = false
 			}
-			curBuf, prevBuf = prevBuf, curBuf
+			if zc {
+				prevRow = curRow
+				prevZeroCopy = true
+			} else {
+				prevRow = curBuf[1:]
+				prevZeroCopy = false
+				curBuf, prevBuf = prevBuf, curBuf
+			}
 		}
 	} else {
 		maxRowBytes := pngScanlineBytes(hdr.width, hdr.colorType, hdr.bitDepth)
@@ -517,8 +569,11 @@ func decodePNGToNRGBAInternal(ctx context.Context, data []byte, pooled bool) (*N
 				continue
 			}
 			rowBytes := pngScanlineBytes(pw, hdr.colorType, hdr.bitDepth)
-			curBuf := buf[:rowBytes+1]
-			prevBuf := buf[maxRowBytes+1 : maxRowBytes+1+rowBytes+1]
+			lineLen := rowBytes + 1
+			curBuf := buf[:lineLen]
+			prevBuf := buf[maxRowBytes+1 : maxRowBytes+1+lineLen]
+			var prevRow []byte
+			prevZeroCopy := false
 			stepX := pngAdam7StepX[pass]
 			startX := pngAdam7StartX[pass]
 			stepY := pngAdam7StepY[pass]
@@ -530,20 +585,28 @@ func decodePNGToNRGBAInternal(ctx context.Context, data []byte, pooled bool) (*N
 						return nil, cerr
 					}
 				}
-				if _, rerr := io.ReadFull(zr, curBuf); rerr != nil {
+				if prevZeroCopy && zr.fr.outWrite-zr.fr.outRead < lineLen {
+					copy(prevBuf[1:], prevRow)
+					prevRow = prevBuf[1:]
+					prevZeroCopy = false
+				}
+				line, zc, rerr := zr.readPNGLine(curBuf)
+				if rerr != nil {
 					out.Release()
 					return nil, errPNGCorrupt
 				}
-				ft := curBuf[0]
+				ft := line[0]
 				if ft > 4 {
 					out.Release()
 					return nil, errPNGCorrupt
 				}
-				curRow := curBuf[1:]
-				if py == 0 {
-					UnfilterPNGRow(ft, curRow, nil, bpp)
-				} else {
-					UnfilterPNGRow(ft, curRow, prevBuf[1:], bpp)
+				curRow := line[1:]
+				if ft != 0 {
+					if py == 0 {
+						UnfilterPNGRow(ft, curRow, nil, bpp)
+					} else {
+						UnfilterPNGRow(ft, curRow, prevRow, bpp)
+					}
 				}
 				dy := startY + py*stepY
 				dstRow := out.Data[dy*out.Stride:]
@@ -555,13 +618,18 @@ func decodePNGToNRGBAInternal(ctx context.Context, data []byte, pooled bool) (*N
 				if !rowOpaque {
 					opaque = false
 				}
-				curBuf, prevBuf = prevBuf, curBuf
+				if zc {
+					prevRow = curRow
+					prevZeroCopy = true
+				} else {
+					prevRow = curBuf[1:]
+					prevZeroCopy = false
+					curBuf, prevBuf = prevBuf, curBuf
+				}
 			}
 		}
 	}
-	var drain [1]byte
-	n, derr := zr.Read(drain[:])
-	if n != 0 || (derr != nil && derr != io.EOF) {
+	if ferr := zr.finishPNG(); ferr != nil {
 		out.Release()
 		return nil, errPNGCorrupt
 	}
@@ -984,6 +1052,10 @@ func decodePNGScanlineToRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr *
 		allOpaque := true
 		switch bd {
 		case 8:
+			if !hdr.hasTRNS && stepX == 1 {
+				simdUnpackGray8ToRGBA8(dstRow[do:], srcRow, w)
+				return true, nil
+			}
 			for x := range w {
 				v := srcRow[x]
 				if hdr.hasTRNS && uint16(v) == hdr.trnsGray {
@@ -1221,6 +1293,10 @@ func decodePNGScanlineToNRGBA8(dstRow, srcRow []byte, w, startX, stepX int, hdr 
 		allOpaque := true
 		switch bd {
 		case 8:
+			if !hdr.hasTRNS && stepX == 1 {
+				simdUnpackGray8ToRGBA8(dstRow[do:], srcRow, w)
+				return true, nil
+			}
 			for x := range w {
 				v := srcRow[x]
 				a := uint32(0xFF000000)

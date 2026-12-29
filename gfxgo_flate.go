@@ -36,29 +36,34 @@ type sliceAppendWriter struct {
 	buf []byte
 }
 
-// FlateWriter 实现严格遵循RFC 1951的零依赖高速无损DEFLATE流式压缩器，采用15-bit绝对偏移哈希表/32K 4路桶、15-bit绝对偏移3B表、高熵大块上限与无分支64-bit位流刷写
+// FlateWriter 实现严格遵循RFC 1951的零依赖高速无损DEFLATE流式压缩器，采用16-bit窗口内偏移紧凑哈希、PNG行步距零哈希预探测与无分支64-bit位流刷写
 type FlateWriter struct {
-	level       int
-	bw          pngFlateBitWriter
-	win         [pngFlateWinBufSize]byte
-	pos         int
-	filled      int
-	blockStart  int
-	pendingLit  int
-	winBase     uint32
-	minValidAbs uint32
-	head        [pngFlateBucketSlots]uint32
-	head3       [pngFlateHash3Size]uint32
-	prev        [pngFlateWindowSize]uint16
-	seqs        []pngFlateLZSeq
-	lits        []byte
-	litFreq     [286]uint32
-	distFreq    [30]uint32
-	miss        uint32
-	canStore    bool
-	usedStored  bool
-	closed      bool
-	huff        pngFlateHuffScratch
+	level          int
+	bw             pngFlateBitWriter
+	win            [pngFlateWinBufSize]byte
+	pos            int
+	filled         int
+	blockStart     int
+	pendingLit     int
+	minCand        int
+	rowStride      int
+	lastDist       int
+	hashUsed       int
+	hashStaleShift int
+	winBase        uint32
+	miss           uint32
+	head3          *[pngFlateHash3Size]uint16
+	prev           *[pngFlateWindowSize]uint16
+	seqs           []pngFlateLZSeq
+	lits           []byte
+	head           [pngFlateBucketSlots]uint16
+	litFreq        [286]uint32
+	distFreq       [30]uint32
+	head3Used      bool
+	canStore       bool
+	usedStored     bool
+	closed         bool
+	huff           pngFlateHuffScratch
 }
 
 // ZlibWriter 实现严格遵循RFC 1950的高速无损zlib流式压缩器，内置SIMD加速Adler-32校验与FlateWriter核心
@@ -104,10 +109,10 @@ func ReleaseFlateWriter(fw *FlateWriter) {
 	if fw == nil {
 		return
 	}
-	if cap(fw.seqs) > 40960 {
+	if cap(fw.seqs) > 32768 {
 		fw.seqs = make([]pngFlateLZSeq, 0, pngFlateInitSeqCap)
 	}
-	if cap(fw.lits) > 131072 {
+	if cap(fw.lits) > 98304 {
 		fw.lits = make([]byte, 0, pngFlateInitLitCap)
 	} else {
 		fw.lits = fw.lits[:0]

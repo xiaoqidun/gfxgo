@@ -41,6 +41,24 @@ DATA simdShufRGBAtoRGB<>+16(SB)/8, $0x0908060504020100
 DATA simdShufRGBAtoRGB<>+24(SB)/8, $0x808080800e0d0c0a
 GLOBL simdShufRGBAtoRGB<>(SB), RODATA|NOPTR, $32
 
+DATA simdShufRGBAtoGray<>+0(SB)/8, $0x808080800c080400
+DATA simdShufRGBAtoGray<>+8(SB)/8, $0x8080808080808080
+DATA simdShufRGBAtoGray<>+16(SB)/8, $0x808080800c080400
+DATA simdShufRGBAtoGray<>+24(SB)/8, $0x8080808080808080
+GLOBL simdShufRGBAtoGray<>(SB), RODATA|NOPTR, $32
+
+DATA simdShufGrayToRGBA<>+0(SB)/8, $0x8004040480000000
+DATA simdShufGrayToRGBA<>+8(SB)/8, $0x800c0c0c80080808
+DATA simdShufGrayToRGBA<>+16(SB)/8, $0x8004040480000000
+DATA simdShufGrayToRGBA<>+24(SB)/8, $0x800c0c0c80080808
+GLOBL simdShufGrayToRGBA<>(SB), RODATA|NOPTR, $32
+
+DATA simdAlphaFF32<>+0(SB)/8, $0xff000000ff000000
+DATA simdAlphaFF32<>+8(SB)/8, $0xff000000ff000000
+DATA simdAlphaFF32<>+16(SB)/8, $0xff000000ff000000
+DATA simdAlphaFF32<>+24(SB)/8, $0xff000000ff000000
+GLOBL simdAlphaFF32<>(SB), RODATA|NOPTR, $32
+
 DATA simdShufRGB24toRGBA<>+0(SB)/8, $0x8005040380020100
 DATA simdShufRGB24toRGBA<>+8(SB)/8, $0x800b0a0980080706
 GLOBL simdShufRGB24toRGBA<>(SB), RODATA|NOPTR, $16
@@ -57,9 +75,26 @@ DATA simd255W<>+16(SB)/8, $0x00ff00ff00ff00ff
 DATA simd255W<>+24(SB)/8, $0x00ff00ff00ff00ff
 GLOBL simd255W<>(SB), RODATA|NOPTR, $32
 
+DATA simdDiv255MulW<>+0(SB)/8, $0x8080808080808080
+DATA simdDiv255MulW<>+8(SB)/8, $0x8080808080808080
+DATA simdDiv255MulW<>+16(SB)/8, $0x8080808080808080
+DATA simdDiv255MulW<>+24(SB)/8, $0x8080808080808080
+GLOBL simdDiv255MulW<>(SB), RODATA|NOPTR, $32
+
+DATA simdFloorDiv255MulW<>+0(SB)/8, $0x8081808180818081
+DATA simdFloorDiv255MulW<>+8(SB)/8, $0x8081808180818081
+DATA simdFloorDiv255MulW<>+16(SB)/8, $0x8081808180818081
+DATA simdFloorDiv255MulW<>+24(SB)/8, $0x8081808180818081
+GLOBL simdFloorDiv255MulW<>(SB), RODATA|NOPTR, $32
+
+DATA simdTwoD<>+0(SB)/4, $2
+GLOBL simdTwoD<>(SB), RODATA|NOPTR, $4
+
 DATA simdAlphaExpandMask<>+0(SB)/8, $0x0101010100000000
 DATA simdAlphaExpandMask<>+8(SB)/8, $0x0303030302020202
-GLOBL simdAlphaExpandMask<>(SB), RODATA|NOPTR, $16
+DATA simdAlphaExpandMask<>+16(SB)/8, $0x0101010100000000
+DATA simdAlphaExpandMask<>+24(SB)/8, $0x0303030302020202
+GLOBL simdAlphaExpandMask<>(SB), RODATA|NOPTR, $32
 
 DATA simdBroadcastAlpha16<>+0(SB)/8, $0x0706070607060706
 DATA simdBroadcastAlpha16<>+8(SB)/8, $0x0f0e0f0e0f0e0f0e
@@ -604,14 +639,15 @@ TEXT ·adler32AVX2(SB), NOSPLIT, $0-28
 	VPXOR Y15, Y15, Y15
 	VMOVDQU simdAdlerWeights<>(SB), Y14
 	VMOVDQU simdOnes16<>(SB), Y13
-	MOVL $65521, R11
+	MOVQ $65521, R11
+	MOVQ $0x80078071, R12
 outer_loop:
 	CMPQ CX, $32
 	JL done
 	MOVQ CX, R10
-	CMPQ R10, $2048
+	CMPQ R10, $5536
 	JLE blk_ok
-	MOVQ $2048, R10
+	MOVQ $5536, R10
 blk_ok:
 	ANDQ $-32, R10
 	SUBQ R10, CX
@@ -654,13 +690,15 @@ inner_loop:
 	VMOVD X5, AX
 	ADDQ AX, R9
 	MOVQ R8, AX
-	XORQ DX, DX
-	DIVQ R11
-	MOVQ DX, R8
+	IMULQ R12, AX
+	SHRQ $47, AX
+	IMULQ R11, AX
+	SUBQ AX, R8
 	MOVQ R9, AX
-	XORQ DX, DX
-	DIVQ R11
-	MOVQ DX, R9
+	IMULQ R12, AX
+	SHRQ $47, AX
+	IMULQ R11, AX
+	SUBQ AX, R9
 	JMP outer_loop
 done:
 	VZEROUPPER
@@ -693,22 +731,167 @@ pack_done:
 	VZEROUPPER
 	RET
 
+TEXT ·packRGBAtoGray8AVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ count+16(FP), CX
+	VMOVDQU simdShufRGBAtoGray<>(SB), Y14
+pack_gray_loop:
+	CMPQ CX, $16
+	JL pack_gray_done
+	VMOVDQU 0(SI), Y0
+	VMOVDQU 32(SI), Y1
+	VPSHUFB Y14, Y0, Y0
+	VPSHUFB Y14, Y1, Y1
+	VEXTRACTI128 $1, Y0, X2
+	VPUNPCKLDQ X2, X0, X0
+	VEXTRACTI128 $1, Y1, X3
+	VPUNPCKLDQ X3, X1, X1
+	VPUNPCKLQDQ X1, X0, X0
+	VMOVDQU X0, 0(DI)
+	ADDQ $64, SI
+	ADDQ $16, DI
+	SUBQ $16, CX
+	JNZ pack_gray_loop
+pack_gray_done:
+	VZEROUPPER
+	RET
+
+TEXT ·unpackGray8ToRGBA8AVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ count+16(FP), CX
+	VMOVDQU simdShufGrayToRGBA<>(SB), Y14
+	VMOVDQU simdAlphaFF32<>(SB), Y15
+unpack_gray_loop16:
+	CMPQ CX, $16
+	JL unpack_gray_loop8
+	VMOVQ 0(SI), X0
+	VMOVQ 8(SI), X1
+	VPMOVZXBD X0, Y0
+	VPMOVZXBD X1, Y1
+	VPSHUFB Y14, Y0, Y0
+	VPSHUFB Y14, Y1, Y1
+	VPOR Y15, Y0, Y0
+	VPOR Y15, Y1, Y1
+	VMOVDQU Y0, 0(DI)
+	VMOVDQU Y1, 32(DI)
+	ADDQ $16, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+	JMP unpack_gray_loop16
+unpack_gray_loop8:
+	CMPQ CX, $8
+	JL unpack_gray_done
+	VMOVQ 0(SI), X0
+	VPMOVZXBD X0, Y0
+	VPSHUFB Y14, Y0, Y0
+	VPOR Y15, Y0, Y0
+	VMOVDQU Y0, 0(DI)
+unpack_gray_done:
+	VZEROUPPER
+	RET
+
+TEXT ·flateSlideHashAVX2(SB), NOSPLIT, $0-20
+	MOVQ tbl+0(FP), DI
+	MOVQ n+8(FP), CX
+	MOVL shift+16(FP), AX
+	VMOVD AX, X15
+	VPBROADCASTW X15, Y15
+slide_loop64:
+	CMPQ CX, $64
+	JL slide_loop32
+	VMOVDQU 0(DI), Y0
+	VMOVDQU 32(DI), Y1
+	VMOVDQU 64(DI), Y2
+	VMOVDQU 96(DI), Y3
+	VPSUBUSW Y15, Y0, Y0
+	VPSUBUSW Y15, Y1, Y1
+	VPSUBUSW Y15, Y2, Y2
+	VPSUBUSW Y15, Y3, Y3
+	VMOVDQU Y0, 0(DI)
+	VMOVDQU Y1, 32(DI)
+	VMOVDQU Y2, 64(DI)
+	VMOVDQU Y3, 96(DI)
+	ADDQ $128, DI
+	SUBQ $64, CX
+	JMP slide_loop64
+slide_loop32:
+	CMPQ CX, $32
+	JL slide_done
+	VMOVDQU 0(DI), Y0
+	VMOVDQU 32(DI), Y1
+	VPSUBUSW Y15, Y0, Y0
+	VPSUBUSW Y15, Y1, Y1
+	VMOVDQU Y0, 0(DI)
+	VMOVDQU Y1, 32(DI)
+	ADDQ $64, DI
+	SUBQ $32, CX
+	JNZ slide_loop32
+slide_done:
+	VZEROUPPER
+	RET
+
 TEXT ·pngRowNoneSADAVX2(SB), NOSPLIT, $0-28
 	MOVQ cur+0(FP), SI
 	MOVQ n+8(FP), CX
 	MOVL limit+16(FP), R9
 	XORL R8, R8
 	VPXOR Y15, Y15, Y15
-none_loop64:
+	CMPL R9, $-1
+	JNE none_pruned_outer
+	VPXOR Y0, Y0, Y0
+none_fast64:
 	CMPQ CX, $64
-	JL none_tail32
+	JL none_fast32
 	VMOVDQU 0(SI), Y1
 	VMOVDQU 32(SI), Y2
 	VPABSB Y1, Y1
 	VPABSB Y2, Y2
 	VPSADBW Y15, Y1, Y1
 	VPSADBW Y15, Y2, Y2
-	VPADDD Y2, Y1, Y0
+	VPADDD Y1, Y0, Y0
+	VPADDD Y2, Y0, Y0
+	ADDQ $64, SI
+	SUBQ $64, CX
+	JMP none_fast64
+none_fast32:
+	CMPQ CX, $32
+	JL none_fast_reduce
+	VMOVDQU 0(SI), Y1
+	VPABSB Y1, Y1
+	VPSADBW Y15, Y1, Y1
+	VPADDD Y1, Y0, Y0
+none_fast_reduce:
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSHUFD $0x4E, X0, X1
+	VPADDD X1, X0, X0
+	VMOVD X0, R8
+	JMP none_done
+none_pruned_outer:
+	CMPQ CX, $64
+	JL none_tail32
+	MOVQ CX, R10
+	CMPQ R10, $256
+	JLE none_blk_ok
+	MOVQ $256, R10
+none_blk_ok:
+	ANDQ $-64, R10
+	SUBQ R10, CX
+	VPXOR Y0, Y0, Y0
+none_pruned_inner:
+	VMOVDQU 0(SI), Y1
+	VMOVDQU 32(SI), Y2
+	VPABSB Y1, Y1
+	VPABSB Y2, Y2
+	VPSADBW Y15, Y1, Y1
+	VPSADBW Y15, Y2, Y2
+	VPADDD Y1, Y0, Y0
+	VPADDD Y2, Y0, Y0
+	ADDQ $64, SI
+	SUBQ $64, R10
+	JNZ none_pruned_inner
 	VEXTRACTI128 $1, Y0, X1
 	VPADDD X1, X0, X0
 	VPSHUFD $0x4E, X0, X1
@@ -717,9 +900,7 @@ none_loop64:
 	ADDL AX, R8
 	CMPL R8, R9
 	JAE none_done
-	ADDQ $64, SI
-	SUBQ $64, CX
-	JMP none_loop64
+	JMP none_pruned_outer
 none_tail32:
 	CMPQ CX, $32
 	JL none_done
@@ -745,9 +926,12 @@ TEXT ·pngFilterSubUpSADAVX2(SB), NOSPLIT, $0-44
 	MOVL limit+32(FP), R9
 	XORL R8, R8
 	VPXOR Y15, Y15, Y15
-subup_loop64:
+	CMPL R9, $-1
+	JNE subup_pruned_outer
+	VPXOR Y0, Y0, Y0
+subup_fast64:
 	CMPQ CX, $64
-	JL subup_tail32
+	JL subup_fast32
 	VMOVDQU 0(SI), Y1
 	VPSUBB 0(DX), Y1, Y1
 	VMOVDQU Y1, 0(DI)
@@ -758,7 +942,58 @@ subup_loop64:
 	VMOVDQU Y3, 32(DI)
 	VPABSB Y3, Y4
 	VPSADBW Y15, Y4, Y4
-	VPADDD Y4, Y2, Y0
+	VPADDD Y2, Y0, Y0
+	VPADDD Y4, Y0, Y0
+	ADDQ $64, SI
+	ADDQ $64, DX
+	ADDQ $64, DI
+	SUBQ $64, CX
+	JMP subup_fast64
+subup_fast32:
+	CMPQ CX, $32
+	JL subup_fast_reduce
+	VMOVDQU 0(SI), Y1
+	VPSUBB 0(DX), Y1, Y1
+	VMOVDQU Y1, 0(DI)
+	VPABSB Y1, Y2
+	VPSADBW Y15, Y2, Y2
+	VPADDD Y2, Y0, Y0
+subup_fast_reduce:
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSHUFD $0x4E, X0, X1
+	VPADDD X1, X0, X0
+	VMOVD X0, R8
+	JMP subup_done
+subup_pruned_outer:
+	CMPQ CX, $64
+	JL subup_tail32
+	MOVQ CX, R10
+	CMPQ R10, $256
+	JLE subup_blk_ok
+	MOVQ $256, R10
+subup_blk_ok:
+	ANDQ $-64, R10
+	SUBQ R10, CX
+	VPXOR Y0, Y0, Y0
+subup_pruned_inner:
+	VMOVDQU 0(SI), Y1
+	VPSUBB 0(DX), Y1, Y1
+	VMOVDQU Y1, 0(DI)
+	VPABSB Y1, Y2
+	VPSADBW Y15, Y2, Y2
+	VMOVDQU 32(SI), Y3
+	VPSUBB 32(DX), Y3, Y3
+	VMOVDQU Y3, 32(DI)
+	VPABSB Y3, Y4
+	VPSADBW Y15, Y4, Y4
+	VPADDD Y2, Y0, Y0
+	VPADDD Y4, Y0, Y0
+	ADDQ $64, SI
+	ADDQ $64, DX
+	ADDQ $64, DI
+	SUBQ $64, R10
+	JNZ subup_pruned_inner
 	VEXTRACTI128 $1, Y0, X1
 	VPADDD X1, X0, X0
 	VPSHUFD $0x4E, X0, X1
@@ -767,11 +1002,7 @@ subup_loop64:
 	ADDL AX, R8
 	CMPL R8, R9
 	JAE subup_done
-	ADDQ $64, SI
-	ADDQ $64, DX
-	ADDQ $64, DI
-	SUBQ $64, CX
-	JMP subup_loop64
+	JMP subup_pruned_outer
 subup_tail32:
 	CMPQ CX, $32
 	JL subup_done
@@ -801,9 +1032,12 @@ TEXT ·pngFilterAvgSADAVX2(SB), NOSPLIT, $0-52
 	XORL R8, R8
 	VPXOR Y15, Y15, Y15
 	VMOVDQU simdOnes8<>(SB), Y14
-avg_loop64:
+	CMPL R9, $-1
+	JNE avg_pruned_outer
+	VPXOR Y0, Y0, Y0
+avg_fast64:
 	CMPQ CX, $64
-	JL avg_tail32
+	JL avg_fast32
 	VMOVDQU 0(DX), Y1
 	VMOVDQU 0(R11), Y2
 	VPAVGB Y2, Y1, Y3
@@ -814,7 +1048,8 @@ avg_loop64:
 	VPSUBB Y3, Y1, Y1
 	VMOVDQU Y1, 0(DI)
 	VPABSB Y1, Y2
-	VPSADBW Y15, Y2, Y0
+	VPSADBW Y15, Y2, Y2
+	VPADDD Y2, Y0, Y0
 	VMOVDQU 32(DX), Y1
 	VMOVDQU 32(R11), Y2
 	VPAVGB Y2, Y1, Y3
@@ -827,6 +1062,76 @@ avg_loop64:
 	VPABSB Y1, Y2
 	VPSADBW Y15, Y2, Y2
 	VPADDD Y2, Y0, Y0
+	ADDQ $64, SI
+	ADDQ $64, DX
+	ADDQ $64, R11
+	ADDQ $64, DI
+	SUBQ $64, CX
+	JMP avg_fast64
+avg_fast32:
+	CMPQ CX, $32
+	JL avg_fast_reduce
+	VMOVDQU 0(DX), Y1
+	VMOVDQU 0(R11), Y2
+	VPAVGB Y2, Y1, Y3
+	VPXOR Y2, Y1, Y4
+	VPAND Y14, Y4, Y4
+	VPSUBB Y4, Y3, Y3
+	VMOVDQU 0(SI), Y1
+	VPSUBB Y3, Y1, Y1
+	VMOVDQU Y1, 0(DI)
+	VPABSB Y1, Y2
+	VPSADBW Y15, Y2, Y2
+	VPADDD Y2, Y0, Y0
+avg_fast_reduce:
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSHUFD $0x4E, X0, X1
+	VPADDD X1, X0, X0
+	VMOVD X0, R8
+	JMP avg_done
+avg_pruned_outer:
+	CMPQ CX, $64
+	JL avg_tail32
+	MOVQ CX, R10
+	CMPQ R10, $256
+	JLE avg_blk_ok
+	MOVQ $256, R10
+avg_blk_ok:
+	ANDQ $-64, R10
+	SUBQ R10, CX
+	VPXOR Y0, Y0, Y0
+avg_pruned_inner:
+	VMOVDQU 0(DX), Y1
+	VMOVDQU 0(R11), Y2
+	VPAVGB Y2, Y1, Y3
+	VPXOR Y2, Y1, Y4
+	VPAND Y14, Y4, Y4
+	VPSUBB Y4, Y3, Y3
+	VMOVDQU 0(SI), Y1
+	VPSUBB Y3, Y1, Y1
+	VMOVDQU Y1, 0(DI)
+	VPABSB Y1, Y2
+	VPSADBW Y15, Y2, Y2
+	VPADDD Y2, Y0, Y0
+	VMOVDQU 32(DX), Y1
+	VMOVDQU 32(R11), Y2
+	VPAVGB Y2, Y1, Y3
+	VPXOR Y2, Y1, Y4
+	VPAND Y14, Y4, Y4
+	VPSUBB Y4, Y3, Y3
+	VMOVDQU 32(SI), Y1
+	VPSUBB Y3, Y1, Y1
+	VMOVDQU Y1, 32(DI)
+	VPABSB Y1, Y2
+	VPSADBW Y15, Y2, Y2
+	VPADDD Y2, Y0, Y0
+	ADDQ $64, SI
+	ADDQ $64, DX
+	ADDQ $64, R11
+	ADDQ $64, DI
+	SUBQ $64, R10
+	JNZ avg_pruned_inner
 	VEXTRACTI128 $1, Y0, X1
 	VPADDD X1, X0, X0
 	VPSHUFD $0x4E, X0, X1
@@ -835,12 +1140,7 @@ avg_loop64:
 	ADDL AX, R8
 	CMPL R8, R9
 	JAE avg_done
-	ADDQ $64, SI
-	ADDQ $64, DX
-	ADDQ $64, R11
-	ADDQ $64, DI
-	SUBQ $64, CX
-	JMP avg_loop64
+	JMP avg_pruned_outer
 avg_tail32:
 	CMPQ CX, $32
 	JL avg_done
@@ -876,13 +1176,73 @@ TEXT ·pngFilterPaethSADAVX2(SB), NOSPLIT, $0-60
 	MOVL limit+48(FP), R9
 	XORL R8, R8
 	VPXOR Y15, Y15, Y15
+	CMPL R9, $-1
+	JNE paeth_outer32
+	VPXOR Y0, Y0, Y0
+	XORQ BX, BX
+	MOVQ CX, R10
+	ANDQ $-32, R10
+	JZ paeth_fast_tail16
+paeth_fast32:
+	VPMOVZXBW 0(DX)(BX*1), Y1
+	VPMOVZXBW 0(R11)(BX*1), Y2
+	VPMOVZXBW 0(R12)(BX*1), Y3
+	VPSUBW Y3, Y2, Y4
+	VPSUBW Y3, Y1, Y5
+	VPADDW Y5, Y4, Y6
+	VPABSW Y4, Y4
+	VPABSW Y5, Y5
+	VPABSW Y6, Y6
+	VPMINSW Y6, Y5, Y7
+	VPCMPGTW Y7, Y4, Y8
+	VPCMPGTW Y6, Y5, Y9
+	VPBLENDVB Y9, Y3, Y2, Y10
+	VPBLENDVB Y8, Y10, Y1, Y11
+	VPMOVZXBW 16(DX)(BX*1), Y1
+	VPMOVZXBW 16(R11)(BX*1), Y2
+	VPMOVZXBW 16(R12)(BX*1), Y3
+	VPSUBW Y3, Y2, Y4
+	VPSUBW Y3, Y1, Y5
+	VPADDW Y5, Y4, Y6
+	VPABSW Y4, Y4
+	VPABSW Y5, Y5
+	VPABSW Y6, Y6
+	VPMINSW Y6, Y5, Y7
+	VPCMPGTW Y7, Y4, Y8
+	VPCMPGTW Y6, Y5, Y9
+	VPBLENDVB Y9, Y3, Y2, Y10
+	VPBLENDVB Y8, Y10, Y1, Y12
+	VPACKUSWB Y12, Y11, Y11
+	VPERMQ $0xD8, Y11, Y11
+	VMOVDQU 0(SI)(BX*1), Y1
+	VPSUBB Y11, Y1, Y1
+	VMOVDQU Y1, 0(DI)(BX*1)
+	VPABSB Y1, Y2
+	VPSADBW Y15, Y2, Y2
+	VPADDD Y2, Y0, Y0
+	ADDQ $32, BX
+	CMPQ BX, R10
+	JL paeth_fast32
+	ADDQ R10, SI
+	ADDQ R10, DX
+	ADDQ R10, R11
+	ADDQ R10, R12
+	ADDQ R10, DI
+	SUBQ R10, CX
+paeth_fast_tail16:
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSHUFD $0x4E, X0, X1
+	VPADDD X1, X0, X0
+	VMOVD X0, R8
+	JMP paeth_tail16
 paeth_outer32:
 	CMPQ CX, $32
 	JL paeth_tail16
 	MOVQ CX, R10
-	CMPQ R10, $128
+	CMPQ R10, $256
 	JLE paeth_blk32
-	MOVQ $128, R10
+	MOVQ $256, R10
 paeth_blk32:
 	ANDQ $-32, R10
 	SUBQ R10, CX
@@ -1048,15 +1408,17 @@ TEXT ·blitGlyphRectSolidAVX2(SB), NOSPLIT, $0-60
 	MOVL srcRGBA+32(FP), AX
 	MOVQ w+40(FP), R12
 	MOVQ h+48(FP), R13
-	MOVL dstOpaque+56(FP), R14
+	MOVL dstOpaque+56(FP), BX
 	VMOVDQU simd128W<>(SB), Y14
 	VMOVDQU simd255W<>(SB), Y13
-	VMOVDQU simdAlphaExpandMask<>(SB), X12
+	VMOVDQU simdDiv255MulW<>(SB), Y15
+	VMOVDQU simdAlphaExpandMask<>(SB), Y12
+	VMOVDQU simdAllFF<>(SB), Y11
 	VMOVD AX, X10
 	VPBROADCASTD X10, Y10
 	CMPL AX, $0xff000000
 	JNE rect_color_setup
-	TESTL R14, R14
+	TESTL BX, BX
 	JZ rect_color_setup
 rect_black_row:
 	MOVQ DI, R10
@@ -1069,8 +1431,21 @@ rect_black_loop8:
 	TESTQ DX, DX
 	JZ rect_black_skip8
 	CMPQ DX, $-1
-	JNE rect_black_blend8
+	JNE rect_black_chk8
 	VMOVDQU Y10, 0(R10)
+	JMP rect_black_skip8
+rect_black_chk8:
+	VMOVDQU 0(R10), Y6
+	VPXOR Y11, Y6, Y7
+	VPTEST Y7, Y7
+	JNZ rect_black_blend8
+	VMOVD 0(R11), X2
+	VMOVD 4(R11), X3
+	VINSERTI128 $1, X3, Y2, Y2
+	VPSHUFB Y12, Y2, Y2
+	VPSUBB Y2, Y11, Y2
+	VPOR Y10, Y2, Y2
+	VMOVDQU Y2, 0(R10)
 	JMP rect_black_skip8
 rect_black_blend8:
 	VMOVD 0(R11), X2
@@ -1081,18 +1456,17 @@ rect_black_blend8:
 	VPMOVZXBW X3, Y3
 	VPSUBW Y2, Y13, Y4
 	VPSUBW Y3, Y13, Y5
-	VPMOVZXBW 0(R10), Y6
-	VPMOVZXBW 16(R10), Y7
+	VEXTRACTI128 $1, Y6, X7
+	VPMOVZXBW X6, Y6
+	VPMOVZXBW X7, Y7
 	VPMULLW Y4, Y6, Y6
 	VPMULLW Y5, Y7, Y7
 	VPADDW Y14, Y6, Y6
 	VPADDW Y14, Y7, Y7
-	VPSRLW $8, Y6, Y8
-	VPSRLW $8, Y7, Y9
-	VPADDW Y8, Y6, Y6
-	VPADDW Y9, Y7, Y7
-	VPSRLW $8, Y6, Y6
-	VPSRLW $8, Y7, Y7
+	VPMULHUW Y15, Y6, Y6
+	VPMULHUW Y15, Y7, Y7
+	VPSRLW $7, Y6, Y6
+	VPSRLW $7, Y7, Y7
 	VPACKUSWB Y7, Y6, Y6
 	VPERMQ $0xD8, Y6, Y6
 	VPOR Y10, Y6, Y6
@@ -1110,20 +1484,30 @@ rect_black_tail4:
 	TESTL DX, DX
 	JZ rect_black_skip4
 	CMPL DX, $-1
-	JNE rect_black_blend4
+	JNE rect_black_chk4
 	VMOVDQU X10, 0(R10)
+	JMP rect_black_skip4
+rect_black_chk4:
+	VMOVDQU 0(R10), X6
+	VPXOR X11, X6, X7
+	VPTEST X7, X7
+	JNZ rect_black_blend4
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPSUBB X2, X11, X2
+	VPOR X10, X2, X2
+	VMOVDQU X2, 0(R10)
 	JMP rect_black_skip4
 rect_black_blend4:
 	VMOVD 0(R11), X2
 	VPSHUFB X12, X2, X2
 	VPMOVZXBW X2, Y2
 	VPSUBW Y2, Y13, Y4
-	VPMOVZXBW 0(R10), Y6
+	VPMOVZXBW X6, Y6
 	VPMULLW Y4, Y6, Y6
 	VPADDW Y14, Y6, Y6
-	VPSRLW $8, Y6, Y8
-	VPADDW Y8, Y6, Y6
-	VPSRLW $8, Y6, Y6
+	VPMULHUW Y15, Y6, Y6
+	VPSRLW $7, Y6, Y6
 	VPACKUSWB Y6, Y6, Y6
 	VPERMQ $0xD8, Y6, Y6
 	VPOR X10, X6, X6
@@ -1140,8 +1524,17 @@ rect_black_loop1:
 	TESTL DX, DX
 	JZ rect_black_skip1
 	CMPL DX, $255
-	JNE rect_black_blend1
+	JNE rect_black_chk1
 	MOVL AX, 0(R10)
+	JMP rect_black_skip1
+rect_black_chk1:
+	CMPL 0(R10), $-1
+	JNE rect_black_blend1
+	MOVL $255, R15
+	SUBL DX, R15
+	IMULL $0x010101, R15
+	ORL $0xff000000, R15
+	MOVL R15, 0(R10)
 	JMP rect_black_skip1
 rect_black_blend1:
 	VMOVD DX, X2
@@ -1152,9 +1545,8 @@ rect_black_blend1:
 	VPMOVZXBW X6, X6
 	VPMULLW X4, X6, X6
 	VPADDW X14, X6, X6
-	VPSRLW $8, X6, X8
-	VPADDW X8, X6, X6
-	VPSRLW $8, X6, X6
+	VPMULHUW X15, X6, X6
+	VPSRLW $7, X6, X6
 	VPACKUSWB X6, X6, X6
 	VPOR X10, X6, X6
 	VMOVD X6, 0(R10)
@@ -1172,6 +1564,197 @@ rect_black_next:
 	RET
 rect_color_setup:
 	VPMOVZXBW X10, Y1
+	TESTL BX, BX
+	JZ rect_color_row
+	VMOVDQU simdAlphaFF32<>(SB), Y0
+rect_copaq_row:
+	MOVQ DI, R10
+	MOVQ SI, R11
+	MOVQ R12, CX
+rect_copaq_loop8:
+	CMPQ CX, $8
+	JL rect_copaq_tail4
+	MOVQ 0(R11), DX
+	TESTQ DX, DX
+	JZ rect_copaq_skip8
+	CMPQ DX, $-1
+	JNE rect_copaq_chk8
+	VMOVDQU Y10, 0(R10)
+	JMP rect_copaq_skip8
+rect_copaq_chk8:
+	VMOVDQU 0(R10), Y6
+	VPXOR Y11, Y6, Y7
+	VPTEST Y7, Y7
+	JNZ rect_copaq_blend8
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VMOVD 4(R11), X3
+	VPSHUFB X12, X3, X3
+	VPMOVZXBW X3, Y3
+	VPSUBW Y2, Y13, Y4
+	VPSUBW Y3, Y13, Y5
+	VPMULLW Y1, Y2, Y2
+	VPMULLW Y1, Y3, Y3
+	VPADDW Y14, Y2, Y2
+	VPADDW Y14, Y3, Y3
+	VPMULHUW Y15, Y2, Y2
+	VPMULHUW Y15, Y3, Y3
+	VPSRLW $7, Y2, Y2
+	VPSRLW $7, Y3, Y3
+	VPADDW Y4, Y2, Y2
+	VPADDW Y5, Y3, Y3
+	VPACKUSWB Y3, Y2, Y2
+	VPERMQ $0xD8, Y2, Y2
+	VPOR Y0, Y2, Y2
+	VMOVDQU Y2, 0(R10)
+	JMP rect_copaq_skip8
+rect_copaq_blend8:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VMOVD 4(R11), X3
+	VPSHUFB X12, X3, X3
+	VPMOVZXBW X3, Y3
+	VPSUBW Y2, Y13, Y4
+	VPSUBW Y3, Y13, Y5
+	VEXTRACTI128 $1, Y6, X7
+	VPMOVZXBW X6, Y6
+	VPMOVZXBW X7, Y7
+	VPMULLW Y4, Y6, Y6
+	VPMULLW Y5, Y7, Y7
+	VPADDW Y14, Y6, Y6
+	VPADDW Y14, Y7, Y7
+	VPMULHUW Y15, Y6, Y6
+	VPMULHUW Y15, Y7, Y7
+	VPSRLW $7, Y6, Y6
+	VPSRLW $7, Y7, Y7
+	VPMULLW Y1, Y2, Y2
+	VPMULLW Y1, Y3, Y3
+	VPADDW Y14, Y2, Y2
+	VPADDW Y14, Y3, Y3
+	VPMULHUW Y15, Y2, Y2
+	VPMULHUW Y15, Y3, Y3
+	VPSRLW $7, Y2, Y2
+	VPSRLW $7, Y3, Y3
+	VPADDW Y2, Y6, Y6
+	VPADDW Y3, Y7, Y7
+	VPACKUSWB Y7, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VPOR Y0, Y6, Y6
+	VMOVDQU Y6, 0(R10)
+rect_copaq_skip8:
+	ADDQ $8, R11
+	ADDQ $32, R10
+	SUBQ $8, CX
+	JNZ rect_copaq_loop8
+	JMP rect_copaq_next
+rect_copaq_tail4:
+	CMPQ CX, $4
+	JL rect_copaq_tail1
+	MOVL 0(R11), DX
+	TESTL DX, DX
+	JZ rect_copaq_skip4
+	CMPL DX, $-1
+	JNE rect_copaq_chk4
+	VMOVDQU X10, 0(R10)
+	JMP rect_copaq_skip4
+rect_copaq_chk4:
+	VMOVDQU 0(R10), X6
+	VPXOR X11, X6, X7
+	VPTEST X7, X7
+	JNZ rect_copaq_blend4
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VPSUBW Y2, Y13, Y4
+	VPMULLW Y1, Y2, Y2
+	VPADDW Y14, Y2, Y2
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y2, Y2
+	VPADDW Y4, Y2, Y2
+	VPACKUSWB Y2, Y2, Y2
+	VPERMQ $0xD8, Y2, Y2
+	VPOR X0, X2, X2
+	VMOVDQU X2, 0(R10)
+	JMP rect_copaq_skip4
+rect_copaq_blend4:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VPSUBW Y2, Y13, Y4
+	VPMOVZXBW X6, Y6
+	VPMULLW Y4, Y6, Y6
+	VPADDW Y14, Y6, Y6
+	VPMULHUW Y15, Y6, Y6
+	VPSRLW $7, Y6, Y6
+	VPMULLW Y1, Y2, Y2
+	VPADDW Y14, Y2, Y2
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y2, Y2
+	VPADDW Y2, Y6, Y6
+	VPACKUSWB Y6, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VPOR X0, X6, X6
+	VMOVDQU X6, 0(R10)
+rect_copaq_skip4:
+	ADDQ $4, R11
+	ADDQ $16, R10
+	SUBQ $4, CX
+rect_copaq_tail1:
+	TESTQ CX, CX
+	JZ rect_copaq_next
+rect_copaq_loop1:
+	MOVBLZX 0(R11), DX
+	TESTL DX, DX
+	JZ rect_copaq_skip1
+	CMPL DX, $255
+	JNE rect_copaq_chk1
+	MOVL AX, 0(R10)
+	JMP rect_copaq_skip1
+rect_copaq_chk1:
+	VMOVD DX, X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, X2
+	VPSUBW X2, X13, X4
+	CMPL 0(R10), $-1
+	JNE rect_copaq_blend1
+	VPMULLW X1, X2, X2
+	VPADDW X14, X2, X2
+	VPMULHUW X15, X2, X2
+	VPSRLW $7, X2, X2
+	VPADDW X4, X2, X2
+	VPACKUSWB X2, X2, X2
+	VPOR X0, X2, X2
+	VMOVD X2, 0(R10)
+	JMP rect_copaq_skip1
+rect_copaq_blend1:
+	VMOVD 0(R10), X6
+	VPMOVZXBW X6, X6
+	VPMULLW X4, X6, X6
+	VPADDW X14, X6, X6
+	VPMULHUW X15, X6, X6
+	VPSRLW $7, X6, X6
+	VPMULLW X1, X2, X2
+	VPADDW X14, X2, X2
+	VPMULHUW X15, X2, X2
+	VPSRLW $7, X2, X2
+	VPADDW X2, X6, X6
+	VPACKUSWB X6, X6, X6
+	VPOR X0, X6, X6
+	VMOVD X6, 0(R10)
+rect_copaq_skip1:
+	INCQ R11
+	ADDQ $4, R10
+	DECQ CX
+	JNZ rect_copaq_loop1
+rect_copaq_next:
+	ADDQ R8, DI
+	ADDQ R9, SI
+	DECQ R13
+	JNZ rect_copaq_row
+	VZEROUPPER
+	RET
 rect_color_row:
 	MOVQ DI, R10
 	MOVQ SI, R11
@@ -1201,22 +1784,18 @@ rect_color_blend8:
 	VPMULLW Y5, Y7, Y7
 	VPADDW Y14, Y6, Y6
 	VPADDW Y14, Y7, Y7
-	VPSRLW $8, Y6, Y8
-	VPSRLW $8, Y7, Y9
-	VPADDW Y8, Y6, Y6
-	VPADDW Y9, Y7, Y7
-	VPSRLW $8, Y6, Y6
-	VPSRLW $8, Y7, Y7
+	VPMULHUW Y15, Y6, Y6
+	VPMULHUW Y15, Y7, Y7
+	VPSRLW $7, Y6, Y6
+	VPSRLW $7, Y7, Y7
 	VPMULLW Y1, Y2, Y2
 	VPMULLW Y1, Y3, Y3
 	VPADDW Y14, Y2, Y2
 	VPADDW Y14, Y3, Y3
-	VPSRLW $8, Y2, Y8
-	VPSRLW $8, Y3, Y9
-	VPADDW Y8, Y2, Y2
-	VPADDW Y9, Y3, Y3
-	VPSRLW $8, Y2, Y2
-	VPSRLW $8, Y3, Y3
+	VPMULHUW Y15, Y2, Y2
+	VPMULHUW Y15, Y3, Y3
+	VPSRLW $7, Y2, Y2
+	VPSRLW $7, Y3, Y3
 	VPADDW Y2, Y6, Y6
 	VPADDW Y3, Y7, Y7
 	VPACKUSWB Y7, Y6, Y6
@@ -1246,14 +1825,12 @@ rect_color_blend4:
 	VPMOVZXBW 0(R10), Y6
 	VPMULLW Y4, Y6, Y6
 	VPADDW Y14, Y6, Y6
-	VPSRLW $8, Y6, Y8
-	VPADDW Y8, Y6, Y6
-	VPSRLW $8, Y6, Y6
+	VPMULHUW Y15, Y6, Y6
+	VPSRLW $7, Y6, Y6
 	VPMULLW Y1, Y2, Y2
 	VPADDW Y14, Y2, Y2
-	VPSRLW $8, Y2, Y8
-	VPADDW Y8, Y2, Y2
-	VPSRLW $8, Y2, Y2
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y2, Y2
 	VPADDW Y2, Y6, Y6
 	VPACKUSWB Y6, Y6, Y6
 	VPERMQ $0xD8, Y6, Y6
@@ -1282,14 +1859,12 @@ rect_color_blend1:
 	VPMOVZXBW X6, X6
 	VPMULLW X4, X6, X6
 	VPADDW X14, X6, X6
-	VPSRLW $8, X6, X8
-	VPADDW X8, X6, X6
-	VPSRLW $8, X6, X6
+	VPMULHUW X15, X6, X6
+	VPSRLW $7, X6, X6
 	VPMULLW X1, X2, X2
 	VPADDW X14, X2, X2
-	VPSRLW $8, X2, X8
-	VPADDW X8, X2, X2
-	VPSRLW $8, X2, X2
+	VPMULHUW X15, X2, X2
+	VPSRLW $7, X2, X2
 	VPADDW X2, X6, X6
 	VPACKUSWB X6, X6, X6
 	VMOVD X6, 0(R10)
@@ -1304,6 +1879,674 @@ rect_color_next:
 	DECQ R13
 	JNZ rect_color_row
 	VZEROUPPER
+	RET
+
+TEXT ·blitGlyphRectAlphaAVX2(SB), NOSPLIT, $0-56
+	MOVQ dst+0(FP), DI
+	MOVQ dstStride+8(FP), R8
+	MOVQ alpha+16(FP), SI
+	MOVQ alphaStride+24(FP), R9
+	MOVL srcRGBA+32(FP), AX
+	MOVQ w+40(FP), R12
+	MOVQ h+48(FP), R13
+	VMOVDQU simd128W<>(SB), Y14
+	VMOVDQU simd255W<>(SB), Y13
+	VMOVDQU simdDiv255MulW<>(SB), Y15
+	VMOVDQU simdAlphaExpandMask<>(SB), Y12
+	VMOVDQU simdBroadcastAlpha16<>(SB), Y11
+	VPXOR Y10, Y10, Y10
+	VMOVD AX, X1
+	VPBROADCASTD X1, Y1
+	VPMOVZXBW X1, Y1
+ralpha_row:
+	MOVQ DI, R10
+	MOVQ SI, R11
+	MOVQ R12, CX
+ralpha_loop8:
+	CMPQ CX, $8
+	JL ralpha_tail4
+	MOVQ 0(R11), DX
+	TESTQ DX, DX
+	JZ ralpha_skip8
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VMOVD 4(R11), X3
+	VPSHUFB X12, X3, X3
+	VPMOVZXBW X3, Y3
+	VPMULLW Y1, Y2, Y2
+	VPMULLW Y1, Y3, Y3
+	VPADDW Y14, Y2, Y2
+	VPADDW Y14, Y3, Y3
+	VPMULHUW Y15, Y2, Y2
+	VPMULHUW Y15, Y3, Y3
+	VPSRLW $7, Y2, Y2
+	VPSRLW $7, Y3, Y3
+	VPSHUFB Y11, Y2, Y4
+	VPSHUFB Y11, Y3, Y5
+	VPCMPEQW Y10, Y4, Y8
+	VPANDN Y2, Y8, Y2
+	VPCMPEQW Y10, Y5, Y9
+	VPANDN Y3, Y9, Y3
+	VPSUBW Y4, Y13, Y4
+	VPSUBW Y5, Y13, Y5
+	VPMOVZXBW 0(R10), Y6
+	VPMOVZXBW 16(R10), Y7
+	VPMULLW Y4, Y6, Y6
+	VPMULLW Y5, Y7, Y7
+	VPADDW Y14, Y6, Y6
+	VPADDW Y14, Y7, Y7
+	VPMULHUW Y15, Y6, Y6
+	VPMULHUW Y15, Y7, Y7
+	VPSRLW $7, Y6, Y6
+	VPSRLW $7, Y7, Y7
+	VPADDW Y2, Y6, Y6
+	VPADDW Y3, Y7, Y7
+	VPACKUSWB Y7, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VMOVDQU Y6, 0(R10)
+ralpha_skip8:
+	ADDQ $8, R11
+	ADDQ $32, R10
+	SUBQ $8, CX
+	JNZ ralpha_loop8
+	JMP ralpha_next
+ralpha_tail4:
+	CMPQ CX, $4
+	JL ralpha_tail1
+	MOVL 0(R11), DX
+	TESTL DX, DX
+	JZ ralpha_skip4
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VPMULLW Y1, Y2, Y2
+	VPADDW Y14, Y2, Y2
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y2, Y2
+	VPSHUFB Y11, Y2, Y4
+	VPCMPEQW Y10, Y4, Y8
+	VPANDN Y2, Y8, Y2
+	VPSUBW Y4, Y13, Y4
+	VPMOVZXBW 0(R10), Y6
+	VPMULLW Y4, Y6, Y6
+	VPADDW Y14, Y6, Y6
+	VPMULHUW Y15, Y6, Y6
+	VPSRLW $7, Y6, Y6
+	VPADDW Y2, Y6, Y6
+	VPACKUSWB Y6, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VMOVDQU X6, 0(R10)
+ralpha_skip4:
+	ADDQ $4, R11
+	ADDQ $16, R10
+	SUBQ $4, CX
+ralpha_tail1:
+	TESTQ CX, CX
+	JZ ralpha_next
+ralpha_loop1:
+	MOVBLZX 0(R11), DX
+	TESTL DX, DX
+	JZ ralpha_skip1
+	VMOVD DX, X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, X2
+	VPMULLW X1, X2, X2
+	VPADDW X14, X2, X2
+	VPMULHUW X15, X2, X2
+	VPSRLW $7, X2, X2
+	VPSHUFB X11, X2, X4
+	VPCMPEQW X10, X4, X8
+	VPANDN X2, X8, X2
+	VPSUBW X4, X13, X4
+	VMOVD 0(R10), X6
+	VPMOVZXBW X6, X6
+	VPMULLW X4, X6, X6
+	VPADDW X14, X6, X6
+	VPMULHUW X15, X6, X6
+	VPSRLW $7, X6, X6
+	VPADDW X2, X6, X6
+	VPACKUSWB X6, X6, X6
+	VMOVD X6, 0(R10)
+ralpha_skip1:
+	INCQ R11
+	ADDQ $4, R10
+	DECQ CX
+	JNZ ralpha_loop1
+ralpha_next:
+	ADDQ R8, DI
+	ADDQ R9, SI
+	DECQ R13
+	JNZ ralpha_row
+	VZEROUPPER
+	RET
+
+TEXT ·blitGlyphRunSolidAVX2(SB), NOSPLIT, $16-32
+	MOVQ items+0(FP), BX
+	MOVQ count+8(FP), DX
+	TESTQ DX, DX
+	JLE run_done_novzeroupper
+	MOVQ BX, 0(SP)
+	MOVQ DX, 8(SP)
+	MOVQ dstStride+16(FP), R8
+	MOVL srcRGBA+24(FP), AX
+	MOVL dstOpaque+28(FP), R15
+	VMOVDQU simd128W<>(SB), Y14
+	VMOVDQU simd255W<>(SB), Y13
+	VMOVDQU simdDiv255MulW<>(SB), Y15
+	VMOVDQU simdAlphaExpandMask<>(SB), Y12
+	VMOVDQU simdAllFF<>(SB), Y11
+	VMOVD AX, X10
+	VPBROADCASTD X10, Y10
+	CMPL AX, $0xff000000
+	JNE run_color_setup
+	TESTL R15, R15
+	JZ run_color_setup
+run_black_item:
+	MOVQ 0(SP), BX
+	MOVQ 0(BX), DI
+	MOVQ 8(BX), SI
+	MOVQ 16(BX), R9
+	MOVQ 24(BX), R12
+	MOVQ 32(BX), R13
+	TESTQ R12, R12
+	JLE run_black_item_next
+	TESTQ R13, R13
+	JLE run_black_item_next
+run_black_row:
+	MOVQ DI, R10
+	MOVQ SI, R11
+	MOVQ R12, CX
+run_black_loop8:
+	CMPQ CX, $8
+	JL run_black_tail4
+	MOVQ 0(R11), DX
+	TESTQ DX, DX
+	JZ run_black_skip8
+	CMPQ DX, $-1
+	JNE run_black_chk8
+	VMOVDQU Y10, 0(R10)
+	JMP run_black_skip8
+run_black_chk8:
+	VMOVDQU 0(R10), Y6
+	VPXOR Y11, Y6, Y7
+	VPTEST Y7, Y7
+	JNZ run_black_blend8
+	VMOVD 0(R11), X2
+	VMOVD 4(R11), X3
+	VINSERTI128 $1, X3, Y2, Y2
+	VPSHUFB Y12, Y2, Y2
+	VPSUBB Y2, Y11, Y2
+	VPOR Y10, Y2, Y2
+	VMOVDQU Y2, 0(R10)
+	JMP run_black_skip8
+run_black_blend8:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VMOVD 4(R11), X3
+	VPSHUFB X12, X3, X3
+	VPMOVZXBW X3, Y3
+	VPSUBW Y2, Y13, Y4
+	VPSUBW Y3, Y13, Y5
+	VEXTRACTI128 $1, Y6, X7
+	VPMOVZXBW X6, Y6
+	VPMOVZXBW X7, Y7
+	VPMULLW Y4, Y6, Y6
+	VPMULLW Y5, Y7, Y7
+	VPADDW Y14, Y6, Y6
+	VPADDW Y14, Y7, Y7
+	VPMULHUW Y15, Y6, Y6
+	VPMULHUW Y15, Y7, Y7
+	VPSRLW $7, Y6, Y6
+	VPSRLW $7, Y7, Y7
+	VPACKUSWB Y7, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VPOR Y10, Y6, Y6
+	VMOVDQU Y6, 0(R10)
+run_black_skip8:
+	ADDQ $8, R11
+	ADDQ $32, R10
+	SUBQ $8, CX
+	JNZ run_black_loop8
+	JMP run_black_next
+run_black_tail4:
+	CMPQ CX, $4
+	JL run_black_tail1
+	MOVL 0(R11), DX
+	TESTL DX, DX
+	JZ run_black_skip4
+	CMPL DX, $-1
+	JNE run_black_chk4
+	VMOVDQU X10, 0(R10)
+	JMP run_black_skip4
+run_black_chk4:
+	VMOVDQU 0(R10), X6
+	VPXOR X11, X6, X7
+	VPTEST X7, X7
+	JNZ run_black_blend4
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPSUBB X2, X11, X2
+	VPOR X10, X2, X2
+	VMOVDQU X2, 0(R10)
+	JMP run_black_skip4
+run_black_blend4:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VPSUBW Y2, Y13, Y4
+	VPMOVZXBW X6, Y6
+	VPMULLW Y4, Y6, Y6
+	VPADDW Y14, Y6, Y6
+	VPMULHUW Y15, Y6, Y6
+	VPSRLW $7, Y6, Y6
+	VPACKUSWB Y6, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VPOR X10, X6, X6
+	VMOVDQU X6, 0(R10)
+run_black_skip4:
+	ADDQ $4, R11
+	ADDQ $16, R10
+	SUBQ $4, CX
+run_black_tail1:
+	TESTQ CX, CX
+	JZ run_black_next
+run_black_loop1:
+	MOVBLZX 0(R11), DX
+	TESTL DX, DX
+	JZ run_black_skip1
+	CMPL DX, $255
+	JNE run_black_chk1
+	MOVL AX, 0(R10)
+	JMP run_black_skip1
+run_black_chk1:
+	CMPL 0(R10), $-1
+	JNE run_black_blend1
+	MOVL $255, R15
+	SUBL DX, R15
+	IMULL $0x010101, R15
+	ORL $0xff000000, R15
+	MOVL R15, 0(R10)
+	JMP run_black_skip1
+run_black_blend1:
+	VMOVD DX, X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, X2
+	VPSUBW X2, X13, X4
+	VMOVD 0(R10), X6
+	VPMOVZXBW X6, X6
+	VPMULLW X4, X6, X6
+	VPADDW X14, X6, X6
+	VPMULHUW X15, X6, X6
+	VPSRLW $7, X6, X6
+	VPACKUSWB X6, X6, X6
+	VPOR X10, X6, X6
+	VMOVD X6, 0(R10)
+run_black_skip1:
+	INCQ R11
+	ADDQ $4, R10
+	DECQ CX
+	JNZ run_black_loop1
+run_black_next:
+	ADDQ R8, DI
+	ADDQ R9, SI
+	DECQ R13
+	JNZ run_black_row
+run_black_item_next:
+	ADDQ $40, 0(SP)
+	DECQ 8(SP)
+	JNZ run_black_item
+	VZEROUPPER
+	RET
+run_color_setup:
+	VPMOVZXBW X10, Y1
+	TESTL R15, R15
+	JZ run_color_item
+	VMOVDQU simdAlphaFF32<>(SB), Y0
+run_copaq_item:
+	MOVQ 0(SP), BX
+	MOVQ 0(BX), DI
+	MOVQ 8(BX), SI
+	MOVQ 16(BX), R9
+	MOVQ 24(BX), R12
+	MOVQ 32(BX), R13
+	TESTQ R12, R12
+	JLE run_copaq_item_next
+	TESTQ R13, R13
+	JLE run_copaq_item_next
+run_copaq_row:
+	MOVQ DI, R10
+	MOVQ SI, R11
+	MOVQ R12, CX
+run_copaq_loop8:
+	CMPQ CX, $8
+	JL run_copaq_tail4
+	MOVQ 0(R11), DX
+	TESTQ DX, DX
+	JZ run_copaq_skip8
+	CMPQ DX, $-1
+	JNE run_copaq_chk8
+	VMOVDQU Y10, 0(R10)
+	JMP run_copaq_skip8
+run_copaq_chk8:
+	VMOVDQU 0(R10), Y6
+	VPXOR Y11, Y6, Y7
+	VPTEST Y7, Y7
+	JNZ run_copaq_blend8
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VMOVD 4(R11), X3
+	VPSHUFB X12, X3, X3
+	VPMOVZXBW X3, Y3
+	VPSUBW Y2, Y13, Y4
+	VPSUBW Y3, Y13, Y5
+	VPMULLW Y1, Y2, Y2
+	VPMULLW Y1, Y3, Y3
+	VPADDW Y14, Y2, Y2
+	VPADDW Y14, Y3, Y3
+	VPMULHUW Y15, Y2, Y2
+	VPMULHUW Y15, Y3, Y3
+	VPSRLW $7, Y2, Y2
+	VPSRLW $7, Y3, Y3
+	VPADDW Y4, Y2, Y2
+	VPADDW Y5, Y3, Y3
+	VPACKUSWB Y3, Y2, Y2
+	VPERMQ $0xD8, Y2, Y2
+	VPOR Y0, Y2, Y2
+	VMOVDQU Y2, 0(R10)
+	JMP run_copaq_skip8
+run_copaq_blend8:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VMOVD 4(R11), X3
+	VPSHUFB X12, X3, X3
+	VPMOVZXBW X3, Y3
+	VPSUBW Y2, Y13, Y4
+	VPSUBW Y3, Y13, Y5
+	VEXTRACTI128 $1, Y6, X7
+	VPMOVZXBW X6, Y6
+	VPMOVZXBW X7, Y7
+	VPMULLW Y4, Y6, Y6
+	VPMULLW Y5, Y7, Y7
+	VPADDW Y14, Y6, Y6
+	VPADDW Y14, Y7, Y7
+	VPMULHUW Y15, Y6, Y6
+	VPMULHUW Y15, Y7, Y7
+	VPSRLW $7, Y6, Y6
+	VPSRLW $7, Y7, Y7
+	VPMULLW Y1, Y2, Y2
+	VPMULLW Y1, Y3, Y3
+	VPADDW Y14, Y2, Y2
+	VPADDW Y14, Y3, Y3
+	VPMULHUW Y15, Y2, Y2
+	VPMULHUW Y15, Y3, Y3
+	VPSRLW $7, Y2, Y2
+	VPSRLW $7, Y3, Y3
+	VPADDW Y2, Y6, Y6
+	VPADDW Y3, Y7, Y7
+	VPACKUSWB Y7, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VPOR Y0, Y6, Y6
+	VMOVDQU Y6, 0(R10)
+run_copaq_skip8:
+	ADDQ $8, R11
+	ADDQ $32, R10
+	SUBQ $8, CX
+	JNZ run_copaq_loop8
+	JMP run_copaq_next
+run_copaq_tail4:
+	CMPQ CX, $4
+	JL run_copaq_tail1
+	MOVL 0(R11), DX
+	TESTL DX, DX
+	JZ run_copaq_skip4
+	CMPL DX, $-1
+	JNE run_copaq_chk4
+	VMOVDQU X10, 0(R10)
+	JMP run_copaq_skip4
+run_copaq_chk4:
+	VMOVDQU 0(R10), X6
+	VPXOR X11, X6, X7
+	VPTEST X7, X7
+	JNZ run_copaq_blend4
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VPSUBW Y2, Y13, Y4
+	VPMULLW Y1, Y2, Y2
+	VPADDW Y14, Y2, Y2
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y2, Y2
+	VPADDW Y4, Y2, Y2
+	VPACKUSWB Y2, Y2, Y2
+	VPERMQ $0xD8, Y2, Y2
+	VPOR X0, X2, X2
+	VMOVDQU X2, 0(R10)
+	JMP run_copaq_skip4
+run_copaq_blend4:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VPSUBW Y2, Y13, Y4
+	VPMOVZXBW X6, Y6
+	VPMULLW Y4, Y6, Y6
+	VPADDW Y14, Y6, Y6
+	VPMULHUW Y15, Y6, Y6
+	VPSRLW $7, Y6, Y6
+	VPMULLW Y1, Y2, Y2
+	VPADDW Y14, Y2, Y2
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y2, Y2
+	VPADDW Y2, Y6, Y6
+	VPACKUSWB Y6, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VPOR X0, X6, X6
+	VMOVDQU X6, 0(R10)
+run_copaq_skip4:
+	ADDQ $4, R11
+	ADDQ $16, R10
+	SUBQ $4, CX
+run_copaq_tail1:
+	TESTQ CX, CX
+	JZ run_copaq_next
+run_copaq_loop1:
+	MOVBLZX 0(R11), DX
+	TESTL DX, DX
+	JZ run_copaq_skip1
+	CMPL DX, $255
+	JNE run_copaq_chk1
+	MOVL AX, 0(R10)
+	JMP run_copaq_skip1
+run_copaq_chk1:
+	VMOVD DX, X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, X2
+	VPSUBW X2, X13, X4
+	CMPL 0(R10), $-1
+	JNE run_copaq_blend1
+	VPMULLW X1, X2, X2
+	VPADDW X14, X2, X2
+	VPMULHUW X15, X2, X2
+	VPSRLW $7, X2, X2
+	VPADDW X4, X2, X2
+	VPACKUSWB X2, X2, X2
+	VPOR X0, X2, X2
+	VMOVD X2, 0(R10)
+	JMP run_copaq_skip1
+run_copaq_blend1:
+	VMOVD 0(R10), X6
+	VPMOVZXBW X6, X6
+	VPMULLW X4, X6, X6
+	VPADDW X14, X6, X6
+	VPMULHUW X15, X6, X6
+	VPSRLW $7, X6, X6
+	VPMULLW X1, X2, X2
+	VPADDW X14, X2, X2
+	VPMULHUW X15, X2, X2
+	VPSRLW $7, X2, X2
+	VPADDW X2, X6, X6
+	VPACKUSWB X6, X6, X6
+	VPOR X0, X6, X6
+	VMOVD X6, 0(R10)
+run_copaq_skip1:
+	INCQ R11
+	ADDQ $4, R10
+	DECQ CX
+	JNZ run_copaq_loop1
+run_copaq_next:
+	ADDQ R8, DI
+	ADDQ R9, SI
+	DECQ R13
+	JNZ run_copaq_row
+run_copaq_item_next:
+	ADDQ $40, 0(SP)
+	DECQ 8(SP)
+	JNZ run_copaq_item
+	VZEROUPPER
+	RET
+run_color_item:
+	MOVQ 0(SP), BX
+	MOVQ 0(BX), DI
+	MOVQ 8(BX), SI
+	MOVQ 16(BX), R9
+	MOVQ 24(BX), R12
+	MOVQ 32(BX), R13
+	TESTQ R12, R12
+	JLE run_color_item_next
+	TESTQ R13, R13
+	JLE run_color_item_next
+run_color_row:
+	MOVQ DI, R10
+	MOVQ SI, R11
+	MOVQ R12, CX
+run_color_loop8:
+	CMPQ CX, $8
+	JL run_color_tail4
+	MOVQ 0(R11), DX
+	TESTQ DX, DX
+	JZ run_color_skip8
+	CMPQ DX, $-1
+	JNE run_color_blend8
+	VMOVDQU Y10, 0(R10)
+	JMP run_color_skip8
+run_color_blend8:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VMOVD 4(R11), X3
+	VPSHUFB X12, X3, X3
+	VPMOVZXBW X3, Y3
+	VPSUBW Y2, Y13, Y4
+	VPSUBW Y3, Y13, Y5
+	VPMOVZXBW 0(R10), Y6
+	VPMOVZXBW 16(R10), Y7
+	VPMULLW Y4, Y6, Y6
+	VPMULLW Y5, Y7, Y7
+	VPADDW Y14, Y6, Y6
+	VPADDW Y14, Y7, Y7
+	VPMULHUW Y15, Y6, Y6
+	VPMULHUW Y15, Y7, Y7
+	VPSRLW $7, Y6, Y6
+	VPSRLW $7, Y7, Y7
+	VPMULLW Y1, Y2, Y2
+	VPMULLW Y1, Y3, Y3
+	VPADDW Y14, Y2, Y2
+	VPADDW Y14, Y3, Y3
+	VPMULHUW Y15, Y2, Y2
+	VPMULHUW Y15, Y3, Y3
+	VPSRLW $7, Y2, Y2
+	VPSRLW $7, Y3, Y3
+	VPADDW Y2, Y6, Y6
+	VPADDW Y3, Y7, Y7
+	VPACKUSWB Y7, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VMOVDQU Y6, 0(R10)
+run_color_skip8:
+	ADDQ $8, R11
+	ADDQ $32, R10
+	SUBQ $8, CX
+	JNZ run_color_loop8
+	JMP run_color_next
+run_color_tail4:
+	CMPQ CX, $4
+	JL run_color_tail1
+	MOVL 0(R11), DX
+	TESTL DX, DX
+	JZ run_color_skip4
+	CMPL DX, $-1
+	JNE run_color_blend4
+	VMOVDQU X10, 0(R10)
+	JMP run_color_skip4
+run_color_blend4:
+	VMOVD 0(R11), X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, Y2
+	VPSUBW Y2, Y13, Y4
+	VPMOVZXBW 0(R10), Y6
+	VPMULLW Y4, Y6, Y6
+	VPADDW Y14, Y6, Y6
+	VPMULHUW Y15, Y6, Y6
+	VPSRLW $7, Y6, Y6
+	VPMULLW Y1, Y2, Y2
+	VPADDW Y14, Y2, Y2
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y2, Y2
+	VPADDW Y2, Y6, Y6
+	VPACKUSWB Y6, Y6, Y6
+	VPERMQ $0xD8, Y6, Y6
+	VMOVDQU X6, 0(R10)
+run_color_skip4:
+	ADDQ $4, R11
+	ADDQ $16, R10
+	SUBQ $4, CX
+run_color_tail1:
+	TESTQ CX, CX
+	JZ run_color_next
+run_color_loop1:
+	MOVBLZX 0(R11), DX
+	TESTL DX, DX
+	JZ run_color_skip1
+	CMPL DX, $255
+	JNE run_color_blend1
+	MOVL AX, 0(R10)
+	JMP run_color_skip1
+run_color_blend1:
+	VMOVD DX, X2
+	VPSHUFB X12, X2, X2
+	VPMOVZXBW X2, X2
+	VPSUBW X2, X13, X4
+	VMOVD 0(R10), X6
+	VPMOVZXBW X6, X6
+	VPMULLW X4, X6, X6
+	VPADDW X14, X6, X6
+	VPMULHUW X15, X6, X6
+	VPSRLW $7, X6, X6
+	VPMULLW X1, X2, X2
+	VPADDW X14, X2, X2
+	VPMULHUW X15, X2, X2
+	VPSRLW $7, X2, X2
+	VPADDW X2, X6, X6
+	VPACKUSWB X6, X6, X6
+	VMOVD X6, 0(R10)
+run_color_skip1:
+	INCQ R11
+	ADDQ $4, R10
+	DECQ CX
+	JNZ run_color_loop1
+run_color_next:
+	ADDQ R8, DI
+	ADDQ R9, SI
+	DECQ R13
+	JNZ run_color_row
+run_color_item_next:
+	ADDQ $40, 0(SP)
+	DECQ 8(SP)
+	JNZ run_color_item
+	VZEROUPPER
+run_done_novzeroupper:
 	RET
 
 TEXT ·blendPremulRowAVX2(SB), NOSPLIT, $0-28
@@ -1482,10 +2725,14 @@ TEXT ·writeVertFixedRowAVX2(SB), NOSPLIT, $0-44
 	VPBROADCASTD simdVertHalf32<>(SB), Y14
 	VPXOR X13, X13, X13
 	TESTL AX, AX
-	JZ vert_start
+	JZ vert_dispatch
 	VPBROADCASTD simdOpaqueAlpha32<>(SB), X13
-vert_start:
+vert_dispatch:
 	XORQ BX, BX
+	CMPQ DX, $2
+	JE vert_n2_setup
+	CMPQ DX, $4
+	JE vert_n4_setup
 vert_outer:
 	CMPQ CX, $4
 	JL vert_done
@@ -1518,6 +2765,90 @@ vert_tap_loop:
 	ADDQ $16, DI
 	SUBQ $4, CX
 	JNZ vert_outer
+	VZEROUPPER
+	RET
+vert_n2_setup:
+	MOVQ 0(R8), R10
+	MOVQ 8(R8), R11
+	VPBROADCASTD 0(R9), Y11
+	VPBROADCASTD 4(R9), Y12
+vert_n2_loop:
+	CMPQ CX, $4
+	JL vert_done
+	VPMOVZXWD 0(R10)(BX*1), Y0
+	VPMOVZXWD 16(R10)(BX*1), Y1
+	VPMULLD Y11, Y0, Y0
+	VPMULLD Y11, Y1, Y1
+	VPMOVZXWD 0(R11)(BX*1), Y2
+	VPMOVZXWD 16(R11)(BX*1), Y3
+	VPMULLD Y12, Y2, Y2
+	VPMULLD Y12, Y3, Y3
+	VPADDD Y2, Y0, Y0
+	VPADDD Y3, Y1, Y1
+	VPADDD Y14, Y0, Y0
+	VPADDD Y14, Y1, Y1
+	VPSRLD $22, Y0, Y0
+	VPSRLD $22, Y1, Y1
+	VPACKUSDW Y1, Y0, Y0
+	VPERMQ $0xD8, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPACKUSWB X1, X0, X0
+	VPOR X13, X0, X0
+	VMOVDQU X0, 0(DI)
+	ADDQ $32, BX
+	ADDQ $16, DI
+	SUBQ $4, CX
+	JNZ vert_n2_loop
+	VZEROUPPER
+	RET
+vert_n4_setup:
+	MOVQ 0(R8), R10
+	MOVQ 8(R8), R11
+	MOVQ 16(R8), R12
+	MOVQ 24(R8), R13
+	VPBROADCASTD 0(R9), Y8
+	VPBROADCASTD 4(R9), Y9
+	VPBROADCASTD 8(R9), Y10
+	VPBROADCASTD 12(R9), Y11
+vert_n4_loop:
+	CMPQ CX, $4
+	JL vert_done
+	VPMOVZXWD 0(R10)(BX*1), Y0
+	VPMOVZXWD 16(R10)(BX*1), Y1
+	VPMULLD Y8, Y0, Y0
+	VPMULLD Y8, Y1, Y1
+	VPMOVZXWD 0(R11)(BX*1), Y2
+	VPMOVZXWD 16(R11)(BX*1), Y3
+	VPMULLD Y9, Y2, Y2
+	VPMULLD Y9, Y3, Y3
+	VPADDD Y2, Y0, Y0
+	VPADDD Y3, Y1, Y1
+	VPMOVZXWD 0(R12)(BX*1), Y2
+	VPMOVZXWD 16(R12)(BX*1), Y3
+	VPMULLD Y10, Y2, Y2
+	VPMULLD Y10, Y3, Y3
+	VPADDD Y2, Y0, Y0
+	VPADDD Y3, Y1, Y1
+	VPMOVZXWD 0(R13)(BX*1), Y2
+	VPMOVZXWD 16(R13)(BX*1), Y3
+	VPMULLD Y11, Y2, Y2
+	VPMULLD Y11, Y3, Y3
+	VPADDD Y2, Y0, Y0
+	VPADDD Y3, Y1, Y1
+	VPADDD Y14, Y0, Y0
+	VPADDD Y14, Y1, Y1
+	VPSRLD $22, Y0, Y0
+	VPSRLD $22, Y1, Y1
+	VPACKUSDW Y1, Y0, Y0
+	VPERMQ $0xD8, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPACKUSWB X1, X0, X0
+	VPOR X13, X0, X0
+	VMOVDQU X0, 0(DI)
+	ADDQ $32, BX
+	ADDQ $16, DI
+	SUBQ $4, CX
+	JNZ vert_n4_loop
 vert_done:
 	VZEROUPPER
 	RET
@@ -6302,5 +7633,1857 @@ tcr_bounds_done:
 	SUBQ $4, CX
 	JNZ tcr_loop
 tcr_done:
+	VZEROUPPER
+	RET
+
+TEXT ·flateFastScanAsm(SB), NOSPLIT, $32-8
+	MOVQ st+0(FP), R15
+	MOVQ 0(R15), SI
+	MOVQ 8(R15), R13
+	MOVQ 72(R15), R8
+	MOVQ 80(R15), R9
+	MOVQ 104(R15), R10
+	MOVL 152(R15), R11
+ffs_outer:
+	CMPQ R8, R9
+	JG ffs_done
+ffs_scan:
+	MOVQ 0(SI)(R8*1), AX
+	MOVQ AX, 24(SP)
+	MOVLQZX AX, BX
+	TESTL BX, BX
+	JNZ ffs_try_hints
+	CMPQ R8, 96(R15)
+	JLE ffs_try_hints
+	CMPB -1(SI)(R8*1), $0
+	JNE ffs_try_hints
+	MOVQ 88(R15), BX
+	SUBQ R8, BX
+	CMPQ BX, $258
+	JLE ffs_zrem_ok
+	MOVQ $258, BX
+ffs_zrem_ok:
+	MOVQ $4, CX
+ffs_zloop8:
+	LEAQ 8(CX), DX
+	CMPQ DX, BX
+	JG ffs_zloop1
+	LEAQ 0(R8)(CX*1), DI
+	CMPQ 0(SI)(DI*1), $0
+	JNE ffs_zloop1
+	ADDQ $8, CX
+	JMP ffs_zloop8
+ffs_zloop1:
+	CMPQ CX, BX
+	JGE ffs_zemit
+	LEAQ 0(R8)(CX*1), DI
+	CMPB 0(SI)(DI*1), $0
+	JNE ffs_zemit
+	INCQ CX
+	JMP ffs_zloop1
+ffs_zemit:
+	MOVQ CX, 16(SP)
+	CMPQ R10, R8
+	JGE ffs_zemit_seq
+	MOVQ R8, CX
+	SUBQ R10, CX
+	ADDQ CX, 128(R15)
+	MOVQ 24(R15), DI
+	MOVQ 120(R15), AX
+	ADDQ AX, DI
+	ADDQ CX, 120(R15)
+	MOVQ 32(R15), R12
+	LEAQ 0(SI)(R10*1), DX
+ffs_zlit_loop:
+	MOVBLZX 0(DX), AX
+	MOVB AL, 0(DI)
+	INCL 0(R12)(AX*4)
+	INCQ DX
+	INCQ DI
+	DECQ CX
+	JNZ ffs_zlit_loop
+ffs_zemit_seq:
+	MOVQ 16(SP), CX
+	LEAQ -3(CX), BX
+	MOVQ 48(R15), DI
+	MOVBLZX 0(DI)(BX*1), DX
+	MOVQ 128(R15), AX
+	ANDQ $0xFFFF, AX
+	MOVQ BX, DI
+	SHLQ $16, DI
+	ORQ DI, AX
+	MOVQ 16(R15), DI
+	MOVQ 112(R15), R12
+	MOVQ AX, 0(DI)(R12*8)
+	INCQ R12
+	MOVQ R12, 112(R15)
+	MOVQ $0, 128(R15)
+	MOVQ 32(R15), DI
+	INCL 1028(DI)(DX*4)
+	MOVQ 40(R15), DI
+	INCL 0(DI)
+	XORL R11, R11
+	MOVQ $1, 144(R15)
+	ADDQ CX, R8
+	MOVQ R8, R10
+	JMP ffs_outer
+ffs_try_hints:
+	MOVQ 136(R15), DX
+	TESTQ DX, DX
+	JZ ffs_hash
+	CMPL R11, $32
+	JGE ffs_hash
+	MOVQ R8, CX
+	SUBQ DX, CX
+	CMPQ CX, 96(R15)
+	JL ffs_try_last
+	MOVQ AX, DI
+	XORQ 0(SI)(CX*1), DI
+	TESTL DI, DI
+	JNZ ffs_try_last
+	CMPQ DX, $256
+	JLE ffs_hit
+	MOVQ DI, R12
+	SHRQ $32, R12
+	TESTL $0xFF, R12
+	JZ ffs_hit
+ffs_try_last:
+	MOVQ 144(R15), DX
+	TESTQ DX, DX
+	JZ ffs_hash
+	CMPQ DX, 136(R15)
+	JE ffs_hash
+	MOVQ R8, CX
+	SUBQ DX, CX
+	CMPQ CX, 96(R15)
+	JL ffs_hash
+	MOVQ AX, DI
+	XORQ 0(SI)(CX*1), DI
+	TESTL DI, DI
+	JNZ ffs_hash
+	CMPQ DX, $256
+	JLE ffs_hit
+	MOVQ DI, R12
+	SHRQ $32, R12
+	TESTL $0xFF, R12
+	JZ ffs_hit
+ffs_hash:
+	MOVL $0x9e3779b1, DX
+	IMULL BX, DX
+	SHRL $17, DX
+	MOVWQZX 0(R13)(DX*2), CX
+	LEAQ 1(R8), R12
+	MOVW R12, 0(R13)(DX*2)
+	TESTQ CX, CX
+	JZ ffs_miss
+	DECQ CX
+	CMPQ CX, 96(R15)
+	JL ffs_miss
+	MOVQ R8, DX
+	SUBQ CX, DX
+	LEAQ -1(DX), R12
+	CMPQ R12, $32768
+	JAE ffs_miss
+	MOVQ AX, DI
+	XORQ 0(SI)(CX*1), DI
+	TESTL DI, DI
+	JNZ ffs_miss
+	CMPQ DX, $256
+	JLE ffs_hit
+	MOVQ DI, R12
+	SHRQ $32, R12
+	TESTL $0xFF, R12
+	JZ ffs_hit
+ffs_miss:
+	MOVL 156(R15), CX
+	MOVL R11, AX
+	SHRL CL, AX
+	ADDQ $1, AX
+	CMPL R11, 160(R15)
+	JAE ffs_miss_adv
+	ADDL AX, R11
+ffs_miss_adv:
+	ADDQ AX, R8
+	CMPQ R8, R9
+	JLE ffs_scan
+	JMP ffs_done
+ffs_hit:
+	MOVQ DX, 8(SP)
+	MOVQ DI, 16(SP)
+	XORQ R12, R12
+ffs_back:
+	CMPQ R8, R10
+	JLE ffs_back_done
+	CMPQ CX, 96(R15)
+	JLE ffs_back_done
+	MOVBLZX -1(SI)(R8*1), AX
+	CMPB AL, -1(SI)(CX*1)
+	JNE ffs_back_done
+	DECQ R8
+	DECQ CX
+	MOVQ $1, R12
+	JMP ffs_back
+ffs_back_done:
+	MOVQ CX, 0(SP)
+	CMPQ R10, R8
+	JGE ffs_calc_ml
+	MOVQ R8, CX
+	SUBQ R10, CX
+	ADDQ CX, 128(R15)
+	MOVQ 24(R15), DI
+	MOVQ 120(R15), AX
+	ADDQ AX, DI
+	ADDQ CX, 120(R15)
+	MOVQ 32(R15), BX
+	LEAQ 0(SI)(R10*1), DX
+ffs_lit_loop:
+	MOVBLZX 0(DX), AX
+	MOVB AL, 0(DI)
+	INCL 0(BX)(AX*4)
+	INCQ DX
+	INCQ DI
+	DECQ CX
+	JNZ ffs_lit_loop
+ffs_calc_ml:
+	MOVQ 88(R15), BX
+	SUBQ R8, BX
+	CMPQ BX, $258
+	JLE ffs_mrem_ok
+	MOVQ $258, BX
+ffs_mrem_ok:
+	MOVQ 0(SP), CX
+	TESTQ R12, R12
+	JNZ ffs_ext_from4
+	MOVQ 16(SP), DI
+	TESTQ DI, DI
+	JZ ffs_ext_from8
+	BSFQ DI, AX
+	SHRQ $3, AX
+	JMP ffs_ml_clamp
+ffs_ext_from8:
+	MOVQ $8, AX
+	JMP ffs_ext_loop8
+ffs_ext_from4:
+	MOVQ $4, AX
+ffs_ext_loop8:
+	LEAQ 8(AX), DX
+	CMPQ DX, BX
+	JG ffs_ext_loop1
+	LEAQ 0(CX)(AX*1), DI
+	MOVQ 0(SI)(DI*1), DX
+	LEAQ 0(R8)(AX*1), DI
+	XORQ 0(SI)(DI*1), DX
+	JNZ ffs_ext_found8
+	ADDQ $8, AX
+	JMP ffs_ext_loop8
+ffs_ext_found8:
+	BSFQ DX, DX
+	SHRQ $3, DX
+	ADDQ DX, AX
+	JMP ffs_ml_clamp
+ffs_ext_loop1:
+	CMPQ AX, BX
+	JGE ffs_ml_clamp
+	LEAQ 0(CX)(AX*1), DI
+	MOVBLZX 0(SI)(DI*1), DX
+	LEAQ 0(R8)(AX*1), DI
+	CMPB DL, 0(SI)(DI*1)
+	JNE ffs_ml_clamp
+	INCQ AX
+	JMP ffs_ext_loop1
+ffs_ml_clamp:
+	CMPQ AX, BX
+	JLE ffs_emit_seq
+	MOVQ BX, AX
+ffs_emit_seq:
+	MOVQ AX, CX
+	LEAQ -3(CX), BX
+	MOVQ 48(R15), DI
+	MOVBLZX 0(DI)(BX*1), R12
+	MOVQ 8(SP), DX
+	MOVQ DX, 144(R15)
+	DECQ DX
+	CMPQ DX, $256
+	JAE ffs_dist_hi
+	MOVQ 56(R15), DI
+	MOVBLZX 0(DI)(DX*1), AX
+	JMP ffs_pack_seq
+ffs_dist_hi:
+	MOVQ DX, AX
+	SHRQ $7, AX
+	MOVQ 64(R15), DI
+	MOVBLZX 0(DI)(AX*1), AX
+ffs_pack_seq:
+	MOVQ 128(R15), DI
+	ANDQ $0xFFFF, DI
+	SHLQ $16, BX
+	ORQ BX, DI
+	SHLQ $32, DX
+	ORQ DX, DI
+	MOVQ AX, BX
+	SHLQ $48, BX
+	ORQ BX, DI
+	MOVQ 16(R15), BX
+	MOVQ 112(R15), DX
+	MOVQ DI, 0(BX)(DX*8)
+	INCQ DX
+	MOVQ DX, 112(R15)
+	MOVQ $0, 128(R15)
+	MOVQ 32(R15), DI
+	INCL 1028(DI)(R12*4)
+	MOVQ 40(R15), DI
+	INCL 0(DI)(AX*4)
+	LEAQ 0(R8)(CX*1), DX
+	CMPL 168(R15), $3
+	JNE ffs_upd_miss
+	LEAQ -2(DX), AX
+	CMPQ AX, R9
+	JG ffs_upd_miss
+	CMPQ AX, R8
+	JLE ffs_upd_miss
+	MOVL 0(SI)(AX*1), BX
+	MOVL $0x9e3779b1, DI
+	IMULL BX, DI
+	SHRL $17, DI
+	LEAQ 1(AX), BX
+	MOVW BX, 0(R13)(DI*2)
+ffs_upd_miss:
+	CMPQ CX, $7
+	JL ffs_short_miss
+	XORL R11, R11
+	JMP ffs_adv_pos
+ffs_short_miss:
+	CMPL R11, 160(R15)
+	JAE ffs_adv_pos
+	ADDL 164(R15), R11
+ffs_adv_pos:
+	MOVQ DX, R8
+	MOVQ DX, R10
+	JMP ffs_outer
+ffs_done:
+	MOVQ R8, 72(R15)
+	MOVQ R10, 104(R15)
+	MOVL R11, 152(R15)
+	RET
+
+TEXT ·flateBucket4ScanAsm(SB), NOSPLIT, $104-8
+	MOVQ st+0(FP), R15
+	MOVQ 0(R15), SI
+	MOVQ 8(R15), R13
+	MOVQ 80(R15), R8
+	MOVQ 88(R15), R9
+	MOVQ 112(R15), R10
+	MOVL 160(R15), R11
+fb4_main:
+	CMPQ R8, R9
+	JG fb4_done
+	MOVQ 0(SI)(R8*1), AX
+	MOVQ AX, 32(SP)
+	MOVLQZX AX, BX
+	MOVQ 96(R15), CX
+	SUBQ R8, CX
+	CMPQ CX, $258
+	JLE fb4_mrem_ok
+	MOVQ $258, CX
+fb4_mrem_ok:
+	MOVQ CX, 16(SP)
+	MOVL BX, DX
+	SHRL $8, DX
+	XORL BX, DX
+	TESTL $0x00FFFFFF, DX
+	JNZ fb4_after_rle
+	CMPQ R8, 104(R15)
+	JLE fb4_after_rle
+	CMPB -1(SI)(R8*1), BL
+	JNE fb4_after_rle
+	MOVQ BX, DX
+	SHLQ $32, DX
+	ORQ BX, DX
+	MOVQ 96(R15), R12
+	SUBQ R8, R12
+	MOVQ $4, CX
+	CMPQ AX, DX
+	JNE fb4_rle1
+	CMPQ R12, $8
+	JL fb4_rle1
+	MOVQ $8, CX
+fb4_rle8:
+	LEAQ 8(CX), DI
+	CMPQ DI, R12
+	JG fb4_rle1
+	LEAQ 0(R8)(CX*1), DI
+	CMPQ 0(SI)(DI*1), DX
+	JNE fb4_rle1
+	ADDQ $8, CX
+	JMP fb4_rle8
+fb4_rle1:
+	CMPQ CX, R12
+	JGE fb4_rle_chk
+	LEAQ 0(R8)(CX*1), DI
+	CMPB 0(SI)(DI*1), BL
+	JNE fb4_rle_chk
+	INCQ CX
+	JMP fb4_rle1
+fb4_rle_chk:
+	CMPQ CX, $8
+	JGE fb4_rle_emit
+	CMPQ CX, 16(SP)
+	JL fb4_after_rle
+fb4_rle_emit:
+	MOVQ CX, 48(SP)
+	MOVQ BX, 56(SP)
+	CMPQ R10, R8
+	JGE fb4_rle_seqs
+	MOVQ R8, CX
+	SUBQ R10, CX
+	ADDQ CX, 136(R15)
+	MOVQ 32(R15), DI
+	MOVQ 128(R15), AX
+	ADDQ AX, DI
+	ADDQ CX, 128(R15)
+	MOVQ 40(R15), R12
+	LEAQ 0(SI)(R10*1), DX
+fb4_rle_lit:
+	MOVBLZX 0(DX), AX
+	MOVB AL, 0(DI)
+	INCL 0(R12)(AX*4)
+	INCQ DX
+	INCQ DI
+	DECQ CX
+	JNZ fb4_rle_lit
+fb4_rle_seqs:
+	MOVQ 48(SP), CX
+fb4_rle_seq_loop:
+	CMPQ CX, $3
+	JL fb4_rle_tail
+	CMPQ R8, R9
+	JG fb4_rle_tail
+	MOVQ CX, BX
+	CMPQ BX, $258
+	JLE fb4_rle_ml_ok
+	MOVQ $258, BX
+fb4_rle_ml_ok:
+	LEAQ -3(BX), DX
+	MOVQ 56(R15), DI
+	MOVBLZX 0(DI)(DX*1), R12
+	MOVQ 136(R15), AX
+	ANDQ $0xFFFF, AX
+	SHLQ $16, DX
+	ORQ DX, AX
+	MOVQ 24(R15), DI
+	MOVQ 120(R15), DX
+	MOVQ AX, 0(DI)(DX*8)
+	INCQ DX
+	MOVQ DX, 120(R15)
+	MOVQ $0, 136(R15)
+	MOVQ 40(R15), DI
+	INCL 1028(DI)(R12*4)
+	MOVQ 48(R15), DI
+	INCL 0(DI)
+	ADDQ BX, R8
+	SUBQ BX, CX
+	JMP fb4_rle_seq_loop
+fb4_rle_tail:
+	XORL R11, R11
+	MOVQ $1, 152(R15)
+	LEAQ -2(R8), CX
+	CMPQ CX, R10
+	JGE fb4_rle_ts_ok
+	MOVQ R10, CX
+fb4_rle_ts_ok:
+	LEAQ 1(R9), R12
+	CMPQ R8, R12
+	JGE fb4_rle_ei_ok
+	MOVQ R8, R12
+fb4_rle_ei_ok:
+	MOVQ 56(SP), BX
+fb4_rle_ins:
+	CMPQ CX, R12
+	JGE fb4_rle_done
+	MOVL 0(SI)(CX*1), AX
+	CMPL AX, BX
+	JE fb4_rle_ins_next
+	MOVL $0x9e3779b1, DX
+	IMULL AX, DX
+	SHRL $18, DX
+	MOVQ 0(R13)(DX*8), DI
+	SHLQ $16, DI
+	LEAQ 1(CX), AX
+	ORQ AX, DI
+	MOVQ DI, 0(R13)(DX*8)
+	MOVL 0(SI)(CX*1), AX
+	ANDL $0xFFFFFF, AX
+	MOVL $0x1e35a7bd, DX
+	IMULL AX, DX
+	SHRL $18, DX
+	MOVQ 16(R15), DI
+	LEAQ 1(CX), AX
+	MOVW AX, 0(DI)(DX*2)
+fb4_rle_ins_next:
+	INCQ CX
+	JMP fb4_rle_ins
+fb4_rle_done:
+	MOVQ R8, R10
+	JMP fb4_main
+fb4_after_rle:
+	MOVQ 144(R15), DX
+	TESTQ DX, DX
+	JZ fb4_fast_bkt_direct
+	CMPL R11, $32
+	JGE fb4_fast_bkt_direct
+	MOVQ $3, 0(SP)
+	MOVQ $0, 8(SP)
+	MOVQ R8, CX
+	SUBQ DX, CX
+	CMPQ CX, 104(R15)
+	JL fb4_hint_last
+	MOVQ AX, DI
+	XORQ 0(SI)(CX*1), DI
+	TESTL DI, DI
+	JNZ fb4_hint_last
+	MOVQ 16(SP), R12
+	TESTQ DI, DI
+	JZ fb4_hr_gt8
+	BSFQ DI, AX
+	SHRQ $3, AX
+	JMP fb4_hr_clamp
+fb4_hr_gt8:
+	MOVQ $8, AX
+fb4_hr_loop8:
+	LEAQ 8(AX), DI
+	CMPQ DI, R12
+	JG fb4_hr_loop1
+	LEAQ 0(CX)(AX*1), DI
+	MOVQ 0(SI)(DI*1), DI
+	ADDQ R8, AX
+	XORQ 0(SI)(AX*1), DI
+	JNZ fb4_hr_found8
+	SUBQ R8, AX
+	ADDQ $8, AX
+	JMP fb4_hr_loop8
+fb4_hr_found8:
+	SUBQ R8, AX
+	BSFQ DI, DI
+	SHRQ $3, DI
+	ADDQ DI, AX
+	JMP fb4_hr_clamp
+fb4_hr_loop1:
+	CMPQ AX, R12
+	JGE fb4_hr_clamp
+	LEAQ 0(CX)(AX*1), DI
+	MOVBLZX 0(SI)(DI*1), DI
+	MOVQ DI, 40(SP)
+	LEAQ 0(R8)(AX*1), DI
+	MOVBLZX 0(SI)(DI*1), DI
+	CMPQ DI, 40(SP)
+	JNE fb4_hr_clamp
+	INCQ AX
+	JMP fb4_hr_loop1
+fb4_hr_clamp:
+	CMPQ AX, R12
+	JLE fb4_hr_save
+	MOVQ R12, AX
+fb4_hr_save:
+	MOVQ AX, 0(SP)
+	MOVQ DX, 8(SP)
+	MOVL 176(R15), DI
+	CMPQ AX, DI
+	JGE fb4_have_match
+	CMPQ AX, R12
+	JGE fb4_have_match
+fb4_hint_last:
+	MOVQ 152(R15), DX
+	TESTQ DX, DX
+	JZ fb4_fast_bkt
+	CMPQ DX, 144(R15)
+	JE fb4_fast_bkt
+	MOVQ R8, CX
+	SUBQ DX, CX
+	CMPQ CX, 104(R15)
+	JL fb4_fast_bkt
+	MOVQ 32(SP), DI
+	XORQ 0(SI)(CX*1), DI
+	TESTL DI, DI
+	JNZ fb4_fast_bkt
+	MOVQ 16(SP), R12
+	TESTQ DI, DI
+	JZ fb4_hl_gt8
+	BSFQ DI, AX
+	SHRQ $3, AX
+	JMP fb4_hl_clamp
+fb4_hl_gt8:
+	MOVQ $8, AX
+fb4_hl_loop8:
+	LEAQ 8(AX), DI
+	CMPQ DI, R12
+	JG fb4_hl_loop1
+	LEAQ 0(CX)(AX*1), DI
+	MOVQ 0(SI)(DI*1), DI
+	ADDQ R8, AX
+	XORQ 0(SI)(AX*1), DI
+	JNZ fb4_hl_found8
+	SUBQ R8, AX
+	ADDQ $8, AX
+	JMP fb4_hl_loop8
+fb4_hl_found8:
+	SUBQ R8, AX
+	BSFQ DI, DI
+	SHRQ $3, DI
+	ADDQ DI, AX
+	JMP fb4_hl_clamp
+fb4_hl_loop1:
+	CMPQ AX, R12
+	JGE fb4_hl_clamp
+	LEAQ 0(CX)(AX*1), DI
+	MOVBLZX 0(SI)(DI*1), DI
+	MOVQ DI, 40(SP)
+	LEAQ 0(R8)(AX*1), DI
+	MOVBLZX 0(SI)(DI*1), DI
+	CMPQ DI, 40(SP)
+	JNE fb4_hl_clamp
+	INCQ AX
+	JMP fb4_hl_loop1
+fb4_hl_clamp:
+	CMPQ AX, R12
+	JLE fb4_hl_cmp
+	MOVQ R12, AX
+fb4_hl_cmp:
+	CMPQ AX, 0(SP)
+	JLE fb4_fast_bkt
+	MOVQ AX, 0(SP)
+	MOVQ DX, 8(SP)
+	MOVL 176(R15), DI
+	CMPQ AX, DI
+	JGE fb4_have_match
+	CMPQ AX, R12
+	JGE fb4_have_match
+fb4_fast_bkt:
+	CMPQ 8(SP), $0
+	JNE fb4_bkt_with_best_load
+fb4_fast_bkt_direct:
+	MOVL $0x9e3779b1, DX
+	IMULL BX, DX
+	SHRL $18, DX
+	MOVQ 0(R13)(DX*8), R12
+	MOVQ R12, CX
+	SHLQ $16, CX
+	LEAQ 1(R8), AX
+	ORQ AX, CX
+	MOVQ CX, 0(R13)(DX*8)
+	TESTQ R12, R12
+	JZ fb4_h3_miss
+	MOVWQZX R12, CX
+	DECQ CX
+	CMPQ CX, 104(R15)
+	JL fb4_h3_miss
+	MOVQ R8, DX
+	SUBQ CX, DX
+	LEAQ -1(DX), AX
+	CMPQ AX, $32768
+	JAE fb4_h3_miss
+	MOVQ 32(SP), AX
+	XORQ 0(SI)(CX*1), AX
+	TESTL AX, AX
+	JNZ fb4_c0_miss_zero
+	MOVQ 16(SP), DI
+	TESTQ AX, AX
+	JZ fb4_c0_gt8
+	BSFQ AX, AX
+	SHRQ $3, AX
+	JMP fb4_c0_clamp
+fb4_c0_gt8:
+	MOVQ R12, 48(SP)
+	MOVQ DX, 8(SP)
+	LEAQ 0(SI)(CX*1), CX
+	LEAQ 0(SI)(R8*1), DX
+	MOVQ $8, AX
+fb4_c0_loop8:
+	LEAQ 8(AX), R12
+	CMPQ R12, DI
+	JG fb4_c0_loop1
+	MOVQ 0(CX)(AX*1), R12
+	XORQ 0(DX)(AX*1), R12
+	JNZ fb4_c0_found8
+	ADDQ $8, AX
+	JMP fb4_c0_loop8
+fb4_c0_found8:
+	BSFQ R12, R12
+	SHRQ $3, R12
+	ADDQ R12, AX
+	JMP fb4_c0_reload_r12
+fb4_c0_loop1:
+	CMPQ AX, DI
+	JGE fb4_c0_reload_r12
+	MOVBLZX 0(CX)(AX*1), R12
+	CMPB R12B, 0(DX)(AX*1)
+	JNE fb4_c0_reload_r12
+	INCQ AX
+	JMP fb4_c0_loop1
+fb4_c0_reload_r12:
+	MOVQ 48(SP), R12
+	MOVQ 8(SP), DX
+fb4_c0_clamp:
+	CMPQ AX, DI
+	JLE fb4_c0_save
+	MOVQ DI, AX
+fb4_c0_save:
+	MOVQ AX, 0(SP)
+	MOVQ DX, 8(SP)
+	MOVL 176(R15), CX
+	CMPQ AX, CX
+	JGE fb4_have_match
+	CMPQ AX, DI
+	JGE fb4_have_match
+	SHRQ $16, R12
+	TESTQ R12, R12
+	JZ fb4_h3_upd_only
+	CMPL 164(R15), $2
+	JLE fb4_rem_one_hit
+	CMPL R11, $128
+	JL fb4_rem_go_hit
+fb4_rem_one_hit:
+	ANDQ $0xFFFF, R12
+	JZ fb4_h3_upd_only
+fb4_rem_go_hit:
+	LEAQ -3(R8)(AX*1), DI
+	MOVL 0(SI)(DI*1), CX
+	MOVL CX, 40(SP)
+	JMP fb4_bkt_loop
+fb4_c0_miss_zero:
+	SHRQ $16, R12
+	TESTQ R12, R12
+	JZ fb4_h3_miss
+	CMPL 164(R15), $2
+	JLE fb4_rem_one_zero
+	CMPL R11, $128
+	JL fb4_rem_go_zero
+fb4_rem_one_zero:
+	ANDQ $0xFFFF, R12
+	JZ fb4_h3_miss
+fb4_rem_go_zero:
+	MOVQ $3, 0(SP)
+	MOVQ $0, 8(SP)
+	JMP fb4_bkt_loop
+fb4_bkt_with_best_load:
+	MOVL $0x9e3779b1, DX
+	IMULL BX, DX
+	SHRL $18, DX
+	MOVQ 0(R13)(DX*8), R12
+	MOVQ R12, CX
+	SHLQ $16, CX
+	LEAQ 1(R8), AX
+	ORQ AX, CX
+	MOVQ CX, 0(R13)(DX*8)
+	TESTQ R12, R12
+	JZ fb4_h3_upd_only
+	MOVQ 0(SP), AX
+	LEAQ -3(R8)(AX*1), DI
+	MOVL 0(SI)(DI*1), AX
+	MOVL AX, 40(SP)
+	CMPL 164(R15), $2
+	JLE fb4_bwb_two
+	CMPL R11, $128
+	JL fb4_bkt_loop
+fb4_bwb_two:
+	ANDQ $0xFFFFFFFF, R12
+fb4_bkt_loop:
+	MOVWQZX R12, CX
+	TESTQ CX, CX
+	JZ fb4_h3
+	SHRQ $16, R12
+	DECQ CX
+	CMPQ CX, 104(R15)
+	JL fb4_h3
+	MOVQ R8, DX
+	SUBQ CX, DX
+	LEAQ -1(DX), AX
+	CMPQ AX, $32768
+	JAE fb4_h3
+	CMPQ 8(SP), $0
+	JE fb4_bkt_cmp4
+	MOVQ 0(SP), AX
+	LEAQ -3(CX)(AX*1), DI
+	MOVL 40(SP), AX
+	CMPL 0(SI)(DI*1), AX
+	JNE fb4_bkt_next
+fb4_bkt_cmp4:
+	MOVQ 32(SP), AX
+	XORQ 0(SI)(CX*1), AX
+	TESTL AX, AX
+	JNZ fb4_bkt_next
+	MOVQ 16(SP), DI
+	TESTQ AX, AX
+	JZ fb4_bk_gt8
+	BSFQ AX, AX
+	SHRQ $3, AX
+	JMP fb4_bk_clamp
+fb4_bk_gt8:
+	MOVQ R12, 48(SP)
+	MOVQ DX, 56(SP)
+	LEAQ 0(SI)(CX*1), CX
+	LEAQ 0(SI)(R8*1), DX
+	MOVQ $8, AX
+fb4_bk_loop8:
+	LEAQ 8(AX), R12
+	CMPQ R12, DI
+	JG fb4_bk_loop1
+	MOVQ 0(CX)(AX*1), R12
+	XORQ 0(DX)(AX*1), R12
+	JNZ fb4_bk_found8
+	ADDQ $8, AX
+	JMP fb4_bk_loop8
+fb4_bk_found8:
+	BSFQ R12, R12
+	SHRQ $3, R12
+	ADDQ R12, AX
+	JMP fb4_bk_restore
+fb4_bk_loop1:
+	CMPQ AX, DI
+	JGE fb4_bk_restore
+	MOVBLZX 0(CX)(AX*1), R12
+	CMPB R12B, 0(DX)(AX*1)
+	JNE fb4_bk_restore
+	INCQ AX
+	JMP fb4_bk_loop1
+fb4_bk_restore:
+	MOVQ 48(SP), R12
+	MOVQ 56(SP), DX
+fb4_bk_clamp:
+	CMPQ AX, DI
+	JLE fb4_bk_eval
+	MOVQ DI, AX
+fb4_bk_eval:
+	CMPQ AX, 0(SP)
+	JLE fb4_bkt_next
+	CMPQ AX, $4
+	JG fb4_bk_take
+	CMPQ DX, $16384
+	JLE fb4_bk_take
+	CMPQ 8(SP), $0
+	JNE fb4_bkt_next
+fb4_bk_take:
+	MOVQ AX, 0(SP)
+	MOVQ DX, 8(SP)
+	MOVL 176(R15), CX
+	CMPQ AX, CX
+	JGE fb4_have_match
+	CMPQ AX, DI
+	JGE fb4_have_match
+	LEAQ -3(R8)(AX*1), DI
+	MOVL 0(SI)(DI*1), CX
+	MOVL CX, 40(SP)
+fb4_bkt_next:
+	TESTQ R12, R12
+	JNZ fb4_bkt_loop
+fb4_h3:
+	CMPQ 8(SP), $0
+	JNE fb4_h3_upd_only
+fb4_h3_miss:
+	MOVL BX, AX
+	ANDL $0xFFFFFF, AX
+	MOVL $0x1e35a7bd, DX
+	IMULL AX, DX
+	SHRL $18, DX
+	MOVQ 16(R15), DI
+	MOVWQZX 0(DI)(DX*2), CX
+	LEAQ 1(R8), AX
+	MOVW AX, 0(DI)(DX*2)
+	TESTQ CX, CX
+	JZ fb4_no_match
+	DECQ CX
+	CMPQ CX, 104(R15)
+	JL fb4_no_match
+	MOVQ R8, DX
+	SUBQ CX, DX
+	LEAQ -1(DX), R12
+	CMPQ R12, $32768
+	JAE fb4_no_match
+	MOVQ 32(SP), AX
+	XORQ 0(SI)(CX*1), AX
+	TESTL $0xFFFFFF, AX
+	JNZ fb4_no_match
+	TESTL AX, AX
+	JZ fb4_h3_ge4
+	CMPQ DX, $16384
+	JG fb4_no_match
+	MOVQ $3, 0(SP)
+	MOVQ DX, 8(SP)
+	JMP fb4_have_match
+fb4_h3_ge4:
+	MOVQ 16(SP), BX
+	TESTQ AX, AX
+	JZ fb4_h3_gt8
+	BSFQ AX, AX
+	SHRQ $3, AX
+	JMP fb4_h3_clamp
+fb4_h3_gt8:
+	MOVQ $8, AX
+fb4_h3_loop8:
+	LEAQ 8(AX), DI
+	CMPQ DI, BX
+	JG fb4_h3_loop1
+	LEAQ 0(CX)(AX*1), DI
+	MOVQ 0(SI)(DI*1), R12
+	LEAQ 0(R8)(AX*1), DI
+	XORQ 0(SI)(DI*1), R12
+	JNZ fb4_h3_found8
+	ADDQ $8, AX
+	JMP fb4_h3_loop8
+fb4_h3_found8:
+	BSFQ R12, R12
+	SHRQ $3, R12
+	ADDQ R12, AX
+	JMP fb4_h3_clamp
+fb4_h3_loop1:
+	CMPQ AX, BX
+	JGE fb4_h3_clamp
+	LEAQ 0(CX)(AX*1), DI
+	MOVBLZX 0(SI)(DI*1), R12
+	LEAQ 0(R8)(AX*1), DI
+	MOVBLZX 0(SI)(DI*1), DI
+	CMPQ R12, DI
+	JNE fb4_h3_clamp
+	INCQ AX
+	JMP fb4_h3_loop1
+fb4_h3_clamp:
+	CMPQ AX, BX
+	JLE fb4_h3_take
+	MOVQ BX, AX
+fb4_h3_take:
+	MOVQ AX, 0(SP)
+	MOVQ DX, 8(SP)
+	JMP fb4_have_match
+fb4_h3_upd_only:
+	CMPQ 0(SP), $16
+	JGE fb4_have_match
+	MOVL BX, AX
+	ANDL $0xFFFFFF, AX
+	MOVL $0x1e35a7bd, DX
+	IMULL AX, DX
+	SHRL $18, DX
+	MOVQ 16(R15), DI
+	LEAQ 1(R8), AX
+	MOVW AX, 0(DI)(DX*2)
+fb4_have_match:
+	MOVQ R8, 24(SP)
+	MOVQ 0(SP), AX
+	MOVQ 8(SP), DX
+	MOVQ R8, CX
+	SUBQ DX, CX
+fb4_back:
+	CMPQ R8, R10
+	JLE fb4_back_done
+	CMPQ CX, 104(R15)
+	JLE fb4_back_done
+	CMPQ AX, $258
+	JGE fb4_back_done
+	MOVBLZX -1(SI)(R8*1), BX
+	CMPB BL, -1(SI)(CX*1)
+	JNE fb4_back_done
+	DECQ R8
+	DECQ CX
+	INCQ AX
+	JMP fb4_back
+fb4_back_done:
+	MOVQ AX, 0(SP)
+	MOVQ $1, 64(SP)
+	MOVL 172(R15), BX
+	CMPQ AX, BX
+	JGE fb4_emit
+	LEAQ 1(R8), CX
+	CMPQ CX, R9
+	JG fb4_emit
+	MOVL 168(R15), BX
+	TESTL BX, BX
+	JZ fb4_emit
+	MOVQ 0(SI)(CX*1), DX
+	MOVQ DX, 32(SP)
+	MOVL $0x9e3779b1, DI
+	IMULL DX, DI
+	SHRL $18, DI
+	MOVQ 0(R13)(DI*8), BX
+	CMPQ CX, 24(SP)
+	JLE fb4_lazy_noupd
+	MOVQ BX, R12
+	SHLQ $16, R12
+	LEAQ 1(CX), DX
+	ORQ DX, R12
+	MOVQ R12, 0(R13)(DI*8)
+fb4_lazy_noupd:
+	MOVQ 96(R15), DX
+	SUBQ CX, DX
+	CMPQ DX, $258
+	JLE fb4_lmrem_ok
+	MOVQ $258, DX
+fb4_lmrem_ok:
+	MOVQ DX, 88(SP)
+	MOVQ AX, 72(SP)
+	MOVQ $0, 80(SP)
+	CMPQ AX, DX
+	JGE fb4_lazy_eval
+	TESTQ BX, BX
+	JZ fb4_lazy_eval
+	MOVQ BX, 48(SP)
+	LEAQ -3(CX)(AX*1), DI
+	MOVL 0(SI)(DI*1), R12
+	MOVL R12, 40(SP)
+	MOVL 168(R15), R12
+	CMPL R11, $128
+	JL fb4_lw_ok
+	MOVQ $1, R12
+fb4_lw_ok:
+	MOVQ R12, 56(SP)
+fb4_lazy_loop:
+	MOVQ 48(SP), BX
+	MOVWQZX BX, DX
+	TESTQ DX, DX
+	JZ fb4_lazy_eval
+	SHRQ $16, BX
+	MOVQ BX, 48(SP)
+	DECQ DX
+	CMPQ DX, 104(R15)
+	JL fb4_lazy_eval
+	MOVQ CX, AX
+	SUBQ DX, AX
+	CMPQ AX, $0
+	JLE fb4_lazy_next
+	CMPQ AX, $32768
+	JG fb4_lazy_eval
+	MOVQ 72(SP), BX
+	LEAQ -3(DX)(BX*1), DI
+	MOVL 40(SP), R12
+	CMPL 0(SI)(DI*1), R12
+	JNE fb4_lazy_next
+	MOVQ 32(SP), BX
+	XORQ 0(SI)(DX*1), BX
+	TESTL BX, BX
+	JNZ fb4_lazy_next
+	MOVQ 88(SP), R12
+	TESTQ BX, BX
+	JZ fb4_lz_gt8
+	BSFQ BX, BX
+	SHRQ $3, BX
+	JMP fb4_lz_clamp
+fb4_lz_gt8:
+	MOVQ $8, BX
+	MOVQ CX, 96(SP)
+fb4_lz_loop8:
+	LEAQ 8(BX), DI
+	CMPQ DI, R12
+	JG fb4_lz_loop1_prep
+	LEAQ 0(DX)(BX*1), DI
+	MOVQ 0(SI)(DI*1), DI
+	MOVQ 96(SP), CX
+	LEAQ 0(CX)(BX*1), CX
+	XORQ 0(SI)(CX*1), DI
+	JNZ fb4_lz_found8
+	ADDQ $8, BX
+	JMP fb4_lz_loop8
+fb4_lz_found8:
+	MOVQ 96(SP), CX
+	BSFQ DI, DI
+	SHRQ $3, DI
+	ADDQ DI, BX
+	JMP fb4_lz_clamp
+fb4_lz_loop1_prep:
+	MOVQ 96(SP), CX
+fb4_lz_loop1:
+	CMPQ BX, R12
+	JGE fb4_lz_clamp
+	LEAQ 0(DX)(BX*1), DI
+	MOVBLZX 0(SI)(DI*1), DI
+	MOVQ CX, 96(SP)
+	LEAQ 0(CX)(BX*1), CX
+	MOVBLZX 0(SI)(CX*1), CX
+	CMPQ DI, CX
+	MOVQ 96(SP), CX
+	JNE fb4_lz_clamp
+	INCQ BX
+	JMP fb4_lz_loop1
+fb4_lz_clamp:
+	CMPQ BX, R12
+	JLE fb4_lz_chk
+	MOVQ R12, BX
+fb4_lz_chk:
+	CMPQ BX, 72(SP)
+	JLE fb4_lazy_next
+	MOVQ BX, 72(SP)
+	MOVQ AX, 80(SP)
+	MOVL 176(R15), DI
+	CMPQ BX, DI
+	JGE fb4_lazy_eval
+	CMPQ BX, R12
+	JGE fb4_lazy_eval
+	LEAQ -3(CX)(BX*1), DI
+	MOVL 0(SI)(DI*1), R12
+	MOVL R12, 40(SP)
+fb4_lazy_next:
+	DECQ 56(SP)
+	JNZ fb4_lazy_loop
+fb4_lazy_eval:
+	MOVQ 80(SP), DX
+	TESTQ DX, DX
+	JZ fb4_lazy_reject
+	MOVQ 72(SP), BX
+	MOVQ 0(SP), AX
+	INCQ AX
+	CMPQ BX, AX
+	JG fb4_lazy_take
+	JL fb4_lazy_reject
+	CMPQ 8(SP), $64
+	JG fb4_lazy_take
+	CMPQ DX, $4096
+	JG fb4_lazy_reject
+fb4_lazy_take:
+	INCQ R8
+	MOVQ BX, 0(SP)
+	MOVQ DX, 8(SP)
+	JMP fb4_emit
+fb4_lazy_reject:
+	MOVQ $2, 64(SP)
+fb4_emit:
+	CMPQ R10, R8
+	JGE fb4_emit_seq
+	MOVQ R8, CX
+	SUBQ R10, CX
+	ADDQ CX, 136(R15)
+	MOVQ 32(R15), DI
+	MOVQ 128(R15), AX
+	ADDQ AX, DI
+	ADDQ CX, 128(R15)
+	MOVQ 40(R15), R12
+	LEAQ 0(SI)(R10*1), DX
+fb4_lit_loop:
+	MOVBLZX 0(DX), AX
+	MOVB AL, 0(DI)
+	INCL 0(R12)(AX*4)
+	INCQ DX
+	INCQ DI
+	DECQ CX
+	JNZ fb4_lit_loop
+fb4_emit_seq:
+	MOVQ 0(SP), CX
+	LEAQ -3(CX), BX
+	MOVQ 56(R15), DI
+	MOVBLZX 0(DI)(BX*1), R12
+	MOVQ 8(SP), DX
+	MOVQ DX, 152(R15)
+	DECQ DX
+	CMPQ DX, $256
+	JAE fb4_dist_hi
+	MOVQ 64(R15), DI
+	MOVBLZX 0(DI)(DX*1), AX
+	JMP fb4_pack_seq
+fb4_dist_hi:
+	MOVQ DX, AX
+	SHRQ $7, AX
+	MOVQ 72(R15), DI
+	MOVBLZX 0(DI)(AX*1), AX
+fb4_pack_seq:
+	MOVQ 136(R15), DI
+	ANDQ $0xFFFF, DI
+	SHLQ $16, BX
+	ORQ BX, DI
+	SHLQ $32, DX
+	ORQ DX, DI
+	MOVQ AX, BX
+	SHLQ $48, BX
+	ORQ BX, DI
+	MOVQ 24(R15), BX
+	MOVQ 120(R15), DX
+	MOVQ DI, 0(BX)(DX*8)
+	INCQ DX
+	MOVQ DX, 120(R15)
+	MOVQ $0, 136(R15)
+	MOVQ 40(R15), DI
+	INCL 1028(DI)(R12*4)
+	MOVQ 48(R15), DI
+	INCL 0(DI)(AX*4)
+	LEAQ 0(R8)(CX*1), R12
+	LEAQ 1(R9), BX
+	CMPQ R12, BX
+	JLE fb4_eidx_ok
+	MOVQ BX, R12
+fb4_eidx_ok:
+	MOVQ 64(SP), AX
+	ADDQ R8, AX
+	MOVQ 24(SP), DX
+	INCQ DX
+	CMPQ AX, DX
+	JGE fb4_istart_ok
+	MOVQ DX, AX
+fb4_istart_ok:
+	MOVL 180(R15), DX
+	CMPQ CX, DX
+	JG fb4_ins_sparse
+	CMPQ 8(SP), $1
+	JG fb4_ins_dense
+	CMPQ CX, $4
+	JG fb4_ins_sparse
+fb4_ins_dense:
+	MOVQ AX, BX
+fb4_ins_dense_loop:
+	CMPQ BX, R12
+	JGE fb4_ins_dense_h3
+	MOVL 0(SI)(BX*1), DX
+	MOVL $0x9e3779b1, DI
+	IMULL DX, DI
+	SHRL $18, DI
+	MOVQ 0(R13)(DI*8), DX
+	SHLQ $16, DX
+	LEAQ 1(BX), AX
+	ORQ AX, DX
+	MOVQ DX, 0(R13)(DI*8)
+	INCQ BX
+	JMP fb4_ins_dense_loop
+fb4_ins_dense_h3:
+	LEAQ -1(R8)(CX*1), BX
+	CMPQ BX, R12
+	JGE fb4_adv_match
+	LEAQ -1(R12), BX
+	MOVL 0(SI)(BX*1), AX
+	ANDL $0xFFFFFF, AX
+	MOVL $0x1e35a7bd, DX
+	IMULL AX, DX
+	SHRL $18, DX
+	MOVQ 16(R15), DI
+	LEAQ 1(BX), AX
+	MOVW AX, 0(DI)(DX*2)
+	JMP fb4_adv_match
+fb4_ins_sparse:
+	MOVQ AX, 56(SP)
+	CMPQ 8(SP), $1
+	JLE fb4_ins_tail
+	CMPQ CX, $24
+	JL fb4_ins_tail
+	MOVQ CX, BX
+	SHRQ $3, BX
+	CMPQ BX, $4
+	JGE fb4_sp_str_ok
+	MOVQ $4, BX
+fb4_sp_str_ok:
+	ADDQ BX, AX
+	LEAQ -2(R12), DX
+	MOVQ DX, 96(SP)
+	MOVQ BX, 48(SP)
+fb4_sp_loop:
+	CMPQ AX, 96(SP)
+	JGE fb4_ins_tail
+	MOVL 0(SI)(AX*1), DI
+	MOVL $0x9e3779b1, R10
+	IMULL DI, R10
+	SHRL $18, R10
+	MOVQ 0(R13)(R10*8), DX
+	MOVWQZX DX, DI
+	TESTQ DI, DI
+	JZ fb4_sp_write
+	MOVQ AX, BX
+	SUBQ DI, BX
+	CMPQ BX, $16383
+	JLE fb4_sp_next
+fb4_sp_write:
+	SHLQ $16, DX
+	LEAQ 1(AX), DI
+	ORQ DI, DX
+	MOVQ DX, 0(R13)(R10*8)
+fb4_sp_next:
+	ADDQ 48(SP), AX
+	JMP fb4_sp_loop
+fb4_ins_tail:
+	LEAQ -2(R8)(CX*1), AX
+	CMPQ AX, R9
+	JG fb4_adv_match
+	CMPQ AX, 56(SP)
+	JGE fb4_it_start
+	MOVQ 56(SP), AX
+fb4_it_start:
+	MOVQ 8(SP), BX
+fb4_it_loop:
+	CMPQ AX, R12
+	JGE fb4_adv_match
+	MOVL 0(SI)(AX*1), DX
+	CMPQ BX, $1
+	JNE fb4_it_do
+	MOVL DX, DI
+	SHRL $8, DI
+	XORL DX, DI
+	TESTL $0x00FFFFFF, DI
+	JZ fb4_it_next
+fb4_it_do:
+	MOVL $0x9e3779b1, DI
+	IMULL DX, DI
+	SHRL $18, DI
+	MOVQ 0(R13)(DI*8), R10
+	SHLQ $16, R10
+	LEAQ 1(AX), DX
+	ORQ DX, R10
+	MOVQ R10, 0(R13)(DI*8)
+	MOVL 0(SI)(AX*1), DX
+	ANDL $0xFFFFFF, DX
+	MOVL $0x1e35a7bd, DI
+	IMULL DX, DI
+	SHRL $18, DI
+	MOVQ 16(R15), R10
+	LEAQ 1(AX), DX
+	MOVW DX, 0(R10)(DI*2)
+fb4_it_next:
+	INCQ AX
+	JMP fb4_it_loop
+fb4_adv_match:
+	CMPQ CX, $4
+	JL fb4_miss_half
+	XORL R11, R11
+	JMP fb4_adv_next
+fb4_miss_half:
+	SHRL $1, R11
+fb4_adv_next:
+	ADDQ CX, R8
+	MOVQ R8, R10
+	JMP fb4_main
+fb4_no_match:
+	MOVL 184(R15), AX
+	CMPL R11, AX
+	JL fb4_step1
+	MOVL R11, DX
+	SUBL AX, DX
+	MOVL 188(R15), CX
+	SHRL CL, DX
+	ADDQ $1, DX
+	MOVL 192(R15), AX
+	CMPQ DX, AX
+	JLE fb4_step_ok
+	MOVQ AX, DX
+fb4_step_ok:
+	ADDQ DX, R8
+	CMPL R11, $512
+	JAE fb4_main
+	ADDL DX, R11
+	JMP fb4_main
+fb4_step1:
+	INCQ R8
+	CMPL R11, $512
+	JAE fb4_main
+	INCL R11
+	JMP fb4_main
+fb4_done:
+	MOVQ R8, 80(R15)
+	MOVQ R10, 112(R15)
+	MOVL R11, 160(R15)
+	RET
+
+TEXT ·flateDecodeHuffFastAsm(SB), NOSPLIT, $16-8
+	MOVQ st+0(FP), R15
+	MOVQ 0(R15), SI
+	MOVQ SI, R13
+	ADDQ 8(R15), SI
+	ADDQ 16(R15), R13
+	MOVQ 24(R15), DI
+	MOVQ DI, R12
+	MOVQ 32(R15), AX
+	ADDQ AX, DI
+	ADDQ 40(R15), R12
+	MOVQ 56(R15), BX
+	CMPQ BX, AX
+	JAE fd_hist_ge
+	SUBQ BX, AX
+	JMP fd_min_cmp
+fd_hist_ge:
+	XORQ AX, AX
+fd_min_cmp:
+	MOVQ 48(R15), BX
+	CMPQ AX, BX
+	JGE fd_min_ok
+	MOVQ BX, AX
+fd_min_ok:
+	ADDQ 24(R15), AX
+	MOVQ AX, 0(SP)
+	MOVQ 64(R15), R8
+	MOVQ 72(R15), R9
+	MOVQ 80(R15), R10
+	MOVQ 88(R15), R11
+	MOVQ $0, 96(R15)
+fd_loop:
+	CMPQ SI, R13
+	JAE fd_exit
+	CMPQ DI, R12
+	JAE fd_exit
+	CMPQ R9, $56
+	JAE fd_lit1
+	MOVQ 0(SI), AX
+	LEAQ 8(R9), CX
+	ANDQ $-8, CX
+	SHLQ CL, AX
+	SUBQ R9, CX
+	SHRQ CL, AX
+	ORQ AX, R8
+	MOVQ $63, AX
+	SUBQ R9, AX
+	SHRQ $3, AX
+	ADDQ AX, SI
+	ORQ $56, R9
+fd_lit1:
+	MOVQ R8, AX
+	ANDQ $1023, AX
+	MOVL 0(R10)(AX*4), BX
+	TESTL BX, BX
+	JNS fd_nonfast
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	SHRL $16, BX
+	MOVB BL, 0(DI)
+	INCQ DI
+	MOVQ R8, AX
+	ANDQ $1023, AX
+	MOVL 0(R10)(AX*4), BX
+	TESTL BX, BX
+	JNS fd_nonfast
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	SHRL $16, BX
+	MOVB BL, 0(DI)
+	INCQ DI
+	MOVQ R8, AX
+	ANDQ $1023, AX
+	MOVL 0(R10)(AX*4), BX
+	TESTL BX, BX
+	JNS fd_nonfast
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	SHRL $16, BX
+	MOVB BL, 0(DI)
+	INCQ DI
+	MOVQ R8, AX
+	ANDQ $1023, AX
+	MOVL 0(R10)(AX*4), BX
+	TESTL BX, BX
+	JNS fd_nonfast
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	SHRL $16, BX
+	MOVB BL, 0(DI)
+	INCQ DI
+	JMP fd_loop
+fd_nonfast:
+	MOVL BX, AX
+	SHRL $9, AX
+	ANDL $7, AX
+	CMPL AX, $5
+	JNE fd_kind_chk
+	SHRQ $10, R8
+	SUBQ $10, R9
+	MOVL BX, CX
+	SHRL $5, CX
+	ANDL $15, CX
+	MOVQ $1, DX
+	SHLQ CL, DX
+	DECQ DX
+	ANDQ R8, DX
+	SHRL $16, BX
+	ADDQ DX, BX
+	MOVL 0(R10)(BX*4), BX
+	MOVL BX, AX
+	SHRL $9, AX
+	ANDL $7, AX
+fd_kind_chk:
+	CMPL AX, $3
+	JE fd_match
+	CMPL AX, $1
+	JE fd_long_lit
+	CMPL AX, $2
+	JE fd_eob
+	JMP fd_corrupt
+fd_long_lit:
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	SHRL $16, BX
+	MOVB BL, 0(DI)
+	INCQ DI
+	JMP fd_loop
+fd_eob:
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	MOVQ $1, 96(R15)
+	JMP fd_exit
+fd_match:
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	MOVL BX, CX
+	SHRL $5, CX
+	ANDL $15, CX
+	MOVQ $1, DX
+	SHLQ CL, DX
+	DECQ DX
+	ANDQ R8, DX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	SHRL $16, BX
+	ADDQ DX, BX
+	MOVQ BX, 8(SP)
+	CMPQ R9, $28
+	JAE fd_dist_lookup
+	MOVQ 0(SI), AX
+	LEAQ 8(R9), CX
+	ANDQ $-8, CX
+	SHLQ CL, AX
+	SUBQ R9, CX
+	SHRQ CL, AX
+	ORQ AX, R8
+	MOVQ $63, AX
+	SUBQ R9, AX
+	SHRQ $3, AX
+	ADDQ AX, SI
+	ORQ $56, R9
+fd_dist_lookup:
+	MOVQ R8, AX
+	ANDQ $511, AX
+	MOVL 0(R11)(AX*4), BX
+	MOVL BX, AX
+	SHRL $9, AX
+	ANDL $7, AX
+	CMPL AX, $5
+	JNE fd_dist_chk
+	SHRQ $9, R8
+	SUBQ $9, R9
+	MOVL BX, CX
+	SHRL $5, CX
+	ANDL $15, CX
+	MOVQ $1, DX
+	SHLQ CL, DX
+	DECQ DX
+	ANDQ R8, DX
+	SHRL $16, BX
+	ADDQ DX, BX
+	MOVL 0(R11)(BX*4), BX
+	MOVL BX, AX
+	SHRL $9, AX
+	ANDL $7, AX
+fd_dist_chk:
+	CMPL AX, $4
+	JNE fd_corrupt
+	MOVQ BX, CX
+	ANDQ $31, CX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	MOVL BX, CX
+	SHRL $5, CX
+	ANDL $15, CX
+	MOVQ $1, DX
+	SHLQ CL, DX
+	DECQ DX
+	ANDQ R8, DX
+	SHRQ CL, R8
+	SUBQ CX, R9
+	SHRL $16, BX
+	ADDQ DX, BX
+	MOVQ DI, AX
+	SUBQ BX, AX
+	CMPQ AX, 0(SP)
+	JB fd_corrupt
+	MOVQ 8(SP), CX
+	CMPQ BX, $16
+	JL fd_copy_short
+	MOVOU 0(AX), X0
+	MOVOU X0, 0(DI)
+	CMPQ CX, $16
+	JLE fd_copy_adv
+	MOVQ $16, DX
+fd_copy16_loop:
+	MOVOU 0(AX)(DX*1), X0
+	MOVOU X0, 0(DI)(DX*1)
+	ADDQ $16, DX
+	CMPQ DX, CX
+	JL fd_copy16_loop
+fd_copy_adv:
+	ADDQ CX, DI
+	JMP fd_loop
+fd_copy_short:
+	CMPQ BX, $1
+	JE fd_copy_rle1
+	CMPQ BX, $8
+	JGE fd_copy8
+	CMPQ BX, $2
+	JE fd_copy_rle2
+	CMPQ BX, $4
+	JE fd_copy_rle4
+	XORQ DX, DX
+fd_copy1_loop:
+	MOVBLZX 0(AX)(DX*1), BX
+	MOVB BL, 0(DI)(DX*1)
+	INCQ DX
+	CMPQ DX, CX
+	JL fd_copy1_loop
+	ADDQ CX, DI
+	JMP fd_loop
+fd_copy_rle1:
+	MOVBLZX -1(DI), AX
+	MOVQ $0x0101010101010101, DX
+	IMULQ DX, AX
+	MOVQ AX, X0
+	PUNPCKLQDQ X0, X0
+	MOVOU X0, 0(DI)
+	CMPQ CX, $16
+	JLE fd_copy_adv
+	MOVQ $16, DX
+fd_rle1_loop:
+	MOVOU X0, 0(DI)(DX*1)
+	ADDQ $16, DX
+	CMPQ DX, CX
+	JL fd_rle1_loop
+	ADDQ CX, DI
+	JMP fd_loop
+fd_copy_rle2:
+	MOVWQZX -2(DI), AX
+	MOVQ $0x0001000100010001, DX
+	IMULQ DX, AX
+	MOVQ AX, X0
+	PUNPCKLQDQ X0, X0
+	MOVOU X0, 0(DI)
+	CMPQ CX, $16
+	JLE fd_copy_adv
+	MOVQ $16, DX
+fd_rle2_loop:
+	MOVOU X0, 0(DI)(DX*1)
+	ADDQ $16, DX
+	CMPQ DX, CX
+	JL fd_rle2_loop
+	ADDQ CX, DI
+	JMP fd_loop
+fd_copy_rle4:
+	MOVLQZX -4(DI), AX
+	MOVQ AX, DX
+	SHLQ $32, DX
+	ORQ DX, AX
+	MOVQ AX, X0
+	PUNPCKLQDQ X0, X0
+	MOVOU X0, 0(DI)
+	CMPQ CX, $16
+	JLE fd_copy_adv
+	MOVQ $16, DX
+fd_rle4_loop:
+	MOVOU X0, 0(DI)(DX*1)
+	ADDQ $16, DX
+	CMPQ DX, CX
+	JL fd_rle4_loop
+	ADDQ CX, DI
+	JMP fd_loop
+fd_copy8:
+	XORQ DX, DX
+fd_copy8_loop:
+	MOVQ 0(AX)(DX*1), BX
+	MOVQ BX, 0(DI)(DX*1)
+	ADDQ $8, DX
+	CMPQ DX, CX
+	JL fd_copy8_loop
+	ADDQ CX, DI
+	JMP fd_loop
+fd_corrupt:
+	MOVQ $2, 96(R15)
+fd_exit:
+	SUBQ 0(R15), SI
+	MOVQ SI, 8(R15)
+	SUBQ 24(R15), DI
+	MOVQ DI, AX
+	SUBQ 32(R15), AX
+	ADDQ AX, 56(R15)
+	MOVQ DI, 32(R15)
+	MOVQ R8, 64(R15)
+	MOVQ R9, 72(R15)
+	RET
+
+TEXT ·cmykToRGBA8RowAVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ count+16(FP), CX
+	VMOVDQU simdAllFF<>(SB), Y11
+	VMOVDQU simdBroadcastAlpha16<>(SB), Y12
+	VMOVDQU simdFloorDiv255MulW<>(SB), Y15
+	VMOVDQU simdAlphaFF32<>(SB), Y10
+cmyk_loop:
+	CMPQ CX, $8
+	JL cmyk_done
+	VMOVDQU 0(SI), Y0
+	VPSUBB Y0, Y11, Y0
+	VPMOVZXBW X0, Y1
+	VEXTRACTI128 $1, Y0, X2
+	VPMOVZXBW X2, Y2
+	VPSHUFB Y12, Y1, Y3
+	VPSHUFB Y12, Y2, Y4
+	VPMULLW Y3, Y1, Y1
+	VPMULLW Y4, Y2, Y2
+	VPSRLW $8, Y1, Y5
+	VPSRLW $8, Y2, Y6
+	VPADDW Y5, Y1, Y1
+	VPADDW Y6, Y2, Y2
+	VPMULHUW Y15, Y1, Y1
+	VPMULHUW Y15, Y2, Y2
+	VPSRLW $7, Y1, Y1
+	VPSRLW $7, Y2, Y2
+	VPACKUSWB Y2, Y1, Y1
+	VPERMQ $0xD8, Y1, Y1
+	VPOR Y10, Y1, Y1
+	VMOVDQU Y1, 0(DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JNZ cmyk_loop
+cmyk_done:
+	VZEROUPPER
+	RET
+
+TEXT ·mipmapOddXRGBA8AVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ dstW+16(FP), R8
+	MOVL half+24(FP), AX
+	VMOVD AX, X11
+	VPBROADCASTD X11, Y11
+	MOVL mul32+28(FP), AX
+	VMOVD AX, X15
+	VPBROADCASTD X15, Y15
+	MOVL R8, AX
+	VMOVD AX, X13
+	VPBROADCASTD X13, Y13
+	VMOVD AX, X12
+	VPBROADCASTD X12, X12
+	DECL AX
+	VMOVD AX, X3
+	VPBROADCASTD X3, X3
+	VINSERTI128 $1, X3, Y12, Y12
+	MOVL $1, AX
+	VMOVD AX, X14
+	VPBROADCASTD X14, X14
+	MOVL $2, AX
+	VMOVD AX, X3
+	VPBROADCASTD X3, X3
+	VINSERTI128 $1, X3, Y14, Y14
+	VPBROADCASTD simdTwoD<>(SB), Y9
+	MOVQ R8, CX
+	ANDQ $-2, CX
+	JZ moddx_done
+moddx_loop:
+	MOVQ 0(SI), AX
+	MOVQ 8(SI), DX
+	MOVL 16(SI), R10
+	MOVL AX, R11
+	MOVL DX, R12
+	SHLQ $32, R12
+	ORQ R12, R11
+	VMOVQ R11, X0
+	VPMOVZXBD X0, Y0
+	SHRQ $32, AX
+	MOVQ DX, R12
+	SHRQ $32, R12
+	SHLQ $32, R12
+	ORQ R12, AX
+	VMOVQ AX, X1
+	VPMOVZXBD X1, Y1
+	MOVL DX, R11
+	SHLQ $32, R10
+	ORQ R10, R11
+	VMOVQ R11, X2
+	VPMOVZXBD X2, Y2
+	VPMULLD Y12, Y0, Y0
+	VPMULLD Y13, Y1, Y1
+	VPMULLD Y14, Y2, Y2
+	VPADDD Y1, Y0, Y0
+	VPADDD Y2, Y0, Y0
+	VPADDD Y11, Y0, Y0
+	VPMULUDQ Y15, Y0, Y3
+	VPSRLQ $32, Y3, Y3
+	VPSRLQ $32, Y0, Y4
+	VPMULUDQ Y15, Y4, Y4
+	VPBLENDD $0xAA, Y4, Y3, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPACKUSDW X1, X0, X0
+	VPACKUSWB X0, X0, X0
+	VMOVQ X0, 0(DI)
+	ADDQ $16, SI
+	ADDQ $8, DI
+	VPSUBD Y9, Y12, Y12
+	VPADDD Y9, Y14, Y14
+	SUBQ $2, CX
+	JNZ moddx_loop
+moddx_done:
+	VZEROUPPER
+	RET
+
+TEXT ·mipmapOddYRGBA8AVX2(SB), NOSPLIT, $0-60
+	MOVQ dst+0(FP), DI
+	MOVQ r0+8(FP), SI
+	MOVQ r1+16(FP), R8
+	MOVQ r2+24(FP), R9
+	MOVQ nBytes+32(FP), CX
+	MOVL w0+40(FP), AX
+	VMOVD AX, X12
+	VPBROADCASTD X12, Y12
+	MOVL w1+44(FP), AX
+	VMOVD AX, X13
+	VPBROADCASTD X13, Y13
+	MOVL w2+48(FP), AX
+	VMOVD AX, X14
+	VPBROADCASTD X14, Y14
+	MOVL half+52(FP), AX
+	VMOVD AX, X11
+	VPBROADCASTD X11, Y11
+	MOVL mul32+56(FP), AX
+	VMOVD AX, X15
+	VPBROADCASTD X15, Y15
+moddy_loop:
+	CMPQ CX, $16
+	JL moddy_done
+	VPMOVZXBD 0(SI), Y0
+	VPMULLD Y12, Y0, Y0
+	VPMOVZXBD 0(R8), Y2
+	VPMULLD Y13, Y2, Y2
+	VPADDD Y2, Y0, Y0
+	VPMOVZXBD 0(R9), Y2
+	VPMULLD Y14, Y2, Y2
+	VPADDD Y2, Y0, Y0
+	VPADDD Y11, Y0, Y0
+	VPMULUDQ Y15, Y0, Y3
+	VPSRLQ $32, Y3, Y3
+	VPSRLQ $32, Y0, Y4
+	VPMULUDQ Y15, Y4, Y4
+	VPBLENDD $0xAA, Y4, Y3, Y0
+	VPMOVZXBD 8(SI), Y1
+	VPMULLD Y12, Y1, Y1
+	VPMOVZXBD 8(R8), Y2
+	VPMULLD Y13, Y2, Y2
+	VPADDD Y2, Y1, Y1
+	VPMOVZXBD 8(R9), Y2
+	VPMULLD Y14, Y2, Y2
+	VPADDD Y2, Y1, Y1
+	VPADDD Y11, Y1, Y1
+	VPMULUDQ Y15, Y1, Y3
+	VPSRLQ $32, Y3, Y3
+	VPSRLQ $32, Y1, Y4
+	VPMULUDQ Y15, Y4, Y4
+	VPBLENDD $0xAA, Y4, Y3, Y1
+	VPACKUSDW Y1, Y0, Y0
+	VPERMQ $0xD8, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPACKUSWB X1, X0, X0
+	VMOVDQU X0, 0(DI)
+	ADDQ $16, SI
+	ADDQ $16, R8
+	ADDQ $16, R9
+	ADDQ $16, DI
+	SUBQ $16, CX
+	JNZ moddy_loop
+moddy_done:
 	VZEROUPPER
 	RET

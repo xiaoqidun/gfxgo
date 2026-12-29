@@ -36,6 +36,36 @@ func adler32AVX2(s1, s2 uint32, p *byte, n int) uint32
 //go:noescape
 func packRGBAtoRGB24AVX2(dst, src *byte, count int)
 
+// packRGBAtoGray8AVX2 使用AVX2内核将灰度RGBA像素批量紧凑打包为8位灰度序列
+//
+//go:noescape
+func packRGBAtoGray8AVX2(dst, src *byte, count int)
+
+// unpackGray8ToRGBA8AVX2 使用AVX2内核将8位灰度行批量展开为不透明RGBA8行
+//
+//go:noescape
+func unpackGray8ToRGBA8AVX2(dst, src *byte, count int)
+
+// flateDecodeHuffFastAsm 使用amd64全寄存器与SSE2宽字拷贝内核执行DEFLATE Huffman高速解压热循环
+//
+//go:noescape
+func flateDecodeHuffFastAsm(st *flateDecodeFastState)
+
+// flateSlideHashAVX2 使用AVX2饱和减法将16位DEFLATE哈希表偏移整体滑移shift字节
+//
+//go:noescape
+func flateSlideHashAVX2(tbl *uint16, n int, shift uint32)
+
+// flateFastScanAsm 使用amd64全寄存器热循环执行Level 1..3快速LZ77匹配扫描与序列发射
+//
+//go:noescape
+func flateFastScanAsm(st *flateFastScanState)
+
+// flateBucket4ScanAsm 使用amd64全寄存器热循环执行Level 4..5紧凑64-bit 4路桶LZ77扫描与序列发射
+//
+//go:noescape
+func flateBucket4ScanAsm(st *flateBucket4ScanState)
+
 // pngRowNoneSADAVX2 使用AVX2内核按64字节步进计算None滤波行带提前剪枝SAD
 //
 //go:noescape
@@ -70,6 +100,16 @@ func blendSolidSpanAVX2(dst *byte, srcRGBA uint32, inv uint32, count int)
 //
 //go:noescape
 func blitGlyphRectSolidAVX2(dst *byte, dstStride int, alpha *byte, alphaStride int, srcRGBA uint32, w, h int, dstOpaque uint32)
+
+// blitGlyphRectAlphaAVX2 使用AVX2内核整块执行半透明预乘纯色字形2D矩形Alpha8覆盖率SrcOver合成
+//
+//go:noescape
+func blitGlyphRectAlphaAVX2(dst *byte, dstStride int, alpha *byte, alphaStride int, srcRGBA uint32, w, h int)
+
+// blitGlyphRunSolidAVX2 使用AVX2单次调用批量执行多个已裁剪不透明纯色字形2D矩形合成
+//
+//go:noescape
+func blitGlyphRunSolidAVX2(items *glyphBlitItem, count int, dstStride int, srcRGBA uint32, dstOpaque uint32)
 
 // blendPremulRowAVX2 使用AVX2内核执行预乘RGBA8源行SrcOver合成
 //
@@ -341,6 +381,21 @@ func sampleAffineBilinearRGBA8AVX2(dst, src *byte, srcStride int, uFix, vFix, du
 //go:noescape
 func fillTwoCircleRadialGradSpanAVX2(dst *byte, lut *uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int)
 
+// cmykToRGBA8RowAVX2 使用AVX2 8像素无除法VPMULHUW内核将CMYK像素行转换为不透明RGBA8行
+//
+//go:noescape
+func cmykToRGBA8RowAVX2(dst, src *byte, count int)
+
+// mipmapOddXRGBA8AVX2 使用AVX2 2像素VPMULUDQ无除法内核执行奇数宽RGBA8水平面积降采
+//
+//go:noescape
+func mipmapOddXRGBA8AVX2(dst, src *byte, dstW int, half, mul32 uint32)
+
+// mipmapOddYRGBA8AVX2 使用AVX2 16字节VPMULUDQ无除法内核执行奇数高三行RGBA8垂直面积降采
+//
+//go:noescape
+func mipmapOddYRGBA8AVX2(dst, r0, r1, r2 *byte, nBytes int, w0, w1, w2, half, mul32 uint32)
+
 // simdAdler32Update 优先通过AVX2内核增量更新Adler-32校验和并自动处理不足32字节尾段
 // 入参: adler 当前校验和, p 待累加字节切片
 // 返回: uint32 更新后校验和
@@ -374,6 +429,86 @@ func simdPackRGBAtoRGB24(dst, src []byte, count int) {
 	if vec < count {
 		simdPackRGBAtoRGB24Generic(dst[vec*3:], src[vec*4:], count-vec)
 	}
+}
+
+// simdPackRGBAtoGray8 优先通过AVX2 16像素内核将灰度RGBA像素打包为8位灰度序列
+// 入参: dst 输出Gray8切片, src 源RGBA切片, count 像素数
+func simdPackRGBAtoGray8(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 16 {
+		simdPackRGBAtoGray8Generic(dst, src, count)
+		return
+	}
+	_ = dst[count-1]
+	_ = src[count*4-1]
+	vec := count &^ 15
+	packRGBAtoGray8AVX2(&dst[0], &src[0], vec)
+	if vec < count {
+		simdPackRGBAtoGray8Generic(dst[vec:], src[vec*4:], count-vec)
+	}
+}
+
+// simdUnpackGray8ToRGBA8 优先通过AVX2 8像素内核将8位灰度行展开为不透明RGBA8行
+// 入参: dst 目标RGBA8切片, src 源Gray8切片, count 像素数
+func simdUnpackGray8ToRGBA8(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdUnpackGray8ToRGBA8Generic(dst, src, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count-1]
+	vec := count &^ 7
+	unpackGray8ToRGBA8AVX2(&dst[0], &src[0], vec)
+	if vec < count {
+		simdUnpackGray8ToRGBA8Generic(dst[vec*4:], src[vec:], count-vec)
+	}
+}
+
+// simdFlateDecodeHuffFast 调用amd64全寄存器汇编内核执行DEFLATE Huffman高速解压热循环
+// 入参: st 解压状态
+// 返回: bool 恒为true
+func simdFlateDecodeHuffFast(st *flateDecodeFastState) bool {
+	flateDecodeHuffFastAsm(st)
+	return true
+}
+
+// simdFlateSlideHash 优先通过AVX2 VPSUBUSW内核滑移16位DEFLATE哈希表偏移
+// 入参: tbl 待滑移哈希表切片, shift 滑窗字节数
+func simdFlateSlideHash(tbl []uint16, shift uint16) {
+	n := len(tbl)
+	if n == 0 || shift == 0 {
+		return
+	}
+	if !simdHasAVX2 || n < 32 {
+		simdFlateSlideHashGeneric(tbl, shift)
+		return
+	}
+	vec := n &^ 31
+	flateSlideHashAVX2(&tbl[0], vec, uint32(shift))
+	if vec < n {
+		simdFlateSlideHashGeneric(tbl[vec:], shift)
+	}
+}
+
+// simdFlateFastScan 调用amd64全寄存器汇编内核执行Level 1..3快速LZ77扫描与序列发射
+// 入参: st 扫描状态
+// 返回: bool 恒为true
+func simdFlateFastScan(st *flateFastScanState) bool {
+	flateFastScanAsm(st)
+	return true
+}
+
+// simdFlateBucket4Scan 调用amd64全寄存器汇编内核执行Level 4..5紧凑64-bit 4路桶LZ77扫描与序列发射
+// 入参: st 扫描状态
+// 返回: bool 恒为true
+func simdFlateBucket4Scan(st *flateBucket4ScanState) bool {
+	flateBucket4ScanAsm(st)
+	return true
 }
 
 // simdPNGRowNoneSAD 优先通过AVX2内核计算None滤波行带提前剪枝SAD
@@ -498,7 +633,7 @@ func simdBlendSolidSpan(dst []byte, sr, sg, sb, sa uint8, count int) {
 	}
 }
 
-// simdBlitGlyphRectSolid 优先通过AVX2整块2D内核（含4px与单像素XMM尾段）执行不透明纯色字形矩形合成
+// simdBlitGlyphRectSolid 优先通过AVX2整块2D内核（含白底零乘法快路径、VPMULHUW精确div255与4px/1px尾段）执行不透明纯色字形矩形合成
 // 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, r/g/b 源颜色, w 宽度, h 高度, dstOpaque 目标表面是否全不透明
 func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride int, r, g, b uint8, w, h int, dstOpaque bool) {
 	if w <= 0 || h <= 0 {
@@ -516,6 +651,41 @@ func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride
 		opFlag = 1
 	}
 	blitGlyphRectSolidAVX2(&dst[0], dstStride, &alpha[0], alphaStride, srcRGBA, w, h, opFlag)
+}
+
+// simdBlitGlyphRectAlpha 优先通过AVX2整块2D内核执行半透明预乘纯色字形矩形SrcOver合成
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, sr/sg/sb/sa 源预乘RGBA, w 宽度, h 高度
+func simdBlitGlyphRectAlpha(dst []byte, dstStride int, alpha []byte, alphaStride int, sr, sg, sb, sa uint8, w, h int) {
+	if w <= 0 || h <= 0 || sa == 0 {
+		return
+	}
+	if !simdHasAVX2 {
+		simdBlitGlyphRectAlphaGeneric(dst, dstStride, alpha, alphaStride, sr, sg, sb, sa, w, h)
+		return
+	}
+	_ = dst[(h-1)*dstStride+w*4-1]
+	_ = alpha[(h-1)*alphaStride+w-1]
+	srcRGBA := uint32(sr) | uint32(sg)<<8 | uint32(sb)<<16 | uint32(sa)<<24
+	blitGlyphRectAlphaAVX2(&dst[0], dstStride, &alpha[0], alphaStride, srcRGBA, w, h)
+}
+
+// simdBlitGlyphRunSolid 优先通过AVX2单次调用批量贴图多个已裁剪不透明纯色字形以消除重复常量加载与VZEROUPPER开销
+// 入参: items 待贴图字形项切片, dstStride 目标行字节跨度, r/g/b 源不透明RGB, dstOpaque 目标表面是否全不透明
+func simdBlitGlyphRunSolid(items []glyphBlitItem, dstStride int, r, g, b uint8, dstOpaque bool) {
+	n := len(items)
+	if n == 0 {
+		return
+	}
+	if !simdHasAVX2 {
+		simdBlitGlyphRunSolidGeneric(items, dstStride, r, g, b, dstOpaque)
+		return
+	}
+	srcRGBA := uint32(r) | uint32(g)<<8 | uint32(b)<<16 | 0xFF000000
+	var opFlag uint32
+	if dstOpaque {
+		opFlag = 1
+	}
+	blitGlyphRunSolidAVX2(&items[0], n, dstStride, srcRGBA, opFlag)
 }
 
 // simdBlendPremulRow 优先通过AVX2 8像素并行内核执行预乘RGBA8行SrcOver合成
@@ -1530,5 +1700,79 @@ func simdFillTwoCircleRadialGradSpan(dst []byte, lut *[1024]uint32, p *twoCircle
 	if vec < count {
 		fv := float64(vec)
 		simdFillTwoCircleRadialGradSpanGeneric(dst[vec*4:], lut, p, lx+fv*p.m0, ly+fv*p.m3, count-vec)
+	}
+}
+
+// simdCMYKToRGBA8Row 优先通过AVX2 8像素无除法内核将CMYK像素行精确转换为不透明RGBA8行
+// 入参: dst 目标RGBA8行切片, src 源CMYK行切片, count 像素数
+func simdCMYKToRGBA8Row(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdCMYKToRGBA8RowGeneric(dst, src, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	vec := count &^ 7
+	cmykToRGBA8RowAVX2(&dst[0], &src[0], vec)
+	if vec < count {
+		simdCMYKToRGBA8RowGeneric(dst[vec*4:], src[vec*4:], count-vec)
+	}
+}
+
+// simdMipmapOddXRGBA8 优先通过AVX2定点倒数乘子内核执行奇数宽RGBA8水平降采
+// 入参: dst 目标RGBA8行, src 源RGBA8行, srcW 源宽(2*dstW+1), dstW 目标宽
+func simdMipmapOddXRGBA8(dst, src []byte, srcW, dstW int) {
+	if dstW <= 0 {
+		return
+	}
+	den := uint32(srcW)
+	if !simdHasAVX2 || dstW < 2 || den > 4096 {
+		simdMipmapOddXRGBA8Generic(dst, src, srcW, dstW)
+		return
+	}
+	_ = dst[dstW*4-1]
+	_ = src[srcW*4-1]
+	half := den >> 1
+	mul32 := uint32(((uint64(1) << 32) + uint64(den) - 1) / uint64(den))
+	mipmapOddXRGBA8AVX2(&dst[0], &src[0], dstW, half, mul32)
+	if dstW&1 != 0 {
+		j := dstW - 1
+		w0 := uint32(1)
+		w1 := uint32(dstW)
+		w2 := uint32(dstW)
+		so := j * 8
+		do := j * 4
+		mul := uint64(mul32)
+		dst[do] = uint8((uint64(uint32(src[so])*w0+uint32(src[so+4])*w1+uint32(src[so+8])*w2+half) * mul) >> 32)
+		dst[do+1] = uint8((uint64(uint32(src[so+1])*w0+uint32(src[so+5])*w1+uint32(src[so+9])*w2+half) * mul) >> 32)
+		dst[do+2] = uint8((uint64(uint32(src[so+2])*w0+uint32(src[so+6])*w1+uint32(src[so+10])*w2+half) * mul) >> 32)
+		dst[do+3] = uint8((uint64(uint32(src[so+3])*w0+uint32(src[so+7])*w1+uint32(src[so+11])*w2+half) * mul) >> 32)
+	}
+}
+
+// simdMipmapOddYRGBA8 优先通过AVX2定点倒数乘子内核执行奇数高三行RGBA8垂直降采
+// 入参: dst 目标行, r0/r1/r2 连续三行源数据, dstW 像素宽, w0/w1/w2 权重, den 总权重分母
+func simdMipmapOddYRGBA8(dst, r0, r1, r2 []byte, dstW int, w0, w1, w2, den uint32) {
+	if dstW <= 0 {
+		return
+	}
+	if !simdHasAVX2 || dstW < 4 || den > 4096 {
+		simdMipmapOddYRGBA8Generic(dst, r0, r1, r2, dstW, w0, w1, w2, den)
+		return
+	}
+	n := dstW * 4
+	_ = dst[n-1]
+	_ = r0[n-1]
+	_ = r1[n-1]
+	_ = r2[n-1]
+	half := den >> 1
+	mul32 := uint32(((uint64(1) << 32) + uint64(den) - 1) / uint64(den))
+	vecB := n &^ 15
+	mipmapOddYRGBA8AVX2(&dst[0], &r0[0], &r1[0], &r2[0], vecB, w0, w1, w2, half, mul32)
+	if vecB < n {
+		simdMipmapOddYRGBA8Generic(dst[vecB:], r0[vecB:], r1[vecB:], r2[vecB:], (n-vecB)>>2, w0, w1, w2, den)
 	}
 }

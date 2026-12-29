@@ -22,7 +22,7 @@ import (
 	"sync/atomic"
 )
 
-// 字形Alpha8位图缓存的分片数、默认容量、尺寸阈值与线性矩阵量化倍率常量
+// 字形Alpha8位图缓存的分片数、默认容量、尺寸阈值、线性矩阵量化倍率与无指针Slab规格常量
 const (
 	glyphCacheShards       = 16
 	defaultGlyphCacheBytes = 16 << 20
@@ -31,6 +31,8 @@ const (
 	glyphMatQuantScale     = 4096.0
 	glyphMatQuantLimit     = 5e5
 	glyphEntryOverhead     = 96
+	glyphSlabSize          = 64 << 10
+	glyphSlabMaxAlloc      = 8 << 10
 )
 
 // defaultGlyphCache 保存全局共享的16MiB默认字形缓存实例
@@ -94,7 +96,7 @@ type glyphCacheNode struct {
 	referenced atomic.Bool
 }
 
-// glyphCacheShard 管理单个并发分片的读写锁哈希索引、侵入式Clock LRU链表与内存上限
+// glyphCacheShard 管理单个并发分片的读写锁哈希索引、侵入式Clock LRU链表、无指针Alpha Slab与内存上限
 type glyphCacheShard struct {
 	mu       sync.RWMutex
 	items    map[glyphCacheKey]*glyphCacheNode
@@ -102,6 +104,8 @@ type glyphCacheShard struct {
 	tail     *glyphCacheNode
 	curBytes int64
 	maxBytes int64
+	slab     []byte
+	slabOff  int
 }
 
 // GlyphCache 提供并发安全、16分片有界Clock LRU的字形Alpha8位图缓存，读命中仅加读锁并支持1/4子像素定位精度
@@ -210,41 +214,27 @@ func prepareGlyphRasterSpec(p Path, linMat Matrix, subXY uint8) (Matrix, image.R
 	return subMat, pb, true, true
 }
 
-// rasterizeGlyphBitmap 将已校验包围盒的字形轮廓解析光栅化并紧凑裁剪为只读Alpha8位图
-// 入参: p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差, rawBuf 可选复用临时缓冲指针
+// rasterizeGlyphBitmap 将已校验包围盒的字形轮廓解析光栅化，先算紧凑盒再直接写入无指针Slab目标切片，零clear(raw)与二次拷贝
+// 入参: c 可选字形缓存（用于从分片64KB无指针Slab切分alpha）, shard 缓存分片索引, p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差
 // 返回: *glyphBitmap 紧凑裁剪后的只读字形位图
-func rasterizeGlyphBitmap(p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64, rawBuf *[]byte) *glyphBitmap {
-	w, h := pb.Dx(), pb.Dy()
+func rasterizeGlyphBitmap(c *GlyphCache, shard int, p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64) *glyphBitmap {
 	ras := acquireRasterizer(pb)
 	ras.addPath(p, subMat, tol)
-	need := w * h
-	var raw []byte
-	if rawBuf != nil {
-		if cap(*rawBuf) < need {
-			*rawBuf = make([]byte, need)
-		}
-		raw = (*rawBuf)[:need]
-		clear(raw)
-	} else {
-		raw = make([]byte, need)
-	}
-	minX, minY, maxX, maxY := ras.sweepToAlphaMask(rule, raw, w, pb.Min, nil)
-	releaseRasterizer(ras)
+	minX, minY, maxX, maxY := ras.tightAlphaBounds(rule)
 	if minX > maxX || minY > maxY {
+		releaseRasterizer(ras)
 		return &glyphBitmap{}
 	}
 	tw := maxX - minX + 1
 	th := maxY - minY + 1
 	var alpha []byte
-	if tw == w && th == h && rawBuf == nil {
-		alpha = raw
+	if c != nil {
+		alpha = c.allocAlpha(shard, tw*th)
 	} else {
 		alpha = make([]byte, tw*th)
-		for y := range th {
-			srcOff := (minY+y)*w + minX
-			copy(alpha[y*tw:(y+1)*tw], raw[srcOff:srcOff+tw])
-		}
 	}
+	ras.sweepToCompactAlphaMask(rule, alpha, minX, minY, maxX, maxY)
+	releaseRasterizer(ras)
 	return &glyphBitmap{
 		offsetX: pb.Min.X + minX,
 		offsetY: pb.Min.Y + minY,
@@ -272,37 +262,15 @@ func blitGlyphAlpha8RGBA8(dst *Surface, origin image.Point, tileRect, clipRect i
 	bmW := bm.width
 	alpha := bm.alpha
 	if blend == BlendNormal && clipMask == nil {
+		spanW := draw.Max.X - draw.Min.X
+		spanH := draw.Max.Y - draw.Min.Y
+		dstOff := (draw.Min.Y-origin.Y)*dst.Stride + (draw.Min.X-origin.X)*4
+		srcOff := (draw.Min.Y-y0)*bmW + (draw.Min.X - x0)
 		if px.A == 255 {
-			spanW := draw.Max.X - draw.Min.X
-			spanH := draw.Max.Y - draw.Min.Y
-			dstOff := (draw.Min.Y-origin.Y)*dst.Stride + (draw.Min.X-origin.X)*4
-			srcOff := (draw.Min.Y-y0)*bmW + (draw.Min.X - x0)
 			simdBlitGlyphRectSolid(dst.Data[dstOff:], dst.Stride, alpha[srcOff:], bmW, px.R, px.G, px.B, spanW, spanH, dst.Opaque)
 			return
 		}
-		for y := draw.Min.Y; y < draw.Max.Y; y++ {
-			dRow := dst.Data[(y-origin.Y)*dst.Stride:]
-			aRow := alpha[(y-y0)*bmW:]
-			x := draw.Min.X
-			for x < draw.Max.X {
-				a := aRow[x-x0]
-				if a == 0 {
-					x++
-					continue
-				}
-				if a == 255 {
-					runStart := x
-					x++
-					for x < draw.Max.X && aRow[x-x0] == 255 {
-						x++
-					}
-					blendSolidSpanRGBA8(dRow[(runStart-origin.X)*4:], px.R, px.G, px.B, px.A, 255, x-runStart)
-					continue
-				}
-				blendPixelRGBA8(dRow[(x-origin.X)*4:], px.R, px.G, px.B, px.A, a, BlendNormal)
-				x++
-			}
-		}
+		simdBlitGlyphRectAlpha(dst.Data[dstOff:], dst.Stride, alpha[srcOff:], bmW, px.R, px.G, px.B, px.A, spanW, spanH)
 		return
 	}
 	tw := tileRect.Dx()
@@ -435,7 +403,8 @@ func blitGlyphAlpha8FloatClipRGBA8(dst *Surface, origin image.Point, clipRect im
 	rightX := draw.Min.X + ex1
 	midX0 := draw.Min.X + midStart
 	midX1 := draw.Min.X + midEnd
-	fastMid := blend == BlendNormal && px.A == 255
+	fastMidSolid := blend == BlendNormal && px.A == 255
+	fastMidAlpha := blend == BlendNormal && px.A < 255
 	for row := ey0; row <= ey1; row++ {
 		yStart := max(fy0, int64(row)<<aaShift)
 		yEnd := min(fy1, int64(row+1)<<aaShift)
@@ -457,8 +426,10 @@ func blitGlyphAlpha8FloatClipRGBA8(dst *Surface, origin image.Point, clipRect im
 		}
 		if midStart < midEnd {
 			mc := rectCoverage256(hCov, aaScale)
-			if mc == 255 && fastMid {
+			if mc == 255 && fastMidSolid {
 				simdBlitGlyphRectSolid(dRow[(midX0-origin.X)*4:], dst.Stride, aRow[midX0-x0:], bmW, px.R, px.G, px.B, midX1-midX0, 1, dst.Opaque)
+			} else if mc == 255 && fastMidAlpha {
+				simdBlitGlyphRectAlpha(dRow[(midX0-origin.X)*4:], dst.Stride, aRow[midX0-x0:], bmW, px.R, px.G, px.B, px.A, midX1-midX0, 1)
 			} else if mc > 0 {
 				for x := midX0; x < midX1; x++ {
 					a := aRow[x-x0]
@@ -505,8 +476,56 @@ func (c *GlyphCache) Clear() {
 		s.items = nil
 		s.head = nil
 		s.tail = nil
+		s.slab = nil
+		s.slabOff = 0
 		s.mu.Unlock()
 	}
+}
+
+// allocAlpha 从指定分片的64KB无指针Slab切分已清零的字形Alpha8切片以降低小对象堆碎片与GC扫描开销
+// 入参: shard 分片索引, n 所需字节数
+// 返回: []byte 长度为n且容量锁定为n的清零字节切片
+func (c *GlyphCache) allocAlpha(shard, n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	if n > glyphSlabMaxAlloc {
+		return make([]byte, n)
+	}
+	s := &c.shards[shard&(glyphCacheShards-1)]
+	s.mu.Lock()
+	if s.slabOff+n > len(s.slab) {
+		slabCap := min(glyphSlabSize, max(int(s.maxBytes), 4096))
+		if slabCap < n {
+			slabCap = n
+		}
+		s.slab = make([]byte, slabCap)
+		s.slabOff = 0
+	}
+	off := s.slabOff
+	s.slabOff = off + n
+	out := s.slab[off : off+n : off+n]
+	s.mu.Unlock()
+	return out
+}
+
+// lookupShardChain 仅加一次分片读锁批量查询挂在该分片静态链表上的全部字形缓存键，降低高频字形批编译锁竞争
+// 入参: shard 分片索引, head 链头批内下标, next 链节点next数组, keys 批内缓存键数组, out 命中位图输出数组
+func (c *GlyphCache) lookupShardChain(shard int, head int8, next *[64]int8, keys *[64]glyphCacheKey, out *[64]*glyphBitmap) {
+	s := &c.shards[shard]
+	s.mu.RLock()
+	items := s.items
+	if items != nil {
+		for idx := head; idx >= 0; idx = next[idx] {
+			if node, ok := items[keys[idx]]; ok {
+				if !node.referenced.Load() {
+					node.referenced.Store(true)
+				}
+				out[idx] = node.bm
+			}
+		}
+	}
+	s.mu.RUnlock()
 }
 
 // Bytes 返回字形缓存当前估算占用的总字节数
@@ -582,37 +601,6 @@ func (c *GlyphCache) put(k glyphCacheKey, bm *glyphBitmap) *glyphBitmap {
 	c.totalBytes.Add(entryBytes)
 	s.mu.Unlock()
 	return bm
-}
-
-// lookupOrRasterize 查询或按需解析光栅化单个字形的Alpha8覆盖率位图
-// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调
-// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化（false表示超大字号需回退精确矢量路径）
-func (c *GlyphCache) lookupOrRasterize(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc) (*glyphBitmap, bool) {
-	return c.lookupOrRasterizeWithBuf(key, linMat, subXY, rule, tol, outline, nil)
-}
-
-// lookupOrRasterizeWithBuf 查询或按需解析光栅化单个字形的Alpha8位图，支持复用工作区临时raw缓冲消除miss堆分配
-// 入参: key 缓存键, linMat 线性2x2矩阵, subXY 打包1/4子像素相位, rule 填充规则, tol 曲线平直容差, outline 轮廓回调, rawBuf 可选复用临时缓冲指针
-// 返回: *glyphBitmap 字形位图（空轮廓为width=0）, bool 是否命中或成功光栅化
-func (c *GlyphCache) lookupOrRasterizeWithBuf(key glyphCacheKey, linMat Matrix, subXY uint8, rule FillRule, tol float64, outline GlyphOutlineFunc, rawBuf *[]byte) (*glyphBitmap, bool) {
-	if bm, ok := c.get(key); ok {
-		return bm, true
-	}
-	if outline == nil {
-		return &glyphBitmap{}, true
-	}
-	p, ok := outline(key.gid)
-	if !ok || p.Empty() {
-		return c.put(key, &glyphBitmap{}), true
-	}
-	subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, subXY)
-	if !cacheable {
-		return nil, false
-	}
-	if !nonEmpty {
-		return c.put(key, &glyphBitmap{}), true
-	}
-	return c.put(key, rasterizeGlyphBitmap(p, subMat, pb, rule, tol, rawBuf)), true
 }
 
 // pushFront 将新节点插入分片LRU双向链表表头

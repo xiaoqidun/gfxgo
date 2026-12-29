@@ -29,6 +29,45 @@ func simdPackRGBAtoRGB24(dst, src []byte, count int) {
 	simdPackRGBAtoRGB24Generic(dst, src, count)
 }
 
+// simdPackRGBAtoGray8 调度纯Go回退RGBA到Gray8打包
+// 入参: dst 输出Gray8切片, src 源RGBA切片, count 像素数
+func simdPackRGBAtoGray8(dst, src []byte, count int) {
+	simdPackRGBAtoGray8Generic(dst, src, count)
+}
+
+// simdUnpackGray8ToRGBA8 调度纯Go回退Gray8到不透明RGBA8行展开
+// 入参: dst 目标RGBA8切片, src 源Gray8切片, count 像素数
+func simdUnpackGray8ToRGBA8(dst, src []byte, count int) {
+	simdUnpackGray8ToRGBA8Generic(dst, src, count)
+}
+
+// simdFlateDecodeHuffFast 在非amd64/arm64平台返回false回退纯Go无分支64-bit解压热循环
+// 入参: st 解压状态
+// 返回: bool 恒为false
+func simdFlateDecodeHuffFast(_ *flateDecodeFastState) bool {
+	return false
+}
+
+// simdFlateSlideHash 调度纯Go回退16位DEFLATE哈希表饱和滑窗
+// 入参: tbl 待滑移哈希表切片, shift 滑窗字节数
+func simdFlateSlideHash(tbl []uint16, shift uint16) {
+	simdFlateSlideHashGeneric(tbl, shift)
+}
+
+// simdFlateFastScan 在非amd64平台返回false回退纯Go快速LZ77扫描
+// 入参: st 扫描状态
+// 返回: bool 恒为false
+func simdFlateFastScan(_ *flateFastScanState) bool {
+	return false
+}
+
+// simdFlateBucket4Scan 在非amd64平台返回false回退纯Go 4路桶LZ77扫描
+// 入参: st 扫描状态
+// 返回: bool 恒为false
+func simdFlateBucket4Scan(_ *flateBucket4ScanState) bool {
+	return false
+}
+
 // simdPNGRowNoneSAD 调度纯Go回退None滤波行带剪枝SAD计算
 // 入参: cur 当前行字节切片, limit 剪枝阈值
 // 返回: uint32 累计SAD
@@ -73,6 +112,18 @@ func simdBlendSolidSpan(dst []byte, sr, sg, sb, sa uint8, count int) {
 // 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, r/g/b 源颜色, w 宽度, h 高度, dstOpaque 目标表面是否全不透明
 func simdBlitGlyphRectSolid(dst []byte, dstStride int, alpha []byte, alphaStride int, r, g, b uint8, w, h int, dstOpaque bool) {
 	simdBlitGlyphRectSolidGeneric(dst, dstStride, alpha, alphaStride, r, g, b, w, h, dstOpaque)
+}
+
+// simdBlitGlyphRectAlpha 调度纯Go回退半透明预乘纯色字形2D矩形SrcOver合成
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, sr/sg/sb/sa 源预乘RGBA, w 宽度, h 高度
+func simdBlitGlyphRectAlpha(dst []byte, dstStride int, alpha []byte, alphaStride int, sr, sg, sb, sa uint8, w, h int) {
+	simdBlitGlyphRectAlphaGeneric(dst, dstStride, alpha, alphaStride, sr, sg, sb, sa, w, h)
+}
+
+// simdBlitGlyphRunSolid 调度纯Go回退不透明纯色字形批贴图
+// 入参: items 待贴图字形项切片, dstStride 目标行字节跨度, r/g/b 源不透明RGB, dstOpaque 目标表面是否全不透明
+func simdBlitGlyphRunSolid(items []glyphBlitItem, dstStride int, r, g, b uint8, dstOpaque bool) {
+	simdBlitGlyphRunSolidGeneric(items, dstStride, r, g, b, dstOpaque)
 }
 
 // simdBlendPremulRow 调度纯Go回退预乘RGBA8行SrcOver合成
@@ -380,4 +431,22 @@ func simdSampleAffineBilinearRGBA8(dst, src []byte, srcStride int, uFix, vFix, d
 // 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 双圆渐变预计算参数, lx/ly 初始局部坐标, count 像素数
 func simdFillTwoCircleRadialGradSpan(dst []byte, lut *[1024]uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int) {
 	simdFillTwoCircleRadialGradSpanGeneric(dst, lut, p, lx, ly, count)
+}
+
+// simdCMYKToRGBA8Row 调度纯Go回退CMYK到不透明RGBA8行无除法精确转换
+// 入参: dst 目标RGBA8行切片, src 源CMYK行切片, count 像素数
+func simdCMYKToRGBA8Row(dst, src []byte, count int) {
+	simdCMYKToRGBA8RowGeneric(dst, src, count)
+}
+
+// simdMipmapOddXRGBA8 调度纯Go回退奇数宽RGBA8定点倒数水平降采
+// 入参: dst 目标RGBA8行, src 源RGBA8行, srcW 源宽(2*dstW+1), dstW 目标宽
+func simdMipmapOddXRGBA8(dst, src []byte, srcW, dstW int) {
+	simdMipmapOddXRGBA8Generic(dst, src, srcW, dstW)
+}
+
+// simdMipmapOddYRGBA8 调度纯Go回退奇数高三行RGBA8定点倒数垂直降采
+// 入参: dst 目标行, r0/r1/r2 连续三行源数据, dstW 像素宽, w0/w1/w2 权重, den 总权重分母
+func simdMipmapOddYRGBA8(dst, r0, r1, r2 []byte, dstW int, w0, w1, w2, den uint32) {
+	simdMipmapOddYRGBA8Generic(dst, r0, r1, r2, dstW, w0, w1, w2, den)
 }

@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
+	"unsafe"
 )
 
 // simdHasAVX2与simdHasNEON标识当前CPU与操作系统是否启用AVX2或NEON纯Go汇编内核
@@ -43,6 +44,86 @@ type flateWriteSeqsState struct {
 	lenPack       *[256]uint64
 	shortDistPack *[256]uint64
 	distPack      *[30]uint64
+}
+
+// flateFastScanState 封装Level 1..3快速LZ77汇编扫描热循环的窗口、哈希表、输出缓冲与步进状态
+type flateFastScanState struct {
+	win           *byte
+	head          *uint16
+	seqs          *pngFlateLZSeq
+	lits          *byte
+	litFreq       *uint32
+	distFreq      *uint32
+	lenSym        *uint8
+	distLo        *uint8
+	distHi        *uint8
+	pos           int
+	limit         int
+	bufEnd        int
+	minCand       int
+	nextEmit      int
+	nSeq          int
+	nLit          int
+	pendingLit    int
+	rowStride     int
+	lastDist      int
+	miss          uint32
+	skipShift     uint32
+	maxMiss       uint32
+	shortMissStep uint32
+	level         uint32
+	_             uint32
+}
+
+// flateBucket4ScanState 封装Level 4..5 4路紧凑桶LZ77汇编扫描热循环的窗口、哈希表、输出缓冲与调优参数
+type flateBucket4ScanState struct {
+	win         *byte
+	head        *uint16
+	head3       *uint16
+	seqs        *pngFlateLZSeq
+	lits        *byte
+	litFreq     *uint32
+	distFreq    *uint32
+	lenSym      *uint8
+	distLo      *uint8
+	distHi      *uint8
+	pos         int
+	limit       int
+	bufEnd      int
+	minCand     int
+	nextEmit    int
+	nSeq        int
+	nLit        int
+	pendingLit  int
+	rowStride   int
+	lastDist    int
+	miss        uint32
+	ways        uint32
+	lazyWays    uint32
+	maxLazy     uint32
+	niceLen     uint32
+	insertLimit uint32
+	skipThresh  uint32
+	skipShift   uint32
+	maxSkipStep uint32
+	_           uint32
+}
+
+// flateDecodeFastState 封装DEFLATE Huffman汇编快路径解码热循环的输入、输出、位缓冲与查表状态
+type flateDecodeFastState struct {
+	in      *byte
+	inPos   int
+	inLim   int
+	out     *byte
+	outPos  int
+	outLim  int
+	outMin  int
+	hist    uint64
+	bits    uint64
+	nbits   uint64
+	litTab  *uint32
+	distTab *uint32
+	status  int
 }
 
 // boxBlurHAlpha4Args 封装4行并行Alpha8水平盒式模糊SIMD内核的行指针、累加器与步进参数
@@ -84,6 +165,15 @@ type twoCircleRadialSpanParams struct {
 	extEnd   uint32
 	hasBg    uint32
 	bgPx     uint32
+}
+
+// glyphBlitItem 描述单个已裁剪待贴图字形的目标像素指针、掩码指针、掩码跨度与裁剪尺寸，供批贴图SIMD内核单次调用复用常量
+type glyphBlitItem struct {
+	dst         *byte
+	alpha       *byte
+	alphaStride int
+	w           int
+	h           int
 }
 
 // simdAdler32UpdateGeneric 以纯Go 8字节展开延迟取模增量更新Adler-32校验和
@@ -147,6 +237,92 @@ func simdPackRGBAtoRGB24Generic(dst, src []byte, count int) {
 	for ; si < n; si += 4 {
 		dst[di], dst[di+1], dst[di+2] = src[si], src[si+1], src[si+2]
 		di += 3
+	}
+}
+
+// simdPackRGBAtoGray8Generic 以纯Go将count个4字节灰度RGBA像素的R通道紧凑打包为8位灰度序列
+// 入参: dst 输出Gray8切片, src 源RGBA切片, count 像素数
+func simdPackRGBAtoGray8Generic(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	n := count * 4
+	_ = src[n-1]
+	_ = dst[count-1]
+	di := 0
+	si := 0
+	for ; si+32 <= n; si += 32 {
+		dst[di] = src[si]
+		dst[di+1] = src[si+4]
+		dst[di+2] = src[si+8]
+		dst[di+3] = src[si+12]
+		dst[di+4] = src[si+16]
+		dst[di+5] = src[si+20]
+		dst[di+6] = src[si+24]
+		dst[di+7] = src[si+28]
+		di += 8
+	}
+	for ; si < n; si += 4 {
+		dst[di] = src[si]
+		di++
+	}
+}
+
+// simdUnpackGray8ToRGBA8Generic 以纯Go将count个8位灰度字节展开为不透明RGBA8像素行
+// 入参: dst 目标RGBA8切片, src 源Gray8切片, count 像素数
+func simdUnpackGray8ToRGBA8Generic(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = src[count-1]
+	_ = dst[count*4-1]
+	do := 0
+	i := 0
+	for ; i+4 <= count; i += 4 {
+		v0 := uint32(src[i])
+		v1 := uint32(src[i+1])
+		v2 := uint32(src[i+2])
+		v3 := uint32(src[i+3])
+		p0 := v0 | v0<<8 | v0<<16 | 0xFF000000
+		p1 := v1 | v1<<8 | v1<<16 | 0xFF000000
+		p2 := v2 | v2<<8 | v2<<16 | 0xFF000000
+		p3 := v3 | v3<<8 | v3<<16 | 0xFF000000
+		binary.LittleEndian.PutUint64(dst[do:], uint64(p0)|uint64(p1)<<32)
+		binary.LittleEndian.PutUint64(dst[do+8:], uint64(p2)|uint64(p3)<<32)
+		do += 16
+	}
+	for ; i < count; i++ {
+		v := uint32(src[i])
+		binary.LittleEndian.PutUint32(dst[do:], v|v<<8|v<<16|0xFF000000)
+		do += 4
+	}
+}
+
+// simdFlateSlideHashGeneric 以纯Go饱和减法将16位DEFLATE哈希表偏移整体滑移shift字节
+// 入参: tbl 待滑移哈希表切片, shift 滑窗字节数
+func simdFlateSlideHashGeneric(tbl []uint16, shift uint16) {
+	n := len(tbl)
+	if n == 0 || shift == 0 {
+		return
+	}
+	_ = tbl[n-1]
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		for k := range 8 {
+			v := tbl[i+k]
+			if v > shift {
+				tbl[i+k] = v - shift
+			} else {
+				tbl[i+k] = 0
+			}
+		}
+	}
+	for ; i < n; i++ {
+		if tbl[i] > shift {
+			tbl[i] -= shift
+		} else {
+			tbl[i] = 0
+		}
 	}
 }
 
@@ -383,6 +559,52 @@ func simdBlitGlyphRectSolidGeneric(dst []byte, dstStride int, alpha []byte, alph
 	}
 	for y := range h {
 		simdBlitGlyphSolidGeneric(dst[y*dstStride:], alpha[y*alphaStride:], r, g, b, w, dstOpaque)
+	}
+}
+
+// simdBlitGlyphRectAlphaGeneric 以纯Go逐行将半透明预乘纯色字形2D矩形Alpha8覆盖率按SrcOver合成到RGBA8目标表面
+// 入参: dst 目标矩形左上角切片, dstStride 目标行字节跨度, alpha 源矩形左上角切片, alphaStride 源行字节跨度, sr/sg/sb/sa 源预乘RGBA, w 宽度, h 高度
+func simdBlitGlyphRectAlphaGeneric(dst []byte, dstStride int, alpha []byte, alphaStride int, sr, sg, sb, sa uint8, w, h int) {
+	if w <= 0 || h <= 0 || sa == 0 {
+		return
+	}
+	r32, g32, b32, a32 := uint32(sr), uint32(sg), uint32(sb), uint32(sa)
+	for y := range h {
+		dRow := dst[y*dstStride:]
+		aRow := alpha[y*alphaStride:]
+		for x := range w {
+			a := uint32(aRow[x])
+			if a == 0 {
+				continue
+			}
+			ca := div255(a32 * a)
+			if ca == 0 {
+				continue
+			}
+			cr := div255(r32 * a)
+			cg := div255(g32 * a)
+			cb := div255(b32 * a)
+			inv := 255 - ca
+			o := x * 4
+			dRow[o] = uint8(min(255, cr+div255(uint32(dRow[o])*inv)))
+			dRow[o+1] = uint8(min(255, cg+div255(uint32(dRow[o+1])*inv)))
+			dRow[o+2] = uint8(min(255, cb+div255(uint32(dRow[o+2])*inv)))
+			dRow[o+3] = uint8(min(255, ca+div255(uint32(dRow[o+3])*inv)))
+		}
+	}
+}
+
+// simdBlitGlyphRunSolidGeneric 以纯Go批量将多个已裁剪不透明纯色字形矩形合成到RGBA8目标表面
+// 入参: items 待贴图字形项切片, dstStride 目标行字节跨度, r/g/b 源不透明RGB, dstOpaque 目标表面是否已知全不透明
+func simdBlitGlyphRunSolidGeneric(items []glyphBlitItem, dstStride int, r, g, b uint8, dstOpaque bool) {
+	for i := range items {
+		it := items[i]
+		if it.w <= 0 || it.h <= 0 {
+			continue
+		}
+		dst := unsafe.Slice(it.dst, (it.h-1)*dstStride+it.w*4)
+		alpha := unsafe.Slice(it.alpha, (it.h-1)*it.alphaStride+it.w)
+		simdBlitGlyphRectSolidGeneric(dst, dstStride, alpha, it.alphaStride, r, g, b, it.w, it.h, dstOpaque)
 	}
 }
 
@@ -1787,5 +2009,95 @@ func simdFillTwoCircleRadialGradSpanGeneric(dst []byte, lut *[1024]uint32, p *tw
 			binary.LittleEndian.PutUint32(dst[off:], missPx)
 		}
 		off += 4
+	}
+}
+
+// simdCMYKToRGBA8RowGeneric 以纯Go无除法精确整数算术将count个CMYK像素行转换为不透明RGBA8行（与color.CMYKToRGB逐像素恒等）
+// 入参: dst 目标RGBA8行切片, src 源CMYK行切片, count 像素数
+func simdCMYKToRGBA8RowGeneric(dst, src []byte, count int) {
+	if count <= 0 {
+		return
+	}
+	n := count * 4
+	_ = dst[n-1]
+	_ = src[n-1]
+	for i := 0; i < n; i += 4 {
+		wk := uint32(255 - src[i+3])
+		pr := uint32(255-src[i]) * wk
+		ur := pr + (pr >> 8)
+		pg := uint32(255-src[i+1]) * wk
+		ug := pg + (pg >> 8)
+		pb := uint32(255-src[i+2]) * wk
+		ub := pb + (pb >> 8)
+		dst[i] = uint8(((ur + 1) + ((ur + 1) >> 8)) >> 8)
+		dst[i+1] = uint8(((ug + 1) + ((ug + 1) >> 8)) >> 8)
+		dst[i+2] = uint8(((ub + 1) + ((ub + 1) >> 8)) >> 8)
+		dst[i+3] = 255
+	}
+}
+
+// simdMipmapOddXRGBA8Generic 以纯Go定点倒数乘子（den<=4096无除法，超出精确回退）执行奇数宽RGBA8水平降采
+// 入参: dst 目标RGBA8行, src 源RGBA8行, srcW 源宽(2*dstW+1), dstW 目标宽
+func simdMipmapOddXRGBA8Generic(dst, src []byte, srcW, dstW int) {
+	if dstW <= 0 {
+		return
+	}
+	den := uint32(srcW)
+	half := den >> 1
+	w1 := uint32(dstW)
+	_ = dst[dstW*4-1]
+	_ = src[srcW*4-1]
+	if den <= 4096 {
+		mul := ((uint64(1) << 32) + uint64(den) - 1) / uint64(den)
+		for j := range dstW {
+			w0 := uint32(dstW - j)
+			w2 := uint32(j + 1)
+			so := j * 8
+			do := j * 4
+			n0 := uint64(uint32(src[so])*w0 + uint32(src[so+4])*w1 + uint32(src[so+8])*w2 + half)
+			n1 := uint64(uint32(src[so+1])*w0 + uint32(src[so+5])*w1 + uint32(src[so+9])*w2 + half)
+			n2 := uint64(uint32(src[so+2])*w0 + uint32(src[so+6])*w1 + uint32(src[so+10])*w2 + half)
+			n3 := uint64(uint32(src[so+3])*w0 + uint32(src[so+7])*w1 + uint32(src[so+11])*w2 + half)
+			dst[do] = uint8((n0 * mul) >> 32)
+			dst[do+1] = uint8((n1 * mul) >> 32)
+			dst[do+2] = uint8((n2 * mul) >> 32)
+			dst[do+3] = uint8((n3 * mul) >> 32)
+		}
+		return
+	}
+	for j := range dstW {
+		w0 := uint32(dstW - j)
+		w2 := uint32(j + 1)
+		so := j * 8
+		do := j * 4
+		dst[do] = uint8((uint32(src[so])*w0 + uint32(src[so+4])*w1 + uint32(src[so+8])*w2 + half) / den)
+		dst[do+1] = uint8((uint32(src[so+1])*w0 + uint32(src[so+5])*w1 + uint32(src[so+9])*w2 + half) / den)
+		dst[do+2] = uint8((uint32(src[so+2])*w0 + uint32(src[so+6])*w1 + uint32(src[so+10])*w2 + half) / den)
+		dst[do+3] = uint8((uint32(src[so+3])*w0 + uint32(src[so+7])*w1 + uint32(src[so+11])*w2 + half) / den)
+	}
+}
+
+// simdMipmapOddYRGBA8Generic 以纯Go定点倒数乘子（den<=4096无除法，超出精确回退）执行奇数高三行RGBA8垂直降采
+// 入参: dst 目标行, r0/r1/r2 连续三行源数据, dstW 像素宽, w0/w1/w2 权重, den 总权重分母
+func simdMipmapOddYRGBA8Generic(dst, r0, r1, r2 []byte, dstW int, w0, w1, w2, den uint32) {
+	if dstW <= 0 {
+		return
+	}
+	n := dstW * 4
+	half := den >> 1
+	_ = dst[n-1]
+	_ = r0[n-1]
+	_ = r1[n-1]
+	_ = r2[n-1]
+	if den <= 4096 {
+		mul := ((uint64(1) << 32) + uint64(den) - 1) / uint64(den)
+		for i := range n {
+			num := uint64(uint32(r0[i])*w0 + uint32(r1[i])*w1 + uint32(r2[i])*w2 + half)
+			dst[i] = uint8((num * mul) >> 32)
+		}
+		return
+	}
+	for i := range n {
+		dst[i] = uint8((uint32(r0[i])*w0 + uint32(r1[i])*w1 + uint32(r2[i])*w2 + half) / den)
 	}
 }

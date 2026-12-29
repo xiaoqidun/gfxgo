@@ -322,16 +322,7 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		}
 		ax := p0.X - 2*p1.X + p2.X
 		ay := p0.Y - 2*p1.Y + p2.Y
-		dSq := ax*ax + ay*ay
-		thresh := 4 * tol
-		if dSq <= thresh*thresh {
-			pushEdge(p0, p2)
-			return
-		}
-		n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
-		if n > 2048 {
-			n = 2048
-		}
+		n := quadFlatSteps(ax*ax+ay*ay, tol)
 		if n <= 1 {
 			pushEdge(p0, p2)
 			return
@@ -377,16 +368,7 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		d1y := p0.Y - 2*p1.Y + p2.Y
 		d2x := p1.X - 2*p2.X + p3.X
 		d2y := p1.Y - 2*p2.Y + p3.Y
-		dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
-		thresh := tol * (4.0 / 3.0)
-		if dSq <= thresh*thresh {
-			pushEdge(p0, p3)
-			return
-		}
-		n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
-		if n > 2048 {
-			n = 2048
-		}
+		n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 		if n <= 1 {
 			pushEdge(p0, p3)
 			return
@@ -1440,21 +1422,12 @@ func (r *analyticRasterizer) addPath(path Path, m Matrix, tol float64) {
 	}
 }
 
-// addQuad 内联分段重锚定前向差分将二次贝塞尔直接离散写入光栅器，消除闭包开销
+// addQuad 内联零Sqrt分段与分段重锚定前向差分将二次贝塞尔直接离散写入光栅器，消除闭包开销
 // 入参: p0 起点, p1 控制点, p2 终点, tol 弦高容差
 func (r *analyticRasterizer) addQuad(p0, p1, p2 Point, tol float64) {
 	ax := p0.X - 2*p1.X + p2.X
 	ay := p0.Y - 2*p1.Y + p2.Y
-	dSq := ax*ax + ay*ay
-	thresh := 4 * tol
-	if dSq <= thresh*thresh {
-		r.addLine(p0, p2)
-		return
-	}
-	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		n = 2048
-	}
+	n := quadFlatSteps(ax*ax+ay*ay, tol)
 	if n <= 1 {
 		r.addLine(p0, p2)
 		return
@@ -1490,23 +1463,14 @@ func (r *analyticRasterizer) addQuad(p0, p1, p2 Point, tol float64) {
 	r.addLine(prev, p2)
 }
 
-// addCubic 内联分段重锚定前向差分将三次贝塞尔直接离散写入光栅器，消除闭包开销
+// addCubic 内联零Sqrt分段与分段重锚定前向差分将三次贝塞尔直接离散写入光栅器，消除闭包开销
 // 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, tol 弦高容差
 func (r *analyticRasterizer) addCubic(p0, p1, p2, p3 Point, tol float64) {
 	d1x := p0.X - 2*p1.X + p2.X
 	d1y := p0.Y - 2*p1.Y + p2.Y
 	d2x := p1.X - 2*p2.X + p3.X
 	d2y := p1.Y - 2*p2.Y + p3.Y
-	dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
-	thresh := tol * (4.0 / 3.0)
-	if dSq <= thresh*thresh {
-		r.addLine(p0, p3)
-		return
-	}
-	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		n = 2048
-	}
+	n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 	if n <= 1 {
 		r.addLine(p0, p3)
 		return
@@ -1647,14 +1611,16 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 		x0, y0, x1, y1 = x1, y1, x0, y0
 		dir = -1
 	}
-	dxdy := (x1 - x0) / (y1 - y0)
-	if y0 < minYf {
-		x0 += (minYf - y0) * dxdy
-		y0 = minYf
-	}
-	if y1 > maxYf {
-		x1 -= (y1 - maxYf) * dxdy
-		y1 = maxYf
+	if y0 < minYf || y1 > maxYf {
+		dxdy := (x1 - x0) / (y1 - y0)
+		if y0 < minYf {
+			x0 += (minYf - y0) * dxdy
+			y0 = minYf
+		}
+		if y1 > maxYf {
+			x1 -= (y1 - maxYf) * dxdy
+			y1 = maxYf
+		}
 	}
 	if y1 <= y0 {
 		return
@@ -2707,6 +2673,500 @@ func (r *analyticRasterizer) sweepToAlphaMask(rule FillRule, dst []byte, stride 
 		}
 	}
 	return minX, minY, maxX, maxY
+}
+
+// tightAlphaBounds 仅扫描解析光栅器活跃位图与单元格计算非零覆盖率的紧凑相对包围盒，无需临时像素缓冲
+// 入参: rule 填充规则
+// 返回: minX 最小相对X, minY 最小相对Y, maxX 最大相对X, maxY 最大相对Y
+func (r *analyticRasterizer) tightAlphaBounds(rule FillRule) (minX, minY, maxX, maxY int) {
+	minX, minY = math.MaxInt, math.MaxInt
+	maxX, maxY = -1, -1
+	if r.minY >= r.maxY {
+		return minX, minY, maxX, maxY
+	}
+	w := r.clip.Dx()
+	if r.dense {
+		if r.denseBit {
+			for row := r.minY; row < r.maxY; row++ {
+				m0 := r.rowMask[row][0]
+				m1 := r.rowMask[row][1]
+				if m0|m1 == 0 {
+					continue
+				}
+				base := row * w
+				cellRow := r.denseCells[base : base+w]
+				rowMinX, rowMaxX := math.MaxInt, -1
+				cover := int32(0)
+				for m0 != 0 {
+					x := bits.TrailingZeros64(m0)
+					m0 &= m0 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m0 != 0 {
+						spanEnd = bits.TrailingZeros64(m0)
+					} else if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if x < rowMinX {
+								rowMinX = x
+							}
+							if x > rowMaxX {
+								rowMaxX = x
+							}
+						}
+						if spanA > 0 {
+							if spanStart < rowMinX {
+								rowMinX = spanStart
+							}
+							if spanEnd-1 > rowMaxX {
+								rowMaxX = spanEnd - 1
+							}
+						}
+					} else if a > 0 {
+						if x < rowMinX {
+							rowMinX = x
+						}
+						if x > rowMaxX {
+							rowMaxX = x
+						}
+					}
+				}
+				for m1 != 0 {
+					x := 64 + bits.TrailingZeros64(m1)
+					m1 &= m1 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if x < rowMinX {
+								rowMinX = x
+							}
+							if x > rowMaxX {
+								rowMaxX = x
+							}
+						}
+						if spanA > 0 {
+							if spanStart < rowMinX {
+								rowMinX = spanStart
+							}
+							if spanEnd-1 > rowMaxX {
+								rowMaxX = spanEnd - 1
+							}
+						}
+					} else if a > 0 {
+						if x < rowMinX {
+							rowMinX = x
+						}
+						if x > rowMaxX {
+							rowMaxX = x
+						}
+					}
+				}
+				if rowMinX <= rowMaxX {
+					if rowMinX < minX {
+						minX = rowMinX
+					}
+					if rowMaxX > maxX {
+						maxX = rowMaxX
+					}
+					if row < minY {
+						minY = row
+					}
+					if row > maxY {
+						maxY = row
+					}
+				}
+			}
+			return minX, minY, maxX, maxY
+		}
+		for row := r.minY; row < r.maxY; row++ {
+			lo := int(r.rowMinX[row])
+			hi := int(r.rowMaxX[row])
+			if lo > hi {
+				continue
+			}
+			limit := hi + 1
+			base := row * w
+			cellRow := r.denseCells[base : base+limit]
+			rowMinX, rowMaxX := math.MaxInt, -1
+			cover := int32(0)
+			x := lo
+			for x < limit {
+				c := cellRow[x]
+				if c == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					x0 := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if spanA > 0 {
+						if x0 < rowMinX {
+							rowMinX = x0
+						}
+						if x-1 > rowMaxX {
+							rowMaxX = x - 1
+						}
+					}
+					continue
+				}
+				area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+				a := calcCoverage(area, rule)
+				cover += c.cover
+				x0 := x
+				x++
+				if x < limit && cellRow[x] == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					spanStart := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if a > 0 {
+						if x0 < rowMinX {
+							rowMinX = x0
+						}
+						if x0 > rowMaxX {
+							rowMaxX = x0
+						}
+					}
+					if spanA > 0 {
+						if spanStart < rowMinX {
+							rowMinX = spanStart
+						}
+						if x-1 > rowMaxX {
+							rowMaxX = x - 1
+						}
+					}
+				} else if a > 0 {
+					if x0 < rowMinX {
+						rowMinX = x0
+					}
+					if x0 > rowMaxX {
+						rowMaxX = x0
+					}
+				}
+			}
+			if limit < w {
+				if tailA := calcCoverage(cover<<(aaShift+1), rule); tailA > 0 {
+					if limit < rowMinX {
+						rowMinX = limit
+					}
+					if w-1 > rowMaxX {
+						rowMaxX = w - 1
+					}
+				}
+			}
+			if rowMinX <= rowMaxX {
+				if rowMinX < minX {
+					minX = rowMinX
+				}
+				if rowMaxX > maxX {
+					maxX = rowMaxX
+				}
+				if row < minY {
+					minY = row
+				}
+				if row > maxY {
+					maxY = row
+				}
+			}
+		}
+		return minX, minY, maxX, maxY
+	}
+	for row := r.minY; row < r.maxY; row++ {
+		head := r.rowHead[row]
+		if head == -1 {
+			continue
+		}
+		rc := r.rowCells[:0]
+		for idx := head; idx != -1; idx = r.cells[idx].next {
+			rc = append(rc, r.cells[idx])
+		}
+		r.rowCells = rc
+		sortAACells(rc)
+		rowMinX, rowMaxX := math.MaxInt, -1
+		cover := int32(0)
+		i := 0
+		n := len(rc)
+		for i < n {
+			x := int(rc[i].x)
+			cellCov := rc[i].cover
+			cellArea := rc[i].area
+			i++
+			for i < n && int(rc[i].x) == x {
+				cellCov += rc[i].cover
+				cellArea += rc[i].area
+				i++
+			}
+			area := (cover << (aaShift + 1)) + (cellCov << (aaShift + 1)) - cellArea
+			a := calcCoverage(area, rule)
+			cover += cellCov
+			spanEnd := w
+			if i < n {
+				if nx := int(rc[i].x); nx < spanEnd {
+					spanEnd = nx
+				}
+			}
+			spanStart := x + 1
+			if spanStart < spanEnd {
+				spanA := calcCoverage(cover<<(aaShift+1), rule)
+				if a > 0 && x >= 0 && x < w {
+					if x < rowMinX {
+						rowMinX = x
+					}
+					if x > rowMaxX {
+						rowMaxX = x
+					}
+				}
+				if spanA > 0 {
+					if spanStart < rowMinX {
+						rowMinX = spanStart
+					}
+					if spanEnd-1 > rowMaxX {
+						rowMaxX = spanEnd - 1
+					}
+				}
+			} else if a > 0 && x >= 0 && x < w {
+				if x < rowMinX {
+					rowMinX = x
+				}
+				if x > rowMaxX {
+					rowMaxX = x
+				}
+			}
+		}
+		if rowMinX <= rowMaxX {
+			if rowMinX < minX {
+				minX = rowMinX
+			}
+			if rowMaxX > maxX {
+				maxX = rowMaxX
+			}
+			if row < minY {
+				minY = row
+			}
+			if row > maxY {
+				maxY = row
+			}
+		}
+	}
+	return minX, minY, maxX, maxY
+}
+
+// sweepToCompactAlphaMask 将解析光栅器覆盖率直接写出到已由tightAlphaBounds预分配清零的紧凑目标Alpha8切片，避免临时缓冲与二次拷贝
+// 入参: rule 填充规则, dst 已清零的目标紧凑切片(大小(maxX-minX+1)*(maxY-minY+1)), minX/minY/maxX/maxY 精确相对包围盒
+func (r *analyticRasterizer) sweepToCompactAlphaMask(rule FillRule, dst []byte, minX, minY, maxX, maxY int) {
+	if r.minY >= r.maxY || minX > maxX || minY > maxY {
+		return
+	}
+	w := r.clip.Dx()
+	tw := maxX - minX + 1
+	rowStart := max(r.minY, minY)
+	rowEnd := min(r.maxY, maxY+1)
+	if r.dense {
+		if r.denseBit {
+			for row := rowStart; row < rowEnd; row++ {
+				m0 := r.rowMask[row][0]
+				m1 := r.rowMask[row][1]
+				if m0|m1 == 0 {
+					continue
+				}
+				base := row * w
+				cellRow := r.denseCells[base : base+w]
+				rowOff := (row - minY) * tw
+				dstRow := dst[rowOff : rowOff+tw]
+				cover := int32(0)
+				for m0 != 0 {
+					x := bits.TrailingZeros64(m0)
+					m0 &= m0 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m0 != 0 {
+						spanEnd = bits.TrailingZeros64(m0)
+					} else if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if a == spanA {
+								writeAlphaMaskSpan(dstRow, nil, x-minX, spanEnd-minX, a)
+								continue
+							}
+							dstRow[x-minX] = a
+						}
+						if spanA > 0 {
+							writeAlphaMaskSpan(dstRow, nil, spanStart-minX, spanEnd-minX, spanA)
+						}
+					} else if a > 0 {
+						dstRow[x-minX] = a
+					}
+				}
+				for m1 != 0 {
+					x := 64 + bits.TrailingZeros64(m1)
+					m1 &= m1 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if a == spanA {
+								writeAlphaMaskSpan(dstRow, nil, x-minX, spanEnd-minX, a)
+								continue
+							}
+							dstRow[x-minX] = a
+						}
+						if spanA > 0 {
+							writeAlphaMaskSpan(dstRow, nil, spanStart-minX, spanEnd-minX, spanA)
+						}
+					} else if a > 0 {
+						dstRow[x-minX] = a
+					}
+				}
+			}
+			return
+		}
+		for row := rowStart; row < rowEnd; row++ {
+			lo := int(r.rowMinX[row])
+			hi := int(r.rowMaxX[row])
+			if lo > hi {
+				continue
+			}
+			limit := hi + 1
+			base := row * w
+			cellRow := r.denseCells[base : base+limit]
+			rowOff := (row - minY) * tw
+			dstRow := dst[rowOff : rowOff+tw]
+			cover := int32(0)
+			x := lo
+			for x < limit {
+				c := cellRow[x]
+				if c == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					x0 := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if spanA > 0 {
+						writeAlphaMaskSpan(dstRow, nil, x0-minX, x-minX, spanA)
+					}
+					continue
+				}
+				area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+				a := calcCoverage(area, rule)
+				cover += c.cover
+				x0 := x
+				x++
+				if x < limit && cellRow[x] == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					spanStart := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if a > 0 {
+						if a == spanA {
+							writeAlphaMaskSpan(dstRow, nil, x0-minX, x-minX, a)
+							continue
+						}
+						dstRow[x0-minX] = a
+					}
+					if spanA > 0 {
+						writeAlphaMaskSpan(dstRow, nil, spanStart-minX, x-minX, spanA)
+					}
+				} else if a > 0 {
+					dstRow[x0-minX] = a
+				}
+			}
+			if limit < w {
+				if tailA := calcCoverage(cover<<(aaShift+1), rule); tailA > 0 {
+					writeAlphaMaskSpan(dstRow, nil, limit-minX, w-minX, tailA)
+				}
+			}
+		}
+		return
+	}
+	for row := rowStart; row < rowEnd; row++ {
+		head := r.rowHead[row]
+		if head == -1 {
+			continue
+		}
+		rc := r.rowCells[:0]
+		for idx := head; idx != -1; idx = r.cells[idx].next {
+			rc = append(rc, r.cells[idx])
+		}
+		r.rowCells = rc
+		sortAACells(rc)
+		rowOff := (row - minY) * tw
+		dstRow := dst[rowOff : rowOff+tw]
+		cover := int32(0)
+		i := 0
+		n := len(rc)
+		for i < n {
+			x := int(rc[i].x)
+			cellCov := rc[i].cover
+			cellArea := rc[i].area
+			i++
+			for i < n && int(rc[i].x) == x {
+				cellCov += rc[i].cover
+				cellArea += rc[i].area
+				i++
+			}
+			area := (cover << (aaShift + 1)) + (cellCov << (aaShift + 1)) - cellArea
+			a := calcCoverage(area, rule)
+			cover += cellCov
+			spanEnd := w
+			if i < n {
+				if nx := int(rc[i].x); nx < spanEnd {
+					spanEnd = nx
+				}
+			}
+			spanStart := x + 1
+			if spanStart < spanEnd {
+				spanA := calcCoverage(cover<<(aaShift+1), rule)
+				if a > 0 && x >= 0 && x < w {
+					if a == spanA {
+						writeAlphaMaskSpan(dstRow, nil, x-minX, spanEnd-minX, a)
+						continue
+					}
+					dstRow[x-minX] = a
+				}
+				if spanA > 0 {
+					writeAlphaMaskSpan(dstRow, nil, spanStart-minX, spanEnd-minX, spanA)
+				}
+			} else if a > 0 && x >= 0 && x < w {
+				dstRow[x-minX] = a
+			}
+		}
+	}
 }
 
 // sweepSolidRGBA8 零闭包仅扫活跃跨度将解析光栅器覆盖率直接合成纯色到RGBA8 sRGB表面（无裁剪常规混合外提快路径）

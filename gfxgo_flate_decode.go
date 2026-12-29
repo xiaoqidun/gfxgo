@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"math/bits"
 	"sync"
 )
@@ -70,7 +71,7 @@ var (
 	zlibReaderGlobalPool sync.Pool
 )
 
-// FlateReader 实现严格遵循RFC 1951的零依赖高速DEFLATE流式解压器，采用64-bit位缓冲、两级查表与8字节宽字LZ77/RLE拷贝
+// FlateReader 实现严格遵循RFC 1951的零依赖高速DEFLATE流式解压器，采用64-bit无分支补位、两级查表与SIMD宽字LZ77/RLE拷贝
 type FlateReader struct {
 	src       io.Reader
 	in        [flateDecInBufSize + 16]byte
@@ -79,7 +80,7 @@ type FlateReader struct {
 	srcEOF    bool
 	bits      uint64
 	nbits     uint
-	out       [flateDecOutBufSize + 16]byte
+	out       [flateDecOutBufSize + 32]byte
 	outRead   int
 	outWrite  int
 	histTotal uint64
@@ -98,6 +99,7 @@ type FlateReader struct {
 type ZlibReader struct {
 	fr        *FlateReader
 	adler     uint32
+	adlerPos  int
 	eof       bool
 	checked   bool
 	err       error
@@ -214,8 +216,15 @@ func ReleaseZlibReader(zr *ZlibReader) {
 // 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节
 // 返回: []byte 追加解压结果后的切片, error 解压或格式错误
 func DecompressFlateAppend(dst, src []byte) ([]byte, error) {
+	return DecompressFlateLimit(dst, src, 0)
+}
+
+// DecompressFlateLimit 将RFC 1951 DEFLATE压缩字节切片src高速解压并追加至dst返回，支持可选最大输出字节限制
+// 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
+// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回解压或格式错误
+func DecompressFlateLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	fr := AcquireFlateReader(nil)
-	out, _, err := fr.decompressSlice(dst, src)
+	out, _, err := fr.decompressSliceLimit(dst, src, maxOut)
 	ReleaseFlateReader(fr)
 	return out, err
 }
@@ -224,6 +233,13 @@ func DecompressFlateAppend(dst, src []byte) ([]byte, error) {
 // 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节
 // 返回: []byte 追加解压结果后的切片, error 头部、校验和或格式错误
 func DecompressZlibAppend(dst, src []byte) ([]byte, error) {
+	return DecompressZlibLimit(dst, src, 0)
+}
+
+// DecompressZlibLimit 将RFC 1950 zlib压缩字节切片src高速解压、执行SIMD Adler-32校验并追加至dst返回，支持可选最大输出字节限制
+// 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
+// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回头部、校验和或格式错误
+func DecompressZlibLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	if len(src) < 6 {
 		return dst, io.ErrUnexpectedEOF
 	}
@@ -236,7 +252,7 @@ func DecompressZlibAppend(dst, src []byte) ([]byte, error) {
 	}
 	start := len(dst)
 	fr := AcquireFlateReader(nil)
-	out, consumed, err := fr.decompressSlice(dst, src[2:])
+	out, consumed, err := fr.decompressSliceLimit(dst, src[2:], maxOut)
 	ReleaseFlateReader(fr)
 	if err != nil {
 		return out, err
@@ -713,10 +729,17 @@ func (f *FlateReader) Close() error {
 // 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节
 // 返回: []byte 追加解压结果后的切片, error 解压或格式错误
 func (f *FlateReader) DecompressAppend(dst, src []byte) ([]byte, error) {
+	return f.DecompressAppendLimit(dst, src, 0)
+}
+
+// DecompressAppendLimit 使用当前独占FlateReader将RFC 1951 DEFLATE字节切片高速解压并追加至dst返回，支持可选最大输出字节限制
+// 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
+// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回解压或格式错误
+func (f *FlateReader) DecompressAppendLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	if f == nil {
 		return dst, ErrInvalid
 	}
-	out, _, err := f.decompressSlice(dst, src)
+	out, _, err := f.decompressSliceLimit(dst, src, maxOut)
 	return out, err
 }
 
@@ -728,6 +751,7 @@ func (z *ZlibReader) Reset(r io.Reader) error {
 		return ErrInvalid
 	}
 	z.adler = 1
+	z.adlerPos = 0
 	z.eof = false
 	z.checked = false
 	z.err = nil
@@ -750,6 +774,92 @@ func (z *ZlibReader) Reset(r io.Reader) error {
 		return errZlibDictionary
 	}
 	_ = z.fr.Reset(r, nil)
+	return nil
+}
+
+// readPNGLine 直接从底层DEFLATE输出窗口读取单行PNG滤波数据，FilterNone且命中窗内数据时零拷贝返回只读视图，并按32KB滑窗批量更新Adler-32
+// 入参: dst 长度为rowBytes+1的备用行缓冲（非None行或跨窗行写入此切片）
+// 返回: []byte 本行滤波数据视图, bool 是否直接引用内部只读窗口(FilterNone零拷贝), error 读取或解压错误
+func (z *ZlibReader) readPNGLine(dst []byte) ([]byte, bool, error) {
+	f := z.fr
+	need := len(dst)
+	if f.outWrite-f.outRead >= need {
+		p := f.outRead
+		f.outRead = p + need
+		if f.out[p] == 0 {
+			return f.out[p : p+need], true, nil
+		}
+		copy(dst, f.out[p:p+need])
+		return dst, false, nil
+	}
+	off := 0
+	for off < need {
+		if f.outRead < f.outWrite {
+			n := copy(dst[off:], f.out[f.outRead:f.outWrite])
+			f.outRead += n
+			off += n
+			if off == need {
+				break
+			}
+		}
+		if z.adlerPos < f.outRead {
+			z.adler = simdAdler32Update(z.adler, f.out[z.adlerPos:f.outRead])
+			z.adlerPos = f.outRead
+		}
+		if f.err != nil {
+			if f.err == io.EOF {
+				return nil, false, io.ErrUnexpectedEOF
+			}
+			z.err = f.err
+			return nil, false, f.err
+		}
+		f.slideOutWindow()
+		z.adlerPos = f.outRead
+		f.decodeStep()
+	}
+	return dst, false, nil
+}
+
+// finishPNG 完成行直读后的剩余Adler-32批量校验并确认zlib流精确到达EOF且校验尾合法
+// 返回: error 校验或流尾异常错误
+func (z *ZlibReader) finishPNG() error {
+	if z.err != nil {
+		return z.err
+	}
+	f := z.fr
+	if z.adlerPos < f.outRead {
+		z.adler = simdAdler32Update(z.adler, f.out[z.adlerPos:f.outRead])
+		z.adlerPos = f.outRead
+	}
+	if f.outRead < f.outWrite {
+		return errPNGCorrupt
+	}
+	for f.err == nil {
+		f.slideOutWindow()
+		z.adlerPos = f.outRead
+		f.decodeStep()
+		if f.outRead < f.outWrite {
+			return errPNGCorrupt
+		}
+	}
+	if f.err != io.EOF {
+		z.err = f.err
+		return f.err
+	}
+	z.eof = true
+	if !z.checked {
+		z.checked = true
+		f.alignToByte()
+		var tail [4]byte
+		if !f.readAlignedBytes(tail[:]) {
+			z.err = io.ErrUnexpectedEOF
+			return z.err
+		}
+		if z.adler != binary.BigEndian.Uint32(tail[:]) {
+			z.err = errZlibChecksum
+			return z.err
+		}
+	}
 	return nil
 }
 
@@ -869,6 +979,13 @@ func (z *ZlibReader) Close() error {
 // 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节
 // 返回: []byte 追加解压结果后的切片, error 头部、校验和或格式错误
 func (z *ZlibReader) DecompressAppend(dst, src []byte) ([]byte, error) {
+	return z.DecompressAppendLimit(dst, src, 0)
+}
+
+// DecompressAppendLimit 使用当前独占ZlibReader将RFC 1950 zlib字节切片高速解压、执行SIMD Adler-32校验并追加至dst返回，支持可选最大输出字节限制
+// 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
+// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回头部、校验和或格式错误
+func (z *ZlibReader) DecompressAppendLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	if z == nil {
 		return dst, ErrInvalid
 	}
@@ -886,7 +1003,7 @@ func (z *ZlibReader) DecompressAppend(dst, src []byte) ([]byte, error) {
 		z.fr = NewFlateReader(nil)
 	}
 	start := len(dst)
-	out, consumed, err := z.fr.decompressSlice(dst, src[2:])
+	out, consumed, err := z.fr.decompressSliceLimit(dst, src[2:], maxOut)
 	if err != nil {
 		return out, err
 	}
@@ -1233,7 +1350,7 @@ func (f *FlateReader) readDynamicTables() error {
 	return buildFlateDistTable(f.lengths[hlit:total], &f.distTab)
 }
 
-// decodeHuffStream 在流式输出窗口中执行高速Huffman解码与LZ77拷贝，直至窗口满、块结束或出错
+// decodeHuffStream 在流式输出窗口中执行汇编或无分支64-bit高速Huffman解码与LZ77拷贝，直至窗口满、块结束或出错
 func (f *FlateReader) decodeHuffStream() {
 	litTab := &f.litTab
 	distTab := &f.distTab
@@ -1249,118 +1366,162 @@ func (f *FlateReader) decodeHuffStream() {
 	nb := f.nbits
 	w := f.outWrite
 	hist := f.histTotal
-	const outFastLimit = flateDecOutBufSize - 274
+	const outFastLimit = flateDecOutBufSize - 280
 	for {
-		for inEnd-inPos >= 16 && w < outFastLimit {
-			if nb < 32 {
-				bb |= uint64(binary.LittleEndian.Uint32(in[inPos:])) << nb
-				inPos += 4
-				nb += 32
+		if inEnd-inPos >= 16 && w < outFastLimit {
+			st := flateDecodeFastState{
+				in:      &in[0],
+				inPos:   inPos,
+				inLim:   inEnd - 16,
+				out:     &out[0],
+				outPos:  w,
+				outLim:  outFastLimit,
+				outMin:  0,
+				hist:    hist,
+				bits:    bb,
+				nbits:   uint64(nb),
+				litTab:  &litTab[0],
+				distTab: &distTab[0],
 			}
-			e := litTab[bb&flateDecLitMask]
-			if int32(e) < 0 {
-				cl := uint(e & flateDecLenMask)
-				bb >>= cl
-				nb -= cl
-				out[w] = byte(e >> 16)
-				w++
-				hist++
-				e = litTab[bb&flateDecLitMask]
-				if int32(e) < 0 {
-					cl = uint(e & flateDecLenMask)
-					bb >>= cl
-					nb -= cl
-					out[w] = byte(e >> 16)
-					w++
-					hist++
-					e = litTab[bb&flateDecLitMask]
+			if simdFlateDecodeHuffFast(&st) {
+				inPos = st.inPos
+				w = st.outPos
+				hist = st.hist
+				bb = st.bits
+				nb = uint(st.nbits)
+				if st.status == 1 {
+					f.inPos, f.bits, f.nbits, f.outWrite, f.histTotal = inPos, bb, nb, w, hist
+					if f.finalBlk {
+						f.step = flateDecStepDone
+						f.err = io.EOF
+					} else {
+						f.step = flateDecStepBlock
+					}
+					return
+				}
+				if st.status == 2 {
+					f.err = errFlateCorrupt
+					return
+				}
+			} else {
+				for inEnd-inPos >= 16 && w < outFastLimit {
+					if nb < 56 {
+						pad := (nb + 8) &^ 7
+						bb |= (binary.LittleEndian.Uint64(in[inPos:]) << pad) >> (pad - nb)
+						inPos += int((63 - nb) >> 3)
+						nb |= 56
+					}
+					e := litTab[bb&flateDecLitMask]
 					if int32(e) < 0 {
-						cl = uint(e & flateDecLenMask)
+						cl := uint(e & flateDecLenMask)
 						bb >>= cl
 						nb -= cl
 						out[w] = byte(e >> 16)
 						w++
 						hist++
-						continue
+						e = litTab[bb&flateDecLitMask]
+						if int32(e) < 0 {
+							cl = uint(e & flateDecLenMask)
+							bb >>= cl
+							nb -= cl
+							out[w] = byte(e >> 16)
+							w++
+							hist++
+							e = litTab[bb&flateDecLitMask]
+							if int32(e) < 0 {
+								cl = uint(e & flateDecLenMask)
+								bb >>= cl
+								nb -= cl
+								out[w] = byte(e >> 16)
+								w++
+								hist++
+								e = litTab[bb&flateDecLitMask]
+								if int32(e) < 0 {
+									cl = uint(e & flateDecLenMask)
+									bb >>= cl
+									nb -= cl
+									out[w] = byte(e >> 16)
+									w++
+									hist++
+									continue
+								}
+							}
+						}
 					}
-					if nb < 20 {
-						bb |= uint64(binary.LittleEndian.Uint32(in[inPos:])) << nb
-						inPos += 4
-						nb += 32
+					kind := (e >> flateDecKindShift) & flateDecKindMask
+					if kind == flateDecKindSub {
+						bb >>= flateDecLitBits
+						nb -= flateDecLitBits
+						sb := (e >> flateDecExtraShift) & flateDecExtraMask
+						e = litTab[int(e>>16)+int(bb&((uint64(1)<<sb)-1))]
+						kind = (e >> flateDecKindShift) & flateDecKindMask
+					}
+					switch kind {
+					case flateDecKindLit:
+						cl := uint(e & flateDecLenMask)
+						bb >>= cl
+						nb -= cl
+						out[w] = byte(e >> 16)
+						w++
+						hist++
+					case flateDecKindEOB:
+						cl := uint(e & flateDecLenMask)
+						bb >>= cl
+						nb -= cl
+						f.inPos, f.bits, f.nbits, f.outWrite, f.histTotal = inPos, bb, nb, w, hist
+						if f.finalBlk {
+							f.step = flateDecStepDone
+							f.err = io.EOF
+						} else {
+							f.step = flateDecStepBlock
+						}
+						return
+					case flateDecKindLen:
+						cl := uint(e & flateDecLenMask)
+						ex := uint((e >> flateDecExtraShift) & flateDecExtraMask)
+						bb >>= cl
+						nb -= cl
+						matchLen := int(e>>16) + int(bb&((uint64(1)<<ex)-1))
+						bb >>= ex
+						nb -= ex
+						if nb < 28 {
+							pad := (nb + 8) &^ 7
+							bb |= (binary.LittleEndian.Uint64(in[inPos:]) << pad) >> (pad - nb)
+							inPos += int((63 - nb) >> 3)
+							nb |= 56
+						}
+						de := distTab[bb&flateDecDistMask]
+						dkind := (de >> flateDecKindShift) & flateDecKindMask
+						if dkind == flateDecKindSub {
+							bb >>= flateDecDistBits
+							nb -= flateDecDistBits
+							sb := (de >> flateDecExtraShift) & flateDecExtraMask
+							de = distTab[int(de>>16)+int(bb&((uint64(1)<<sb)-1))]
+							dkind = (de >> flateDecKindShift) & flateDecKindMask
+						}
+						if dkind != flateDecKindDist {
+							f.err = errFlateCorrupt
+							return
+						}
+						dcl := uint(de & flateDecLenMask)
+						dex := uint((de >> flateDecExtraShift) & flateDecExtraMask)
+						bb >>= dcl
+						nb -= dcl
+						dist := int(de>>16) + int(bb&((uint64(1)<<dex)-1))
+						bb >>= dex
+						nb -= dex
+						if uint64(dist) > hist || dist > w {
+							f.err = errFlateCorrupt
+							return
+						}
+						copyFlateMatchFast(out, w, dist, matchLen)
+						w += matchLen
+						hist += uint64(matchLen)
+					default:
+						f.err = errFlateCorrupt
+						return
 					}
 				}
-			}
-			kind := (e >> flateDecKindShift) & flateDecKindMask
-			if kind == flateDecKindSub {
-				bb >>= flateDecLitBits
-				nb -= flateDecLitBits
-				sb := (e >> flateDecExtraShift) & flateDecExtraMask
-				e = litTab[int(e>>16)+int(bb&((uint64(1)<<sb)-1))]
-				kind = (e >> flateDecKindShift) & flateDecKindMask
-			}
-			switch kind {
-			case flateDecKindLit:
-				cl := uint(e & flateDecLenMask)
-				bb >>= cl
-				nb -= cl
-				out[w] = byte(e >> 16)
-				w++
-				hist++
-			case flateDecKindEOB:
-				cl := uint(e & flateDecLenMask)
-				bb >>= cl
-				nb -= cl
-				f.inPos, f.bits, f.nbits, f.outWrite, f.histTotal = inPos, bb, nb, w, hist
-				if f.finalBlk {
-					f.step = flateDecStepDone
-					f.err = io.EOF
-				} else {
-					f.step = flateDecStepBlock
-				}
-				return
-			case flateDecKindLen:
-				cl := uint(e & flateDecLenMask)
-				ex := uint((e >> flateDecExtraShift) & flateDecExtraMask)
-				bb >>= cl
-				nb -= cl
-				matchLen := int(e>>16) + int(bb&((uint64(1)<<ex)-1))
-				bb >>= ex
-				nb -= ex
-				if nb < 28 {
-					bb |= uint64(binary.LittleEndian.Uint32(in[inPos:])) << nb
-					inPos += 4
-					nb += 32
-				}
-				de := distTab[bb&flateDecDistMask]
-				dkind := (de >> flateDecKindShift) & flateDecKindMask
-				if dkind == flateDecKindSub {
-					bb >>= flateDecDistBits
-					nb -= flateDecDistBits
-					sb := (de >> flateDecExtraShift) & flateDecExtraMask
-					de = distTab[int(de>>16)+int(bb&((uint64(1)<<sb)-1))]
-					dkind = (de >> flateDecKindShift) & flateDecKindMask
-				}
-				if dkind != flateDecKindDist {
-					f.err = errFlateCorrupt
-					return
-				}
-				dcl := uint(de & flateDecLenMask)
-				dex := uint((de >> flateDecExtraShift) & flateDecExtraMask)
-				bb >>= dcl
-				nb -= dcl
-				dist := int(de>>16) + int(bb&((uint64(1)<<dex)-1))
-				bb >>= dex
-				nb -= dex
-				if uint64(dist) > hist || dist > w {
-					f.err = errFlateCorrupt
-					return
-				}
-				copyFlateMatchFast(out, w, dist, matchLen)
-				w += matchLen
-				hist += uint64(matchLen)
-			default:
-				f.err = errFlateCorrupt
-				return
 			}
 		}
 		f.inPos, f.bits, f.nbits, f.outWrite, f.histTotal = inPos, bb, nb, w, hist
@@ -1508,16 +1669,33 @@ func (f *FlateReader) decodeHuffStream() {
 	}
 }
 
-// decompressSlice 零中间窗口直通解压内存DEFLATE切片并追加至dst，返回新切片与已消费源字节数
-// 入参: dst 目标前缀切片, src 原始DEFLATE压缩字节
-// 返回: []byte 解压结果切片, int 已消费的src字节数, error 格式或截断错误
-func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
+// decompressSliceLimit 零中间窗口直通解压内存DEFLATE切片并追加至dst，支持可选最大追加字节上限，返回新切片与已消费源字节数
+// 入参: dst 目标前缀切片, src 原始DEFLATE压缩字节, maxOut 本次允许追加的最大字节数(<=0表示不限制)
+// 返回: []byte 解压结果切片, int 已消费的src字节数, error 超限返回ErrLimit，其余返回格式或截断错误
+func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byte, int, error) {
 	base := len(dst)
+	hasLimit := maxOut > 0
+	var maxEnd int
+	if hasLimit {
+		if base <= math.MaxInt-320 && maxOut <= int64(math.MaxInt-320-base) {
+			maxEnd = base + int(maxOut)
+		} else {
+			hasLimit = false
+		}
+	}
 	if cap(dst)-base < len(src)*2 {
 		grow := max(len(src)*3, 4096)
-		nb := make([]byte, base, base+grow)
-		copy(nb, dst)
-		dst = nb
+		if hasLimit {
+			capBound := maxEnd - base + 320
+			if capBound < grow {
+				grow = capBound
+			}
+		}
+		if grow > cap(dst)-base {
+			nb := make([]byte, base, base+grow)
+			copy(nb, dst)
+			dst = nb
+		}
 	}
 	inPos := 0
 	inEnd := len(src)
@@ -1545,6 +1723,12 @@ func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
 			return
 		}
 		newCap := max(cap(dst)*2, len(dst)+extra+4096)
+		if hasLimit {
+			limCap := maxEnd + 320
+			if newCap > limCap {
+				newCap = max(limCap, len(dst)+extra)
+			}
+		}
 		grown := make([]byte, len(dst), newCap)
 		copy(grown, dst)
 		dst = grown
@@ -1574,6 +1758,9 @@ func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
 			inPos += 4
 			if uint16(blen) != ^uint16(nlen) {
 				return dst, inPos, errFlateCorrupt
+			}
+			if hasLimit && blen > maxEnd-len(dst) {
+				return dst, inPos, ErrLimit
 			}
 			if inEnd-inPos < blen {
 				return dst, inPos, io.ErrUnexpectedEOF
@@ -1687,116 +1874,157 @@ func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
 				distTab = &f.distTab
 			}
 			for {
-				ensureOut(512)
+				if !hasLimit || maxEnd-len(dst) > 280 {
+					ensureOut(512)
+				}
 				buf := dst[:cap(dst)]
 				w := len(dst)
-				outLim := cap(dst) - 274
-				blockDone := false
-				for inEnd-inPos >= 16 && w < outLim {
-					if nb < 32 {
-						bb |= uint64(binary.LittleEndian.Uint32(src[inPos:])) << nb
-						inPos += 4
-						nb += 32
+				outLim := cap(dst) - 280
+				if hasLimit {
+					limFast := maxEnd - 280
+					if limFast < outLim {
+						outLim = limFast
 					}
-					e := litTab[bb&flateDecLitMask]
-					if int32(e) < 0 {
-						cl := uint(e & flateDecLenMask)
-						bb >>= cl
-						nb -= cl
-						buf[w] = byte(e >> 16)
-						w++
-						e = litTab[bb&flateDecLitMask]
-						if int32(e) < 0 {
-							cl = uint(e & flateDecLenMask)
-							bb >>= cl
-							nb -= cl
-							buf[w] = byte(e >> 16)
-							w++
-							e = litTab[bb&flateDecLitMask]
+				}
+				blockDone := false
+				if inEnd-inPos >= 16 && w < outLim {
+					st := flateDecodeFastState{
+						in:      &src[0],
+						inPos:   inPos,
+						inLim:   inEnd - 16,
+						out:     &buf[0],
+						outPos:  w,
+						outLim:  outLim,
+						outMin:  base,
+						hist:    uint64(w - base),
+						bits:    bb,
+						nbits:   uint64(nb),
+						litTab:  &litTab[0],
+						distTab: &distTab[0],
+					}
+					if simdFlateDecodeHuffFast(&st) {
+						inPos = st.inPos
+						w = st.outPos
+						bb = st.bits
+						nb = uint(st.nbits)
+						if st.status == 1 {
+							blockDone = true
+						} else if st.status == 2 {
+							return buf[:w], inPos, errFlateCorrupt
+						}
+					} else {
+						for inEnd-inPos >= 16 && w < outLim {
+							if nb < 56 {
+								pad := (nb + 8) &^ 7
+								bb |= (binary.LittleEndian.Uint64(src[inPos:]) << pad) >> (pad - nb)
+								inPos += int((63 - nb) >> 3)
+								nb |= 56
+							}
+							e := litTab[bb&flateDecLitMask]
 							if int32(e) < 0 {
-								cl = uint(e & flateDecLenMask)
+								cl := uint(e & flateDecLenMask)
 								bb >>= cl
 								nb -= cl
 								buf[w] = byte(e >> 16)
 								w++
-								continue
+								e = litTab[bb&flateDecLitMask]
+								if int32(e) < 0 {
+									cl = uint(e & flateDecLenMask)
+									bb >>= cl
+									nb -= cl
+									buf[w] = byte(e >> 16)
+									w++
+									e = litTab[bb&flateDecLitMask]
+									if int32(e) < 0 {
+										cl = uint(e & flateDecLenMask)
+										bb >>= cl
+										nb -= cl
+										buf[w] = byte(e >> 16)
+										w++
+										e = litTab[bb&flateDecLitMask]
+										if int32(e) < 0 {
+											cl = uint(e & flateDecLenMask)
+											bb >>= cl
+											nb -= cl
+											buf[w] = byte(e >> 16)
+											w++
+											continue
+										}
+									}
+								}
 							}
-							if nb < 20 {
-								bb |= uint64(binary.LittleEndian.Uint32(src[inPos:])) << nb
-								inPos += 4
-								nb += 32
+							kind := (e >> flateDecKindShift) & flateDecKindMask
+							if kind == flateDecKindSub {
+								bb >>= flateDecLitBits
+								nb -= flateDecLitBits
+								sb := (e >> flateDecExtraShift) & flateDecExtraMask
+								e = litTab[int(e>>16)+int(bb&((uint64(1)<<sb)-1))]
+								kind = (e >> flateDecKindShift) & flateDecKindMask
+							}
+							switch kind {
+							case flateDecKindLit:
+								cl := uint(e & flateDecLenMask)
+								bb >>= cl
+								nb -= cl
+								buf[w] = byte(e >> 16)
+								w++
+							case flateDecKindEOB:
+								cl := uint(e & flateDecLenMask)
+								bb >>= cl
+								nb -= cl
+								blockDone = true
+							case flateDecKindLen:
+								cl := uint(e & flateDecLenMask)
+								ex := uint((e >> flateDecExtraShift) & flateDecExtraMask)
+								bb >>= cl
+								nb -= cl
+								matchLen := int(e>>16) + int(bb&((uint64(1)<<ex)-1))
+								bb >>= ex
+								nb -= ex
+								if nb < 28 {
+									pad := (nb + 8) &^ 7
+									bb |= (binary.LittleEndian.Uint64(src[inPos:]) << pad) >> (pad - nb)
+									inPos += int((63 - nb) >> 3)
+									nb |= 56
+								}
+								de := distTab[bb&flateDecDistMask]
+								dkind := (de >> flateDecKindShift) & flateDecKindMask
+								if dkind == flateDecKindSub {
+									bb >>= flateDecDistBits
+									nb -= flateDecDistBits
+									sb := (de >> flateDecExtraShift) & flateDecExtraMask
+									de = distTab[int(de>>16)+int(bb&((uint64(1)<<sb)-1))]
+									dkind = (de >> flateDecKindShift) & flateDecKindMask
+								}
+								if dkind != flateDecKindDist {
+									return buf[:w], inPos, errFlateCorrupt
+								}
+								dcl := uint(de & flateDecLenMask)
+								dex := uint((de >> flateDecExtraShift) & flateDecExtraMask)
+								bb >>= dcl
+								nb -= dcl
+								dist := int(de>>16) + int(bb&((uint64(1)<<dex)-1))
+								bb >>= dex
+								nb -= dex
+								if dist > w-base {
+									return buf[:w], inPos, errFlateCorrupt
+								}
+								copyFlateMatchFast(buf, w, dist, matchLen)
+								w += matchLen
+							default:
+								return buf[:w], inPos, errFlateCorrupt
+							}
+							if blockDone {
+								break
 							}
 						}
-					}
-					kind := (e >> flateDecKindShift) & flateDecKindMask
-					if kind == flateDecKindSub {
-						bb >>= flateDecLitBits
-						nb -= flateDecLitBits
-						sb := (e >> flateDecExtraShift) & flateDecExtraMask
-						e = litTab[int(e>>16)+int(bb&((uint64(1)<<sb)-1))]
-						kind = (e >> flateDecKindShift) & flateDecKindMask
-					}
-					switch kind {
-					case flateDecKindLit:
-						cl := uint(e & flateDecLenMask)
-						bb >>= cl
-						nb -= cl
-						buf[w] = byte(e >> 16)
-						w++
-					case flateDecKindEOB:
-						cl := uint(e & flateDecLenMask)
-						bb >>= cl
-						nb -= cl
-						blockDone = true
-					case flateDecKindLen:
-						cl := uint(e & flateDecLenMask)
-						ex := uint((e >> flateDecExtraShift) & flateDecExtraMask)
-						bb >>= cl
-						nb -= cl
-						matchLen := int(e>>16) + int(bb&((uint64(1)<<ex)-1))
-						bb >>= ex
-						nb -= ex
-						if nb < 28 {
-							bb |= uint64(binary.LittleEndian.Uint32(src[inPos:])) << nb
-							inPos += 4
-							nb += 32
-						}
-						de := distTab[bb&flateDecDistMask]
-						dkind := (de >> flateDecKindShift) & flateDecKindMask
-						if dkind == flateDecKindSub {
-							bb >>= flateDecDistBits
-							nb -= flateDecDistBits
-							sb := (de >> flateDecExtraShift) & flateDecExtraMask
-							de = distTab[int(de>>16)+int(bb&((uint64(1)<<sb)-1))]
-							dkind = (de >> flateDecKindShift) & flateDecKindMask
-						}
-						if dkind != flateDecKindDist {
-							return buf[:w], inPos, errFlateCorrupt
-						}
-						dcl := uint(de & flateDecLenMask)
-						dex := uint((de >> flateDecExtraShift) & flateDecExtraMask)
-						bb >>= dcl
-						nb -= dcl
-						dist := int(de>>16) + int(bb&((uint64(1)<<dex)-1))
-						bb >>= dex
-						nb -= dex
-						if dist > w-base {
-							return buf[:w], inPos, errFlateCorrupt
-						}
-						copyFlateMatchFast(buf, w, dist, matchLen)
-						w += matchLen
-					default:
-						return buf[:w], inPos, errFlateCorrupt
-					}
-					if blockDone {
-						break
 					}
 				}
 				dst = buf[:w]
 				if blockDone {
 					break
 				}
-				if w >= outLim {
+				if w >= cap(dst)-280 && (!hasLimit || maxEnd-w > 280) {
 					continue
 				}
 				if nb < 15 {
@@ -1828,6 +2056,9 @@ func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
 				nb -= cl
 				switch kind {
 				case flateDecKindLit:
+					if hasLimit && len(dst) >= maxEnd {
+						return dst, inPos, ErrLimit
+					}
 					dst = append(dst, byte(e>>16))
 				case flateDecKindEOB:
 					blockDone = true
@@ -1875,6 +2106,9 @@ func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
 					nb -= dex
 					if dist > len(dst)-base {
 						return dst, inPos, errFlateCorrupt
+					}
+					if hasLimit && matchLen > maxEnd-len(dst) {
+						return dst, inPos, ErrLimit
 					}
 					ensureOut(matchLen + 16)
 					w2 := len(dst)

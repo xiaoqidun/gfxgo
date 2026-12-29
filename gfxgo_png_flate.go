@@ -22,7 +22,7 @@ import (
 	"sync"
 )
 
-// DEFLATE位流缓冲、32KB滑动窗口、128KB高熵大块上限、15-bit绝对偏移哈希、15-bit 4路哈希桶与15-bit绝对偏移3B哈希常量
+// DEFLATE位流缓冲、32KB滑动窗口、64KB紧凑前瞻窗口、16-bit窗口内偏移哈希与14-bit 4路桶常量
 const (
 	pngFlateBitBufSize  = 8192
 	pngFlateWindowSize  = 32768
@@ -30,28 +30,28 @@ const (
 	pngFlateLookahead   = 16
 	pngFlateRowAhead    = pngFlateMaxMatch + 2
 	pngFlateMaxBlock    = 65535
-	pngFlateStoreMax    = 131072
-	pngFlateWinBufSize  = pngFlateWindowSize + pngFlateStoreMax + 512
+	pngFlateStoreMax    = 65534
+	pngFlateWinCap      = 65534
+	pngFlateWinBufSize  = 65536 + 512
 	pngFlateMaxSeqs     = 32768
 	pngFlateMaxLits     = 98304
 	pngFlateMaxPendLit  = 32000
-	pngFlateInitSeqCap  = 11264
-	pngFlateInitLitCap  = 36864
+	pngFlateInitSeqCap  = 8192
+	pngFlateInitLitCap  = 32768
 	pngFlateHashBits    = 15
+	pngFlateHashSize    = 1 << pngFlateHashBits
 	pngFlateHashShift   = 32 - pngFlateHashBits
-	pngFlateHash3Bits   = 15
+	pngFlateHash3Bits   = 14
 	pngFlateHash3Size   = 1 << pngFlateHash3Bits
 	pngFlateHash3Shift  = 32 - pngFlateHash3Bits
 	pngFlateMaxD3       = 16384
-	pngFlateBucketBits  = 15
+	pngFlateBucketBits  = 14
 	pngFlateBucketSlots = (1 << pngFlateBucketBits) * 4
 	pngFlateBucketShift = 32 - pngFlateBucketBits
 	pngFlateHash3Mult   = uint32(0x1e35a7bd)
 	pngFlateHash4Mult   = uint32(0x9e3779b1)
 	pngFlateMinMatch    = 3
 	pngFlateMaxMatch    = 258
-	pngFlateAbsBaseInit = uint32(65536)
-	pngFlateAbsLimit    = ^uint32(0) - (1 << 24)
 )
 
 // RFC 1951字面量、长度、距离、固定Huffman打包查表与常驻热压缩器池
@@ -228,10 +228,10 @@ func init() {
 	}
 }
 
-// flateHotPoolDefaultMax 按CPU核数计算FlateWriter常驻热池有界槽位数(4..16)
+// flateHotPoolDefaultMax 按CPU核数计算FlateWriter常驻热池有界槽位数(2..4)
 // 返回: int 常驻热槽位上限
 func flateHotPoolDefaultMax() int {
-	return min(max(runtime.GOMAXPROCS(0), 4), 16)
+	return min(max(runtime.GOMAXPROCS(0)/4, 2), 4)
 }
 
 // acquirePNGFlateWriter 从常驻热池借出并重置高速DEFLATE编码器
@@ -253,13 +253,12 @@ func releasePNGFlateWriter(fw *FlateWriter) {
 func newPNGFlateWriter(w io.Writer, level int) *FlateWriter {
 	lvl := pngFlateClampLevel(level)
 	fw := &FlateWriter{
-		level:       lvl,
-		winBase:     pngFlateAbsBaseInit,
-		minValidAbs: pngFlateAbsBaseInit,
-		canStore:    true,
-		seqs:        make([]pngFlateLZSeq, 0, pngFlateInitSeqCap),
-		lits:        make([]byte, 0, pngFlateInitLitCap),
+		level:    lvl,
+		canStore: true,
+		seqs:     make([]pngFlateLZSeq, 0, pngFlateInitSeqCap),
+		lits:     make([]byte, 0, pngFlateInitLitCap),
 	}
+	fw.ensureTables()
 	fw.bw.reset(w)
 	return fw
 }
@@ -1178,36 +1177,103 @@ func (hs *pngFlateHuffScratch) writeOptimalBlock(bw *pngFlateBitWriter, seqs []p
 	return false
 }
 
-// setLevel 切换压缩级别并在活跃流中跨哈希模式边界时重置哈希表
+// ensureTables 按当前压缩级别按需分配3B哈希表与回溯链表，避免低压缩级别浪费L2缓存与堆内存
+func (w *FlateWriter) ensureTables() {
+	if w.level >= 4 && w.head3 == nil {
+		w.head3 = new([pngFlateHash3Size]uint16)
+	}
+	if w.level >= 6 && w.prev == nil {
+		w.prev = new([pngFlateWindowSize]uint16)
+	}
+}
+
+// clearHashes 仅清空实际已写入过的紧凑16-bit哈希区间并归零延迟滑窗累计量，避免全表无谓清零
+func (w *FlateWriter) clearHashes() {
+	w.hashStaleShift = 0
+	if w.hashUsed > 0 {
+		clear(w.head[:w.hashUsed])
+		w.hashUsed = 0
+	}
+	if w.head3Used && w.head3 != nil {
+		clear(w.head3[:])
+		w.head3Used = false
+	}
+}
+
+// flushHashSlide 在真正读写哈希表前一次性合并执行累计延迟滑窗，全零行期间免除全部160KB哈希表扫描
+func (w *FlateWriter) flushHashSlide() {
+	shift := w.hashStaleShift
+	if shift <= 0 {
+		return
+	}
+	w.hashStaleShift = 0
+	if shift >= pngFlateWinCap {
+		w.clearHashes()
+		return
+	}
+	if w.hashUsed > 0 {
+		simdFlateSlideHash(w.head[:w.hashUsed], uint16(shift))
+	}
+	if w.head3Used && w.head3 != nil {
+		simdFlateSlideHash(w.head3[:], uint16(shift))
+	}
+}
+
+// markHashUsed 按当前压缩级别标记已使用的紧凑哈希区间供滑窗与重置精确处理
+func (w *FlateWriter) markHashUsed() {
+	if w.level <= 0 {
+		return
+	}
+	if w.level >= 4 && w.level <= 5 {
+		w.hashUsed = pngFlateBucketSlots
+		w.head3Used = true
+		return
+	}
+	if w.hashUsed < pngFlateHashSize {
+		w.hashUsed = pngFlateHashSize
+	}
+	if w.level >= 6 {
+		w.head3Used = true
+	}
+}
+
+// setRowStride 设置PNG扫描行字节步距提示(含1字节滤镜头)以在查哈希前执行单条Uint64零哈希预探测
+// 入参: stride 扫描行步距字节数
+func (w *FlateWriter) setRowStride(stride int) {
+	if stride > 0 && stride <= pngFlateWindowSize {
+		w.rowStride = stride
+		return
+	}
+	w.rowStride = 0
+}
+
+// setLevel 切换压缩级别、按需分配哈希表并在跨哈希模式边界时重置哈希状态
 // 入参: level 新压缩级别(0..9或-1默认)
 func (w *FlateWriter) setLevel(level int) {
 	lvl := pngFlateClampLevel(level)
-	if pngFlateHashMode(w.level) != pngFlateHashMode(lvl) && w.filled > 0 {
-		clear(w.head[:])
-		clear(w.head3[:])
-		w.minValidAbs = w.winBase + uint32(w.pos)
+	if pngFlateHashMode(w.level) != pngFlateHashMode(lvl) {
+		w.clearHashes()
+		if w.filled > 0 {
+			w.minCand = w.pos
+		}
 	}
 	w.level = lvl
+	w.ensureTables()
 }
 
-// reset 以O(1)单调绝对偏移步进32KB窗口保护间隔零清零重置编码器，保证100%跨复用逐字节确定性，仅在接近4GB溢出保护线时清表一次
+// reset 重置紧凑16-bit编码器至新输出流并仅清空已用哈希区间，保证100%跨复用逐字节确定性
 // 入参: dst 新目标输出流
 func (w *FlateWriter) reset(dst io.Writer) {
 	w.bw.reset(dst)
-	nextBase := w.winBase + uint32(w.filled) + pngFlateWindowSize + 1
-	if w.winBase < pngFlateAbsBaseInit || nextBase < w.winBase || nextBase >= pngFlateAbsLimit {
-		clear(w.head[:])
-		clear(w.head3[:])
-		w.winBase = pngFlateAbsBaseInit
-		w.minValidAbs = pngFlateAbsBaseInit
-	} else {
-		w.winBase = nextBase
-		w.minValidAbs = nextBase
-	}
+	w.clearHashes()
 	w.pos = 0
 	w.filled = 0
 	w.blockStart = 0
 	w.pendingLit = 0
+	w.minCand = 0
+	w.rowStride = 0
+	w.lastDist = 0
+	w.winBase = 0
 	w.seqs = w.seqs[:0]
 	w.lits = w.lits[:0]
 	clear(w.litFreq[:])
@@ -1216,9 +1282,10 @@ func (w *FlateWriter) reset(dst io.Writer) {
 	w.canStore = true
 	w.usedStored = false
 	w.closed = false
+	w.ensureTables()
 }
 
-// presetWindow 在编码开始前使用前序数据末尾最多32KB预热滑动窗口与绝对偏移哈希表（不输出任何比特）
+// presetWindow 在编码开始前使用前序数据末尾最多32KB预热滑动窗口与紧凑16-bit哈希表（不输出任何比特）
 // 入参: dict 预热字典字节切片
 func (w *FlateWriter) presetWindow(dict []byte) {
 	if len(dict) == 0 || w.pos != 0 || w.filled != 0 {
@@ -1228,27 +1295,23 @@ func (w *FlateWriter) presetWindow(dict []byte) {
 		dict = dict[len(dict)-pngFlateWindowSize:]
 	}
 	n := len(dict)
-	if w.winBase < pngFlateAbsBaseInit || w.winBase+uint32(n) >= pngFlateAbsLimit {
-		clear(w.head[:])
-		clear(w.head3[:])
-		w.winBase = pngFlateAbsBaseInit
-		w.minValidAbs = pngFlateAbsBaseInit
-	}
 	copy(w.win[:n], dict)
 	w.pos = n
 	w.filled = n
 	w.blockStart = n
+	w.minCand = 0
 	w.canStore = true
-	w.minValidAbs = w.winBase
 	if w.level == 0 {
 		return
 	}
+	w.ensureTables()
+	w.markHashUsed()
 	win := w.win[:n+8]
 	winBase := w.winBase
 	if w.level >= 6 {
 		head := &w.head
-		head3 := &w.head3
-		prev := &w.prev
+		head3 := w.head3
+		prev := w.prev
 		lim := n - 4
 		h3Start := max(0, n-pngFlateMaxD3)
 		for i := 0; i <= lim; i++ {
@@ -1263,42 +1326,44 @@ func (w *FlateWriter) presetWindow(dict []byte) {
 				}
 				end4 := j - 4
 				if end4 > i+1 {
-					abs0 := winBase + uint32(i)
-					cand0 := head[0]
-					head[0] = abs0
+					c0 := head[0]
+					head[0] = uint16(i + 1)
 					var d0 uint16
-					if diff := abs0 - cand0; diff <= pngFlateWindowSize {
-						d0 = uint16(diff)
+					if c0 != 0 {
+						if diff := i - (int(c0) - 1); diff > 0 && diff <= pngFlateWindowSize {
+							d0 = uint16(diff)
+						}
 					}
-					prev[abs0&pngFlateWindowMask] = d0
-					abs1 := winBase + uint32(end4)
-					prev[abs1&pngFlateWindowMask] = uint16(abs1 - abs0)
-					head[0] = abs1
+					prev[(winBase+uint32(i))&pngFlateWindowMask] = d0
+					prev[(winBase+uint32(end4))&pngFlateWindowMask] = uint16(end4 - i)
+					head[0] = uint16(end4 + 1)
 					if end4 >= h3Start {
-						head3[0] = abs1
+						head3[0] = uint16(end4 + 1)
 					}
 					i = end4
 					continue
 				}
 			}
-			curAbs := winBase + uint32(i)
+			cur16 := uint16(i + 1)
 			h := (u * pngFlateHash4Mult) >> pngFlateHashShift
-			candAbs := head[h]
-			head[h] = curAbs
+			cand16 := head[h]
+			head[h] = cur16
 			var delta uint16
-			if diff := curAbs - candAbs; diff <= pngFlateWindowSize {
-				delta = uint16(diff)
+			if cand16 != 0 {
+				if diff := i - (int(cand16) - 1); diff > 0 && diff <= pngFlateWindowSize {
+					delta = uint16(diff)
+				}
 			}
-			prev[curAbs&pngFlateWindowMask] = delta
+			prev[(winBase+uint32(i))&pngFlateWindowMask] = delta
 			if i >= h3Start {
-				head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = curAbs
+				head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cur16
 			}
 		}
 		return
 	}
 	if w.level >= 4 {
 		head := &w.head
-		head3 := &w.head3
+		head3 := w.head3
 		lim := n - 4
 		h3Start := max(0, n-pngFlateMaxD3)
 		for i := 0; i <= lim; i++ {
@@ -1313,26 +1378,26 @@ func (w *FlateWriter) presetWindow(dict []byte) {
 				}
 				end4 := j - 4
 				if end4 > i+1 {
-					abs1 := winBase + uint32(end4)
+					cur16 := uint16(end4 + 1)
 					head[3] = head[2]
 					head[2] = head[1]
 					head[1] = head[0]
-					head[0] = abs1
+					head[0] = cur16
 					if end4 >= h3Start {
-						head3[0] = abs1
+						head3[0] = cur16
 					}
 					i = end4
 					continue
 				}
 			}
-			curAbs := winBase + uint32(i)
+			cur16 := uint16(i + 1)
 			base := ((u * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
 			head[base+3] = head[base+2]
 			head[base+2] = head[base+1]
 			head[base+1] = head[base]
-			head[base] = curAbs
+			head[base] = cur16
 			if i >= h3Start {
-				head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = curAbs
+				head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cur16
 			}
 		}
 		return
@@ -1341,7 +1406,7 @@ func (w *FlateWriter) presetWindow(dict []byte) {
 	lim := n - 4
 	for i := 0; i <= lim; i++ {
 		h := (binary.LittleEndian.Uint32(win[i:]) * pngFlateHash4Mult) >> pngFlateHashShift
-		head[h] = winBase + uint32(i)
+		head[h] = uint16(i + 1)
 	}
 }
 
@@ -1358,7 +1423,7 @@ func (w *FlateWriter) hasPendingBlock() bool {
 // 返回: bool 是否需要写出当前块
 func (w *FlateWriter) needFlushBlock() bool {
 	if w.level == 0 {
-		return w.pos-w.blockStart >= pngFlateMaxBlock
+		return w.pos-w.blockStart >= pngFlateStoreMax
 	}
 	return len(w.seqs) >= pngFlateMaxSeqs-256 || len(w.lits) >= pngFlateMaxLits || w.pendingLit >= pngFlateMaxPendLit
 }
@@ -1370,14 +1435,19 @@ func (w *FlateWriter) emitCurrentBlock(eof bool) error {
 	if w.level == 0 {
 		pngFlateWriteStoredBlock(&w.bw, w.win[w.blockStart:w.pos], eof)
 		w.usedStored = true
-	} else {
-		var rawStore []byte
-		if w.canStore && w.pos > w.blockStart && w.pos-w.blockStart <= pngFlateStoreMax {
-			rawStore = w.win[w.blockStart:w.pos]
-		}
-		if w.huff.writeOptimalBlock(&w.bw, w.seqs, w.lits, rawStore, &w.litFreq, &w.distFreq, eof) {
-			w.usedStored = true
-		}
+		w.pos = 0
+		w.filled = 0
+		w.blockStart = 0
+		w.pendingLit = 0
+		w.canStore = true
+		return w.bw.err
+	}
+	var rawStore []byte
+	if w.canStore && w.pos > w.blockStart && w.pos-w.blockStart <= pngFlateStoreMax {
+		rawStore = w.win[w.blockStart:w.pos]
+	}
+	if w.huff.writeOptimalBlock(&w.bw, w.seqs, w.lits, rawStore, &w.litFreq, &w.distFreq, eof) {
+		w.usedStored = true
 	}
 	w.seqs = w.seqs[:0]
 	w.lits = w.lits[:0]
@@ -1389,7 +1459,7 @@ func (w *FlateWriter) emitCurrentBlock(eof bool) error {
 	return w.bw.err
 }
 
-// maybeSlideWindow 当历史窗口超过32KB时滑动窗口仅保留最近32KB历史及尾部前瞻字节，独立于DEFLATE块边界并完整保留绝对偏移head与head3
+// maybeSlideWindow 当历史窗口超过32KB时滑移窗口并用SIMD饱和减法同步更新紧凑16-bit哈希偏移
 func (w *FlateWriter) maybeSlideWindow() {
 	if w.pos <= pngFlateWindowSize {
 		return
@@ -1402,35 +1472,33 @@ func (w *FlateWriter) maybeSlideWindow() {
 	w.pos -= shift
 	w.filled -= shift
 	w.winBase += uint32(shift)
+	if w.minCand > shift {
+		w.minCand -= shift
+	} else {
+		w.minCand = 0
+	}
 	if w.canStore && w.blockStart >= shift {
 		w.blockStart -= shift
 	} else {
 		w.canStore = false
 		w.blockStart = 0
 	}
-	if w.winBase >= pngFlateAbsLimit {
-		clear(w.head[:])
-		clear(w.head3[:])
-		w.winBase = pngFlateAbsBaseInit
-		w.minValidAbs = pngFlateAbsBaseInit + uint32(w.pos)
-		return
-	}
-	if w.minValidAbs < w.winBase {
-		w.minValidAbs = w.winBase
+	if w.hashUsed > 0 || w.head3Used {
+		w.hashStaleShift += shift
 	}
 }
 
-// ensureBlockCap 一次性确保seqs与lits底层切片容量足以容纳本次分段全部最坏产出，消除热循环扩容检查
+// ensureBlockCap 一次性确保seqs与lits底层切片容量足以容纳本次分段及RLE跨前瞻最坏产出，消除热循环扩容检查
 // 入参: segLen 本次待压缩字节数
 func (w *FlateWriter) ensureBlockCap(segLen int) {
-	needSeqs := len(w.seqs) + segLen/3 + 4
+	needSeqs := len(w.seqs) + (segLen+pngFlateRowAhead)/3 + 16
 	if cap(w.seqs) < needSeqs {
 		nc := max(needSeqs, cap(w.seqs)*2)
 		ns := make([]pngFlateLZSeq, len(w.seqs), nc)
 		copy(ns, w.seqs)
 		w.seqs = ns
 	}
-	needLits := len(w.lits) + segLen + 4
+	needLits := len(w.lits) + segLen + pngFlateRowAhead + 16
 	if cap(w.lits) < needLits {
 		nc := max(needLits, cap(w.lits)*2)
 		nl := make([]byte, len(w.lits), nc)
@@ -1439,7 +1507,7 @@ func (w *FlateWriter) ensureBlockCap(segLen int) {
 	}
 }
 
-// compressRange 按压缩级别直接调度LZ77匹配引擎，32位绝对偏移彻底免除分段rebase开销
+// compressRange 按压缩级别直接调度紧凑16-bit LZ77匹配引擎
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressRange(start, limitEnd, bufEnd int) {
 	if start >= limitEnd {
@@ -1450,6 +1518,9 @@ func (w *FlateWriter) compressRange(start, limitEnd, bufEnd int) {
 		w.pos = limitEnd
 		return
 	}
+	w.ensureTables()
+	w.flushHashSlide()
+	w.markHashUsed()
 	w.ensureBlockCap(limitEnd - start)
 	if w.level >= 6 {
 		w.compressChainSeg(start, limitEnd, bufEnd)
@@ -1469,14 +1540,13 @@ func (w *FlateWriter) drainLookahead() {
 			if err := w.emitCurrentBlock(false); err != nil {
 				return
 			}
-			w.maybeSlideWindow()
 		}
 		end := min(w.filled, w.pos+32768)
 		w.compressRange(w.pos, end, w.filled)
 	}
 }
 
-// compressPendingRows 将窗口内累积的多行未压缩数据保留满前瞻后批量压缩并按需刷块滑窗
+// compressPendingRows 将窗口内累积的多行未压缩数据保留满前瞻后批量压缩并按需刷块
 // 返回: error 写入错误
 func (w *FlateWriter) compressPendingRows() error {
 	for w.filled-w.pos > pngFlateRowAhead {
@@ -1486,13 +1556,47 @@ func (w *FlateWriter) compressPendingRows() error {
 			if err := w.emitCurrentBlock(false); err != nil {
 				return err
 			}
+		}
+	}
+	return w.bw.err
+}
+
+// reserveRow 在滑动窗口末尾预留n字节连续写区供PNG行滤波零拷贝直写，不可直写时返回nil
+// 入参: n 单行滤波总字节数（含1字节滤镜头）
+// 返回: []byte 窗口内直写切片或nil
+func (w *FlateWriter) reserveRow(n int) []byte {
+	if w.bw.err != nil || w.level == 0 || n <= 0 || n > pngFlateWinCap-pngFlateWindowSize-pngFlateRowAhead {
+		return nil
+	}
+	if pngFlateWinCap-w.filled < n {
+		if err := w.compressPendingRows(); err != nil {
+			return nil
+		}
+		w.maybeSlideWindow()
+		if pngFlateWinCap-w.filled < n {
+			return nil
+		}
+	}
+	return w.win[w.filled : w.filled+n]
+}
+
+// commitRow 提交经reserveRow直写进滑动窗口的n字节并按水位触发批量压缩与滑窗
+// 入参: n 已直写字节数
+// 返回: error 写入错误
+func (w *FlateWriter) commitRow(n int) error {
+	w.filled += n
+	if w.filled-w.pos >= 16384+pngFlateRowAhead || pngFlateWinCap-w.filled <= pngFlateRowAhead {
+		if err := w.compressPendingRows(); err != nil {
+			return err
+		}
+		if pngFlateWinCap-w.filled <= pngFlateRowAhead {
 			w.maybeSlideWindow()
 		}
 	}
 	return w.bw.err
 }
 
-// writeRow 将单行已滤波PNG字节直接拷入滑动窗口并在累积满32KB或余量不足时触发压缩，消除中间批缓冲二次拷贝
+// writeRow 将单行已滤波PNG字节直接拷入滑动窗口并在累积达水位或余量不足时触发压缩，消除中间批缓冲二次拷贝
 // 入参: row 已滤波扫描行切片
 // 返回: error 写入错误
 func (w *FlateWriter) writeRow(row []byte) error {
@@ -1503,31 +1607,12 @@ func (w *FlateWriter) writeRow(row []byte) error {
 	if n == 0 {
 		return nil
 	}
-	if w.level == 0 || n > 65536 {
-		_, err := w.write(row)
-		return err
+	if dst := w.reserveRow(n); dst != nil {
+		copy(dst, row)
+		return w.commitRow(n)
 	}
-	if len(w.win)-16-w.filled < n {
-		if err := w.compressPendingRows(); err != nil {
-			return err
-		}
-		w.maybeSlideWindow()
-		if len(w.win)-16-w.filled < n {
-			_, err := w.write(row)
-			return err
-		}
-	}
-	copy(w.win[w.filled:], row)
-	w.filled += n
-	if w.filled-w.pos >= 32768+pngFlateRowAhead {
-		if err := w.compressPendingRows(); err != nil {
-			return err
-		}
-		if len(w.win)-16-w.filled <= pngFlateRowAhead {
-			w.maybeSlideWindow()
-		}
-	}
-	return w.bw.err
+	_, err := w.write(row)
+	return err
 }
 
 // writeNoneRow 将单行FilterNone原始字节直接写入滑动窗口，省去滤镜头拼接与批缓冲拷贝
@@ -1538,40 +1623,17 @@ func (w *FlateWriter) writeNoneRow(src []byte) error {
 		return w.bw.err
 	}
 	n := len(src) + 1
-	if w.level == 0 || n > 65536 {
-		var hdr [1]byte
-		if _, err := w.write(hdr[:]); err != nil {
-			return err
-		}
-		_, err := w.write(src)
+	if dst := w.reserveRow(n); dst != nil {
+		dst[0] = 0
+		copy(dst[1:], src)
+		return w.commitRow(n)
+	}
+	var hdr [1]byte
+	if _, err := w.write(hdr[:]); err != nil {
 		return err
 	}
-	if len(w.win)-16-w.filled < n {
-		if err := w.compressPendingRows(); err != nil {
-			return err
-		}
-		w.maybeSlideWindow()
-		if len(w.win)-16-w.filled < n {
-			var hdr [1]byte
-			if _, err := w.write(hdr[:]); err != nil {
-				return err
-			}
-			_, err := w.write(src)
-			return err
-		}
-	}
-	w.win[w.filled] = 0
-	copy(w.win[w.filled+1:], src)
-	w.filled += n
-	if w.filled-w.pos >= 32768+pngFlateRowAhead {
-		if err := w.compressPendingRows(); err != nil {
-			return err
-		}
-		if len(w.win)-16-w.filled <= pngFlateRowAhead {
-			w.maybeSlideWindow()
-		}
-	}
-	return w.bw.err
+	_, err := w.write(src)
+	return err
 }
 
 // write 压缩写入字节流并保留16B尾部前瞻消除批边界硬截断，按Token与字面量预算自适应择优写出标准DEFLATE大块
@@ -1584,32 +1646,22 @@ func (w *FlateWriter) write(p []byte) (int, error) {
 	total := len(p)
 	for len(p) > 0 {
 		if w.level == 0 {
-			if w.blockStart == w.pos && w.pos > pngFlateWindowSize {
-				w.maybeSlideWindow()
-			}
-			avail := min(pngFlateMaxBlock-(w.filled-w.blockStart), len(w.win)-16-w.filled)
+			avail := pngFlateStoreMax - (w.filled - w.blockStart)
 			if avail <= 0 {
-				if w.pos == w.blockStart {
-					w.drainLookahead()
+				if err := w.emitCurrentBlock(false); err != nil {
+					return total - len(p), err
 				}
-				if w.hasPendingBlock() {
-					if err := w.emitCurrentBlock(false); err != nil {
-						return total - len(p), err
-					}
-					w.maybeSlideWindow()
-				}
-				avail = min(pngFlateMaxBlock-(w.filled-w.blockStart), len(w.win)-16-w.filled)
+				avail = pngFlateStoreMax
 			}
 			n := min(len(p), avail)
 			copy(w.win[w.filled:w.filled+n], p[:n])
 			w.filled += n
 			p = p[n:]
 			w.pos = w.filled
-			if w.pos-w.blockStart >= pngFlateMaxBlock {
+			if w.pos-w.blockStart >= pngFlateStoreMax {
 				if err := w.emitCurrentBlock(false); err != nil {
 					return total - len(p), err
 				}
-				w.maybeSlideWindow()
 			}
 			continue
 		}
@@ -1617,16 +1669,15 @@ func (w *FlateWriter) write(p []byte) (int, error) {
 			if err := w.emitCurrentBlock(false); err != nil {
 				return total - len(p), err
 			}
-			w.maybeSlideWindow()
 		}
-		avail := len(w.win) - 16 - w.filled
+		avail := pngFlateWinCap - w.filled
 		if avail <= pngFlateLookahead {
 			if w.filled-w.pos > pngFlateLookahead {
 				end := min(w.filled-pngFlateLookahead, w.pos+32768)
 				w.compressRange(w.pos, end, w.filled)
 			}
 			w.maybeSlideWindow()
-			avail = len(w.win) - 16 - w.filled
+			avail = pngFlateWinCap - w.filled
 		}
 		if avail > 32768 {
 			avail = 32768
@@ -1642,10 +1693,9 @@ func (w *FlateWriter) write(p []byte) (int, error) {
 				if err := w.emitCurrentBlock(false); err != nil {
 					return total - len(p), err
 				}
-				w.maybeSlideWindow()
 			}
 		}
-		if len(w.win)-16-w.filled <= pngFlateLookahead {
+		if pngFlateWinCap-w.filled <= pngFlateLookahead {
 			w.maybeSlideWindow()
 		}
 	}
@@ -1689,10 +1739,8 @@ func (w *FlateWriter) writeZeroUpRow(rowLen int) error {
 		if err := w.emitCurrentBlock(false); err != nil {
 			return err
 		}
-		w.maybeSlideWindow()
 	}
-	headNeed := 4
-	if len(w.win)-16-w.filled < headNeed {
+	if pngFlateWinCap-w.filled < 4 {
 		for w.filled-w.pos > pngFlateLookahead {
 			end := min(w.filled-pngFlateLookahead, w.pos+32768)
 			w.compressRange(w.pos, end, w.filled)
@@ -1705,7 +1753,7 @@ func (w *FlateWriter) writeZeroUpRow(rowLen int) error {
 		w.maybeSlideWindow()
 	}
 	rowStart := w.filled
-	firstChunk := min(rowLen+1, len(w.win)-16-w.filled)
+	firstChunk := min(rowLen+1, pngFlateWinCap-w.filled)
 	w.win[rowStart] = 2
 	clear(w.win[rowStart+1 : rowStart+firstChunk])
 	w.filled = rowStart + firstChunk
@@ -1713,12 +1761,6 @@ func (w *FlateWriter) writeZeroUpRow(rowLen int) error {
 		if w.needFlushBlock() {
 			if err := w.emitCurrentBlock(false); err != nil {
 				return err
-			}
-			shift := 0
-			if w.pos > pngFlateWindowSize {
-				shift = w.pos - pngFlateWindowSize
-				w.maybeSlideWindow()
-				rowStart -= shift
 			}
 		}
 		end := min(rowStart, w.pos+32768)
@@ -1733,12 +1775,11 @@ func (w *FlateWriter) writeZeroUpRow(rowLen int) error {
 			if err := w.emitCurrentBlock(false); err != nil {
 				return err
 			}
-			w.maybeSlideWindow()
 		}
-		avail := len(w.win) - 16 - w.filled
+		avail := pngFlateWinCap - w.filled
 		if avail <= 0 {
 			w.maybeSlideWindow()
-			avail = len(w.win) - 16 - w.filled
+			avail = pngFlateWinCap - w.filled
 		}
 		chunk := min(remZeros, avail)
 		clear(w.win[w.filled : w.filled+chunk])
@@ -1750,46 +1791,17 @@ func (w *FlateWriter) writeZeroUpRow(rowLen int) error {
 		if err := w.emitCurrentBlock(false); err != nil {
 			return err
 		}
-		w.maybeSlideWindow()
-	} else if len(w.win)-16-w.filled <= pngFlateLookahead {
+	}
+	if pngFlateWinCap-w.filled <= pngFlateLookahead {
 		w.maybeSlideWindow()
 	}
 	return w.bw.err
 }
 
-// emitZeroRowSpan 写出全零Up行首段：安全处理跨行匹配落点并维护行首哈希锚点与dist=1零游程
+// emitZeroRowSpan 写出全零Up行首段并衔接dist=1零游程，零哈希表写入以配合延迟滑窗
 // 入参: rowStart 行首在win中位置, endPos 本段结束位置
 func (w *FlateWriter) emitZeroRowSpan(rowStart, endPos int) {
 	if w.pos == rowStart {
-		if rowStart+3 <= w.filled {
-			u := binary.LittleEndian.Uint32(w.win[rowStart:])
-			curAbs := w.winBase + uint32(rowStart)
-			if w.level >= 6 {
-				w.head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = curAbs
-				if rowStart+4 <= w.filled {
-					h := (u * pngFlateHash4Mult) >> pngFlateHashShift
-					candAbs := w.head[h]
-					w.head[h] = curAbs
-					var delta uint16
-					if diff := curAbs - candAbs; diff <= pngFlateWindowSize {
-						delta = uint16(diff)
-					}
-					w.prev[curAbs&pngFlateWindowMask] = delta
-				}
-			} else if w.level >= 4 {
-				w.head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = curAbs
-				if rowStart+4 <= w.filled {
-					base := ((u * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
-					w.head[base+3] = w.head[base+2]
-					w.head[base+2] = w.head[base+1]
-					w.head[base+1] = w.head[base]
-					w.head[base] = curAbs
-				}
-			} else if rowStart+4 <= w.filled {
-				h := (u * pngFlateHash4Mult) >> pngFlateHashShift
-				w.head[h] = curAbs
-			}
-		}
 		w.lits = append(w.lits, 2, 0)
 		w.pendingLit += 2
 		w.litFreq[2]++
@@ -1831,6 +1843,7 @@ func (w *FlateWriter) emitZeroRun(endPos int) {
 		w.litFreq[0] += uint32(left)
 		w.pos += left
 	}
+	w.lastDist = 1
 	w.miss = 0
 }
 
@@ -1845,7 +1858,6 @@ func (w *FlateWriter) flush() error {
 		if err := w.emitCurrentBlock(false); err != nil {
 			return err
 		}
-		w.maybeSlideWindow()
 	}
 	w.bw.writeBits(0, 3)
 	w.bw.alignByte()
@@ -1869,7 +1881,6 @@ func (w *FlateWriter) finishBlock(eof bool) (byte, uint, error) {
 		if err := w.emitCurrentBlock(eof); err != nil {
 			return 0, 0, err
 		}
-		w.maybeSlideWindow()
 	} else if eof {
 		w.bw.writeBits(1|(1<<1), 3)
 		w.bw.writeBits(uint64(pngFlateFixedLitCodes[256]), uint(pngFlateFixedLitLens[256]))
@@ -1919,15 +1930,12 @@ func (w *FlateWriter) close() error {
 	return w.bw.flushAligned()
 }
 
-// compressFastSeg 执行Level 1..3 15-bit单表4字节绝对偏移哈希、零游程快路径与自适应步长高速LZ77压缩
+// compressFastSeg 执行Level 1..3 15-bit紧凑16位单表哈希、PNG行步距/最近距离零哈希预探测与全寄存器汇编LZ77压缩
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 	win := w.win[:bufEnd+8]
-	pos := start
 	limit := min(limitEnd-1, bufEnd-4)
-	winBase := w.winBase
-	minAbs := max(w.minValidAbs, winBase)
-	minCand := int(minAbs - winBase)
+	minCand := w.minCand
 	skipShift := uint(6)
 	maxMiss := uint32(128)
 	shortMissStep := uint32(2)
@@ -1937,13 +1945,65 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 	case 2:
 		skipShift, maxMiss, shortMissStep = 5, 256, 4
 	}
+	seqsBuf := w.seqs[:cap(w.seqs)]
+	litsBuf := w.lits[:cap(w.lits)]
+	st := flateFastScanState{
+		win:           &win[0],
+		head:          &w.head[0],
+		seqs:          &seqsBuf[0],
+		lits:          &litsBuf[0],
+		litFreq:       &w.litFreq[0],
+		distFreq:      &w.distFreq[0],
+		lenSym:        &pngFlateLenSymTable[0],
+		distLo:        &pngFlateDistCodeLo[0],
+		distHi:        &pngFlateDistCodeHi[0],
+		pos:           start,
+		limit:         limit,
+		bufEnd:        bufEnd,
+		minCand:       minCand,
+		nextEmit:      start,
+		nSeq:          len(w.seqs),
+		nLit:          len(w.lits),
+		pendingLit:    w.pendingLit,
+		rowStride:     w.rowStride,
+		lastDist:      w.lastDist,
+		miss:          w.miss,
+		skipShift:     uint32(skipShift),
+		maxMiss:       maxMiss,
+		shortMissStep: shortMissStep,
+		level:         uint32(w.level),
+	}
+	if start <= limit && simdFlateFastScan(&st) {
+		nSeq := st.nSeq
+		nLit := st.nLit
+		pendingLit := st.pendingLit
+		nextEmit := st.nextEmit
+		if nextEmit < limitEnd {
+			seg := win[nextEmit:limitEnd]
+			copy(litsBuf[nLit:], seg)
+			nLit += len(seg)
+			pngFlateAddLitFreq(&w.litFreq, seg)
+			pendingLit += len(seg)
+			nextEmit = limitEnd
+		}
+		w.seqs = seqsBuf[:nSeq]
+		w.lits = litsBuf[:nLit]
+		w.pendingLit = pendingLit
+		w.pos = nextEmit
+		w.lastDist = st.lastDist
+		w.miss = st.miss
+		return
+	}
+	pos := start
 	head := &w.head
 	litFreq := &w.litFreq
 	distFreq := &w.distFreq
-	seqs := w.seqs
-	lits := w.lits
+	nSeq := len(w.seqs)
+	nLit := len(w.lits)
 	pendingLit := w.pendingLit
 	nextEmit := start
+	rowStride := w.rowStride
+	lastDist := w.lastDist
 	miss := w.miss
 	for pos <= limit {
 		s := pos
@@ -1969,19 +2029,46 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 				found = true
 				break
 			}
-			curAbs := winBase + uint32(s)
+			if rowStride > 0 && miss < 32 {
+				if c := s - rowStride; c >= minCand {
+					diff := cv ^ binary.LittleEndian.Uint64(win[c:])
+					if uint32(diff) == 0 && (rowStride <= 256 || uint8(diff>>32) == 0) {
+						dist = rowStride
+						cand = c
+						matchDiff = diff
+						found = true
+						break
+					}
+				}
+				if lastDist > 0 && lastDist != rowStride {
+					if c := s - lastDist; c >= minCand {
+						diff := cv ^ binary.LittleEndian.Uint64(win[c:])
+						if uint32(diff) == 0 && (lastDist <= 256 || uint8(diff>>32) == 0) {
+							dist = lastDist
+							cand = c
+							matchDiff = diff
+							found = true
+							break
+						}
+					}
+				}
+			}
 			h := (u4 * pngFlateHash4Mult) >> pngFlateHashShift
-			candAbs := head[h]
-			head[h] = curAbs
-			if d := curAbs - candAbs; d-1 < pngFlateWindowSize {
-				c := s - int(d)
-				diff := cv ^ binary.LittleEndian.Uint64(win[c:])
-				if uint32(diff) == 0 && (d <= 256 || uint8(diff>>32) == 0) {
-					dist = int(d)
-					cand = c
-					matchDiff = diff
-					found = true
-					break
+			cand16 := head[h]
+			head[h] = uint16(s + 1)
+			if cand16 != 0 {
+				c := int(cand16) - 1
+				if c >= minCand {
+					if d := s - c; d > 0 && d <= pngFlateWindowSize {
+						diff := cv ^ binary.LittleEndian.Uint64(win[c:])
+						if uint32(diff) == 0 && (d <= 256 || uint8(diff>>32) == 0) {
+							dist = d
+							cand = c
+							matchDiff = diff
+							found = true
+							break
+						}
+					}
 				}
 			}
 			step := int(1 + (miss >> skipShift))
@@ -1996,15 +2083,19 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 		}
 		if zeroML > 0 {
 			if nextEmit < s {
-				lits = append(lits, win[nextEmit:s]...)
-				pngFlateAddLitFreq(litFreq, win[nextEmit:s])
-				pendingLit += s - nextEmit
+				seg := win[nextEmit:s]
+				copy(litsBuf[nLit:], seg)
+				nLit += len(seg)
+				pngFlateAddLitFreq(litFreq, seg)
+				pendingLit += len(seg)
 			}
 			lc := pngFlateLenSymTable[zeroML-3]
-			seqs = append(seqs, pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(zeroML - 3), dist: 0, distSym: 0})
+			seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(zeroML - 3), dist: 0, distSym: 0}
+			nSeq++
 			pendingLit = 0
 			litFreq[257+int(lc)]++
 			distFreq[0]++
+			lastDist = 1
 			miss = 0
 			nextEmit = s + zeroML
 			pos = nextEmit
@@ -2017,9 +2108,11 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 			back = true
 		}
 		if nextEmit < s {
-			lits = append(lits, win[nextEmit:s]...)
-			pngFlateAddLitFreq(litFreq, win[nextEmit:s])
-			pendingLit += s - nextEmit
+			seg := win[nextEmit:s]
+			copy(litsBuf[nLit:], seg)
+			nLit += len(seg)
+			pngFlateAddLitFreq(litFreq, seg)
+			pendingLit += len(seg)
 		}
 		maxRem := min(pngFlateMaxMatch, bufEnd-s)
 		var ml int
@@ -2043,14 +2136,16 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 		}
 		lc := pngFlateLenSymTable[ml-3]
 		dc := pngFlateDistCode(uint32(dist))
-		seqs = append(seqs, pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), dist: uint16(dist - 1), distSym: dc})
+		seqsBuf[nSeq] = pngFlateLZSeq{litLen: uint16(pendingLit), matchLen: uint8(ml - 3), dist: uint16(dist - 1), distSym: dc}
+		nSeq++
 		pendingLit = 0
 		litFreq[257+int(lc)]++
 		distFreq[dc]++
+		lastDist = dist
 		nextPos := s + ml
 		if w.level == 3 && nextPos-2 <= limit && nextPos-2 > s {
 			p2 := nextPos - 2
-			head[(binary.LittleEndian.Uint32(win[p2:])*pngFlateHash4Mult)>>pngFlateHashShift] = winBase + uint32(p2)
+			head[(binary.LittleEndian.Uint32(win[p2:])*pngFlateHash4Mult)>>pngFlateHashShift] = uint16(p2 + 1)
 		}
 		if ml >= 7 {
 			miss = 0
@@ -2061,28 +2156,28 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 		pos = nextPos
 	}
 	if nextEmit < limitEnd {
-		lits = append(lits, win[nextEmit:limitEnd]...)
-		pngFlateAddLitFreq(litFreq, win[nextEmit:limitEnd])
-		pendingLit += limitEnd - nextEmit
+		seg := win[nextEmit:limitEnd]
+		copy(litsBuf[nLit:], seg)
+		nLit += len(seg)
+		pngFlateAddLitFreq(litFreq, seg)
+		pendingLit += len(seg)
 		nextEmit = limitEnd
 	}
-	w.seqs = seqs
-	w.lits = lits
+	w.seqs = seqsBuf[:nSeq]
+	w.lits = litsBuf[:nLit]
 	w.pendingLit = pendingLit
 	w.pos = nextEmit
+	w.lastDist = lastDist
 	w.miss = miss
 }
 
-// compressBucket4Seg 执行Level 4..5 15-bit 4路4B哈希桶、15-bit绝对偏移3B哈希表、长游程快路径与自适应高熵加速LZ77压缩
+// compressBucket4Seg 执行Level 4..5 14-bit 4路紧凑16位桶、14-bit 3B表、PNG行步距零哈希预探测与全寄存器汇编LZ77压缩
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 	win := w.win[:bufEnd+8]
 	_ = win[bufEnd+7]
-	pos := start
 	limit := min(limitEnd-1, bufEnd-4)
-	winBase := w.winBase
-	minAbs := max(w.minValidAbs, winBase)
-	minCand := int(minAbs - winBase)
+	minCand := w.minCand
 	ways := 4
 	lazyWays := 3
 	maxLazy := 16
@@ -2095,16 +2190,71 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 		ways, lazyWays, maxLazy, niceLen, insertLimit = 2, 1, 6, 28, 12
 		skipThresh, skipShift, maxSkipStep = 128, 6, 2
 	}
+	seqsBuf := w.seqs[:cap(w.seqs)]
+	litsBuf := w.lits[:cap(w.lits)]
+	st := flateBucket4ScanState{
+		win:         &win[0],
+		head:        &w.head[0],
+		head3:       &w.head3[0],
+		seqs:        &seqsBuf[0],
+		lits:        &litsBuf[0],
+		litFreq:     &w.litFreq[0],
+		distFreq:    &w.distFreq[0],
+		lenSym:      &pngFlateLenSymTable[0],
+		distLo:      &pngFlateDistCodeLo[0],
+		distHi:      &pngFlateDistCodeHi[0],
+		pos:         start,
+		limit:       limit,
+		bufEnd:      bufEnd,
+		minCand:     minCand,
+		nextEmit:    start,
+		nSeq:        len(w.seqs),
+		nLit:        len(w.lits),
+		pendingLit:  w.pendingLit,
+		rowStride:   w.rowStride,
+		lastDist:    w.lastDist,
+		miss:        w.miss,
+		ways:        uint32(ways),
+		lazyWays:    uint32(lazyWays),
+		maxLazy:     uint32(maxLazy),
+		niceLen:     uint32(niceLen),
+		insertLimit: uint32(insertLimit),
+		skipThresh:  skipThresh,
+		skipShift:   uint32(skipShift),
+		maxSkipStep: uint32(maxSkipStep),
+	}
+	if start <= limit && simdFlateBucket4Scan(&st) {
+		nSeq := st.nSeq
+		nLit := st.nLit
+		pendingLit := st.pendingLit
+		nextEmit := st.nextEmit
+		if nextEmit < limitEnd {
+			seg := win[nextEmit:limitEnd]
+			copy(litsBuf[nLit:], seg)
+			nLit += len(seg)
+			pngFlateAddLitFreq(&w.litFreq, seg)
+			pendingLit += len(seg)
+			nextEmit = limitEnd
+		}
+		w.seqs = seqsBuf[:nSeq]
+		w.lits = litsBuf[:nLit]
+		w.pendingLit = pendingLit
+		w.pos = nextEmit
+		w.lastDist = st.lastDist
+		w.miss = st.miss
+		return
+	}
+	pos := start
 	head := &w.head
-	head3 := &w.head3
+	head3 := w.head3
 	litFreq := &w.litFreq
 	distFreq := &w.distFreq
-	seqsBuf := w.seqs[:cap(w.seqs)]
 	nSeq := len(w.seqs)
-	litsBuf := w.lits[:cap(w.lits)]
 	nLit := len(w.lits)
 	pendingLit := w.pendingLit
 	nextEmit := start
+	rowStride := w.rowStride
+	lastDist := w.lastDist
 	miss := w.miss
 	for pos <= limit {
 		cv := binary.LittleEndian.Uint64(win[pos:])
@@ -2144,6 +2294,7 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 					pos += ml
 					remRun -= ml
 				}
+				lastDist = 1
 				miss = 0
 				tailStart := max(nextEmit, pos-2)
 				endIdx := min(pos, limit+1)
@@ -2152,75 +2303,99 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 					if u1 == u {
 						continue
 					}
-					cAbs := winBase + uint32(idx)
+					c16 := uint16(idx + 1)
 					b1 := ((u1 * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
 					_ = head[b1+3]
 					head[b1+3] = head[b1+2]
 					head[b1+2] = head[b1+1]
 					head[b1+1] = head[b1]
-					head[b1] = cAbs
-					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cAbs
+					head[b1] = c16
+					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = c16
 				}
 				nextEmit = pos
 				continue
 			}
 		}
-		curAbs := winBase + uint32(pos)
-		minCandAbs := curAbs - pngFlateWindowSize
-		if minCandAbs < minAbs {
-			minCandAbs = minAbs
-		}
-		base := ((u * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
-		_ = head[base+3]
-		c0 := head[base]
-		c1 := head[base+1]
-		c2 := head[base+2]
-		c3 := head[base+3]
-		head[base+3] = c2
-		head[base+2] = c1
-		head[base+1] = c0
-		head[base] = curAbs
 		bestLen := 3
 		bestDist := 0
-		var endQuad uint32
-		if c0 >= minCandAbs {
-			d := int(curAbs - c0)
-			cand := pos - d
-			if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
-				var ml int
-				if diff != 0 {
-					ml = bits.TrailingZeros64(diff) >> 3
-				} else if maxRem >= 16 {
-					if d2 := binary.LittleEndian.Uint64(win[cand+8:]) ^ binary.LittleEndian.Uint64(win[pos+8:]); d2 != 0 {
-						ml = 8 + bits.TrailingZeros64(d2)>>3
+		skipHash := false
+		if rowStride > 0 && miss < 32 {
+			if cand := pos - rowStride; cand >= minCand {
+				if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
+					var ml int
+					if diff != 0 {
+						ml = bits.TrailingZeros64(diff) >> 3
 					} else {
-						ml = 16 + pngFlateExtendMatch(win, cand+16, pos+16, maxRem-16)
+						ml = 8 + pngFlateExtendMatch(win, cand+8, pos+8, maxRem-8)
 					}
-				} else {
-					ml = 8 + pngFlateExtendMatch(win, cand+8, pos+8, maxRem-8)
-				}
-				if ml > maxRem {
-					ml = maxRem
-				}
-				bestLen = ml
-				bestDist = d
-				if bestLen < niceLen && bestLen < maxRem {
-					endQuad = binary.LittleEndian.Uint32(win[pos+bestLen-3:])
+					if ml > maxRem {
+						ml = maxRem
+					}
+					bestLen = ml
+					bestDist = rowStride
+					if bestLen >= niceLen || bestLen >= maxRem {
+						skipHash = true
+					}
 				}
 			}
-			if bestLen < niceLen && bestLen < maxRem && c1 >= minCandAbs {
-				remWays := ways - 1
-				if miss >= 128 && remWays > 1 {
-					remWays = 1
+			if !skipHash && lastDist > 0 && lastDist != rowStride {
+				if cand := pos - lastDist; cand >= minCand {
+					if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
+						var ml int
+						if diff != 0 {
+							ml = bits.TrailingZeros64(diff) >> 3
+						} else {
+							ml = 8 + pngFlateExtendMatch(win, cand+8, pos+8, maxRem-8)
+						}
+						if ml > maxRem {
+							ml = maxRem
+						}
+						if ml > bestLen {
+							bestLen = ml
+							bestDist = lastDist
+							if bestLen >= niceLen || bestLen >= maxRem {
+								skipHash = true
+							}
+						}
+					}
 				}
-				rem := [3]uint32{c1, c2, c3}
-				for k := range remWays {
-					candAbs := rem[k]
-					if candAbs < minCandAbs {
+			}
+		}
+		if !skipHash {
+			cur16 := uint16(pos + 1)
+			base := ((u * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
+			_ = head[base+3]
+			c0 := head[base]
+			c1 := head[base+1]
+			c2 := head[base+2]
+			c3 := head[base+3]
+			head[base+3] = c2
+			head[base+2] = c1
+			head[base+1] = c0
+			head[base] = cur16
+			var endQuad uint32
+			if bestDist != 0 {
+				endQuad = binary.LittleEndian.Uint32(win[pos+bestLen-3:])
+			}
+			if c0 != 0 {
+				rw := ways
+				if miss >= 128 && rw > 2 {
+					rw = 2
+				}
+				cands := [4]uint16{c0, c1, c2, c3}
+				for k := range rw {
+					c16 := cands[k]
+					if c16 == 0 {
 						break
 					}
-					d := int(curAbs - candAbs)
-					cand := pos - d
+					cand := int(c16) - 1
+					if cand < minCand {
+						break
+					}
+					d := pos - cand
+					if d <= 0 || d > pngFlateWindowSize {
+						break
+					}
 					if bestDist != 0 && binary.LittleEndian.Uint32(win[cand+bestLen-3:]) != endQuad {
 						continue
 					}
@@ -2251,45 +2426,46 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 					}
 				}
 			}
-		}
-		if bestDist == 0 {
-			h3 := ((u & 0xFFFFFF) * pngFlateHash3Mult) >> pngFlateHash3Shift
-			c3Abs := head3[h3]
-			head3[h3] = curAbs
-			if c3Abs >= minCandAbs {
-				d3 := int(curAbs - c3Abs)
-				if d3 > 0 && d3 <= pngFlateWindowSize {
-					cand3 := pos - d3
-					if diff := cv ^ binary.LittleEndian.Uint64(win[cand3:]); diff&0xFFFFFF == 0 {
-						if uint32(diff) != 0 {
-							if d3 <= pngFlateMaxD3 {
-								bestLen = 3
-								bestDist = d3
-							}
-						} else {
-							var ml int
-							if diff != 0 {
-								ml = bits.TrailingZeros64(diff) >> 3
-							} else if maxRem >= 16 {
-								if d2 := binary.LittleEndian.Uint64(win[cand3+8:]) ^ binary.LittleEndian.Uint64(win[pos+8:]); d2 != 0 {
-									ml = 8 + bits.TrailingZeros64(d2)>>3
+			if bestDist == 0 {
+				h3 := ((u & 0xFFFFFF) * pngFlateHash3Mult) >> pngFlateHash3Shift
+				c3Val := head3[h3]
+				head3[h3] = cur16
+				if c3Val != 0 {
+					cand3 := int(c3Val) - 1
+					if cand3 >= minCand {
+						if d3 := pos - cand3; d3 > 0 && d3 <= pngFlateWindowSize {
+							if diff := cv ^ binary.LittleEndian.Uint64(win[cand3:]); diff&0xFFFFFF == 0 {
+								if uint32(diff) != 0 {
+									if d3 <= pngFlateMaxD3 {
+										bestLen = 3
+										bestDist = d3
+									}
 								} else {
-									ml = 16 + pngFlateExtendMatch(win, cand3+16, pos+16, maxRem-16)
+									var ml int
+									if diff != 0 {
+										ml = bits.TrailingZeros64(diff) >> 3
+									} else if maxRem >= 16 {
+										if d2 := binary.LittleEndian.Uint64(win[cand3+8:]) ^ binary.LittleEndian.Uint64(win[pos+8:]); d2 != 0 {
+											ml = 8 + bits.TrailingZeros64(d2)>>3
+										} else {
+											ml = 16 + pngFlateExtendMatch(win, cand3+16, pos+16, maxRem-16)
+										}
+									} else {
+										ml = 8 + pngFlateExtendMatch(win, cand3+8, pos+8, maxRem-8)
+									}
+									if ml > maxRem {
+										ml = maxRem
+									}
+									bestLen = ml
+									bestDist = d3
 								}
-							} else {
-								ml = 8 + pngFlateExtendMatch(win, cand3+8, pos+8, maxRem-8)
 							}
-							if ml > maxRem {
-								ml = maxRem
-							}
-							bestLen = ml
-							bestDist = d3
 						}
 					}
 				}
+			} else if bestLen < 16 {
+				head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cur16
 			}
-		} else if bestLen < 16 {
-			head3[((u&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = curAbs
 		}
 		if bestDist > 0 {
 			origPos := pos
@@ -2305,11 +2481,6 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 				p2 := pos + 1
 				cv2 := binary.LittleEndian.Uint64(win[p2:])
 				u2 := uint32(cv2)
-				curAbs2 := winBase + uint32(p2)
-				minCandAbs2 := curAbs2 - pngFlateWindowSize
-				if minCandAbs2 < minAbs {
-					minCandAbs2 = minAbs
-				}
 				b2 := ((u2 * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
 				_ = head[b2+3]
 				l0 := head[b2]
@@ -2319,25 +2490,34 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 					head[b2+3] = l2
 					head[b2+2] = l1
 					head[b2+1] = l0
-					head[b2] = curAbs2
+					head[b2] = uint16(p2 + 1)
 				}
 				maxRem2 := min(pngFlateMaxMatch, bufEnd-p2)
 				bestLen2 := ml
 				bestDist2 := 0
-				if bestLen2 < maxRem2 && l0 >= minCandAbs2 {
+				if bestLen2 < maxRem2 && l0 != 0 {
 					endQuad2 := binary.LittleEndian.Uint32(win[p2+bestLen2-3:])
-					lcands := [3]uint32{l0, l1, l2}
+					lcands := [3]uint16{l0, l1, l2}
 					lw := lazyWays
 					if miss >= 128 {
 						lw = 1
 					}
 					for k := range lw {
-						ca2 := lcands[k]
-						if ca2 < minCandAbs2 || ca2 >= curAbs2 {
+						c16 := lcands[k]
+						if c16 == 0 {
+							break
+						}
+						cnd := int(c16) - 1
+						if cnd < minCand {
+							break
+						}
+						d2 := p2 - cnd
+						if d2 <= 0 {
 							continue
 						}
-						d2 := int(curAbs2 - ca2)
-						cnd := p2 - d2
+						if d2 > pngFlateWindowSize {
+							break
+						}
 						if binary.LittleEndian.Uint32(win[cnd+bestLen2-3:]) != endQuad2 {
 							continue
 						}
@@ -2389,37 +2569,38 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 			pendingLit = 0
 			litFreq[257+int(lc)]++
 			distFreq[dc]++
+			lastDist = dist
 			endIdx := min(pos+ml, limit+1)
 			insertStart := max(pos+kStart, origPos+1)
 			if ml <= insertLimit && (dist > 1 || ml <= 4) {
 				for idx := insertStart; idx < endIdx; idx++ {
 					u1 := binary.LittleEndian.Uint32(win[idx:])
-					cAbs := winBase + uint32(idx)
+					c16 := uint16(idx + 1)
 					b1 := ((u1 * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
 					_ = head[b1+3]
 					head[b1+3] = head[b1+2]
 					head[b1+2] = head[b1+1]
 					head[b1+1] = head[b1]
-					head[b1] = cAbs
+					head[b1] = c16
 				}
 				if pos+ml-1 < endIdx {
 					idx := endIdx - 1
 					u1 := binary.LittleEndian.Uint32(win[idx:])
-					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = winBase + uint32(idx)
+					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = uint16(idx + 1)
 				}
 			} else {
 				if dist > 1 && ml >= 24 {
 					stride := max(4, ml>>3)
 					for idx := insertStart + stride; idx < endIdx-2; idx += stride {
 						u1 := binary.LittleEndian.Uint32(win[idx:])
-						cAbs := winBase + uint32(idx)
 						b1 := ((u1 * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
-						if cAbs-head[b1] > 16384 {
+						h0 := head[b1]
+						if h0 == 0 || idx-(int(h0)-1) > 16384 {
 							_ = head[b1+3]
 							head[b1+3] = head[b1+2]
 							head[b1+2] = head[b1+1]
-							head[b1+1] = head[b1]
-							head[b1] = cAbs
+							head[b1+1] = h0
+							head[b1] = uint16(idx + 1)
 						}
 					}
 				}
@@ -2429,14 +2610,14 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 						if dist == 1 && ((u1^(u1>>8))&0x00FFFFFF) == 0 {
 							continue
 						}
-						cAbs := winBase + uint32(idx)
+						c16 := uint16(idx + 1)
 						b1 := ((u1 * pngFlateHash4Mult) >> pngFlateBucketShift) << 2
 						_ = head[b1+3]
 						head[b1+3] = head[b1+2]
 						head[b1+2] = head[b1+1]
 						head[b1+1] = head[b1]
-						head[b1] = cAbs
-						head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cAbs
+						head[b1] = c16
+						head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = c16
 					}
 				}
 			}
@@ -2477,17 +2658,20 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 	w.lits = litsBuf[:nLit]
 	w.pendingLit = pendingLit
 	w.pos = nextEmit
+	w.lastDist = lastDist
 	w.miss = miss
 }
 
-// compressChainSeg 执行Level 6..9双层哈希(15-bit 4B主链+15-bit绝对偏移3B表)、32位尾部4字节快筛、SIMD匹配扩展与多步Lazy Match高速LZ77压缩
+// compressChainSeg 执行Level 6..9双层紧凑16位哈希(15-bit 4B主链+14-bit 3B表)、PNG行步距预探测、SIMD匹配扩展与多步Lazy Match高速LZ77压缩
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 	win := w.win[:bufEnd+8]
 	pos := start
 	limit := min(limitEnd-1, bufEnd-4)
 	winBase := w.winBase
-	minAbs := max(w.minValidAbs, winBase)
+	minCand := w.minCand
+	rowStride := w.rowStride
+	lastDist := w.lastDist
 	maxChain := 32
 	lazyChain := 16
 	goodLen := 12
@@ -2507,8 +2691,8 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 		highEntropyThresh = ^uint32(0)
 	}
 	head := &w.head
-	head3 := &w.head3
-	prev := &w.prev
+	head3 := w.head3
+	prev := w.prev
 	litFreq := &w.litFreq
 	distFreq := &w.distFreq
 	seqsBuf := w.seqs[:cap(w.seqs)]
@@ -2518,7 +2702,6 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 	pendingLit := w.pendingLit
 	nextEmit := start
 	miss := w.miss
-	minCand := int(minAbs - winBase)
 	for pos <= limit {
 		cv := binary.LittleEndian.Uint64(win[pos:])
 		u := uint32(cv)
@@ -2545,6 +2728,7 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 				pendingLit = 0
 				litFreq[257+int(lc)]++
 				distFreq[0]++
+				lastDist = 1
 				miss = 0
 				tailStart := max(pos, pos+ml-2)
 				for idx := tailStart; idx < pos+ml && idx <= limit; idx++ {
@@ -2552,60 +2736,113 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 					if u1 == 0 {
 						continue
 					}
-					cAbs := winBase + uint32(idx)
+					c16 := uint16(idx + 1)
 					h1 := (u1 * pngFlateHash4Mult) >> pngFlateHashShift
-					pAbs := head[h1]
-					head[h1] = cAbs
+					p16 := head[h1]
+					head[h1] = c16
 					var d1 uint16
-					if diff := cAbs - pAbs; diff <= pngFlateWindowSize && pAbs >= minAbs {
-						d1 = uint16(diff)
+					if p16 != 0 {
+						if pIdx := int(p16) - 1; pIdx >= minCand {
+							if diff := idx - pIdx; diff > 0 && diff <= pngFlateWindowSize {
+								d1 = uint16(diff)
+							}
+						}
 					}
-					prev[cAbs&pngFlateWindowMask] = d1
-					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cAbs
+					prev[(winBase+uint32(idx))&pngFlateWindowMask] = d1
+					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = c16
 				}
 				pos += ml
 				nextEmit = pos
 				continue
 			}
 		}
-		curAbs := winBase + uint32(pos)
-		minCandAbs := curAbs - pngFlateWindowSize
-		if minCandAbs < minAbs {
-			minCandAbs = minAbs
-		}
-		h4 := (u * pngFlateHash4Mult) >> pngFlateHashShift
-		candAbs := head[h4]
-		head[h4] = curAbs
-		var delta uint16
-		if diff := curAbs - candAbs; diff <= pngFlateWindowSize && candAbs >= minAbs {
-			delta = uint16(diff)
-		}
-		prev[curAbs&pngFlateWindowMask] = delta
 		bestLen := 3
 		bestDist := 0
-		if delta != 0 {
+		skipHash := false
+		if rowStride > 0 && miss < 32 {
+			if cand := pos - rowStride; cand >= minCand {
+				if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
+					var ml int
+					if diff != 0 {
+						ml = bits.TrailingZeros64(diff) >> 3
+					} else {
+						ml = 8 + pngFlateExtendMatch(win, cand+8, pos+8, maxRem-8)
+					}
+					if ml > maxRem {
+						ml = maxRem
+					}
+					bestLen = ml
+					bestDist = rowStride
+					if bestLen >= niceLen || bestLen >= maxRem {
+						skipHash = true
+					}
+				}
+			}
+			if !skipHash && lastDist > 0 && lastDist != rowStride {
+				if cand := pos - lastDist; cand >= minCand {
+					if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
+						var ml int
+						if diff != 0 {
+							ml = bits.TrailingZeros64(diff) >> 3
+						} else {
+							ml = 8 + pngFlateExtendMatch(win, cand+8, pos+8, maxRem-8)
+						}
+						if ml > maxRem {
+							ml = maxRem
+						}
+						if ml > bestLen {
+							bestLen = ml
+							bestDist = lastDist
+							if bestLen >= niceLen || bestLen >= maxRem {
+								skipHash = true
+							}
+						}
+					}
+				}
+			}
+		}
+		cur16 := uint16(pos + 1)
+		h4 := (u * pngFlateHash4Mult) >> pngFlateHashShift
+		cand16 := head[h4]
+		head[h4] = cur16
+		var delta uint16
+		candPos := -1
+		if cand16 != 0 {
+			candPos = int(cand16) - 1
+			if candPos >= minCand {
+				if diff := pos - candPos; diff > 0 && diff <= pngFlateWindowSize {
+					delta = uint16(diff)
+				}
+			}
+		}
+		prev[(winBase+uint32(pos))&pngFlateWindowMask] = delta
+		if !skipHash && delta != 0 {
+			minCandPos := max(minCand, pos-pngFlateWindowSize)
 			cl := maxChain
 			if miss >= highEntropyThresh {
 				cl = max(8, maxChain>>2)
 			}
 			endOff := 0
 			endQuad := u
-			for chain := 0; chain < cl && candAbs >= minCandAbs; chain++ {
-				d := int(curAbs - candAbs)
-				cand := pos - d
-				if binary.LittleEndian.Uint32(win[cand+endOff:]) == endQuad {
-					if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
+			if bestDist != 0 {
+				endOff = bestLen - 3
+				endQuad = binary.LittleEndian.Uint32(win[pos+endOff:])
+			}
+			for chain := 0; chain < cl && candPos >= minCandPos; chain++ {
+				d := pos - candPos
+				if binary.LittleEndian.Uint32(win[candPos+endOff:]) == endQuad {
+					if diff := cv ^ binary.LittleEndian.Uint64(win[candPos:]); uint32(diff) == 0 {
 						var ml int
 						if diff != 0 {
 							ml = bits.TrailingZeros64(diff) >> 3
 						} else if maxRem >= 16 {
-							if d2 := binary.LittleEndian.Uint64(win[cand+8:]) ^ binary.LittleEndian.Uint64(win[pos+8:]); d2 != 0 {
+							if d2 := binary.LittleEndian.Uint64(win[candPos+8:]) ^ binary.LittleEndian.Uint64(win[pos+8:]); d2 != 0 {
 								ml = 8 + bits.TrailingZeros64(d2)>>3
 							} else {
-								ml = 16 + pngFlateExtendMatch(win, cand+16, pos+16, maxRem-16)
+								ml = 16 + pngFlateExtendMatch(win, candPos+16, pos+16, maxRem-16)
 							}
 						} else {
-							ml = 8 + pngFlateExtendMatch(win, cand+8, pos+8, maxRem-8)
+							ml = 8 + pngFlateExtendMatch(win, candPos+8, pos+8, maxRem-8)
 						}
 						if ml > maxRem {
 							ml = maxRem
@@ -2624,44 +2861,45 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 						}
 					}
 				}
-				step := uint32(prev[candAbs&pngFlateWindowMask])
+				step := int(prev[(winBase+uint32(candPos))&pngFlateWindowMask])
 				if step == 0 {
 					break
 				}
-				candAbs -= step
+				candPos -= step
 			}
 		}
 		h3 := ((u & 0xFFFFFF) * pngFlateHash3Mult) >> pngFlateHash3Shift
-		c3Abs := head3[h3]
-		head3[h3] = curAbs
-		if bestDist == 0 && c3Abs >= minCandAbs {
-			d3 := int(curAbs - c3Abs)
-			if d3 > 0 && d3 <= pngFlateWindowSize {
-				cand3 := pos - d3
-				if diff := cv ^ binary.LittleEndian.Uint64(win[cand3:]); diff&0xFFFFFF == 0 {
-					if uint32(diff) != 0 {
-						if d3 <= pngFlateMaxD3 {
-							bestLen = 3
-							bestDist = d3
-						}
-					} else {
-						var ml int
-						if diff != 0 {
-							ml = bits.TrailingZeros64(diff) >> 3
-						} else if maxRem >= 16 {
-							if d2 := binary.LittleEndian.Uint64(win[cand3+8:]) ^ binary.LittleEndian.Uint64(win[pos+8:]); d2 != 0 {
-								ml = 8 + bits.TrailingZeros64(d2)>>3
-							} else {
-								ml = 16 + pngFlateExtendMatch(win, cand3+16, pos+16, maxRem-16)
+		c3Val := head3[h3]
+		head3[h3] = cur16
+		if bestDist == 0 && c3Val != 0 {
+			cand3 := int(c3Val) - 1
+			if cand3 >= minCand {
+				if d3 := pos - cand3; d3 > 0 && d3 <= pngFlateWindowSize {
+					if diff := cv ^ binary.LittleEndian.Uint64(win[cand3:]); diff&0xFFFFFF == 0 {
+						if uint32(diff) != 0 {
+							if d3 <= pngFlateMaxD3 {
+								bestLen = 3
+								bestDist = d3
 							}
 						} else {
-							ml = 8 + pngFlateExtendMatch(win, cand3+8, pos+8, maxRem-8)
+							var ml int
+							if diff != 0 {
+								ml = bits.TrailingZeros64(diff) >> 3
+							} else if maxRem >= 16 {
+								if d2 := binary.LittleEndian.Uint64(win[cand3+8:]) ^ binary.LittleEndian.Uint64(win[pos+8:]); d2 != 0 {
+									ml = 8 + bits.TrailingZeros64(d2)>>3
+								} else {
+									ml = 16 + pngFlateExtendMatch(win, cand3+16, pos+16, maxRem-16)
+								}
+							} else {
+								ml = 8 + pngFlateExtendMatch(win, cand3+8, pos+8, maxRem-8)
+							}
+							if ml > maxRem {
+								ml = maxRem
+							}
+							bestLen = ml
+							bestDist = d3
 						}
-						if ml > maxRem {
-							ml = maxRem
-						}
-						bestLen = ml
-						bestDist = d3
 					}
 				}
 			}
@@ -2677,46 +2915,48 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 				p2 := pos + 1
 				cv2 := binary.LittleEndian.Uint64(win[p2:])
 				u2 := uint32(cv2)
-				curAbs2 := winBase + uint32(p2)
-				minCandAbs2 := curAbs2 - pngFlateWindowSize
-				if minCandAbs2 < minAbs {
-					minCandAbs2 = minAbs
-				}
-				head3[((u2&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = curAbs2
+				cur162 := uint16(p2 + 1)
+				head3[((u2&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cur162
 				h2 := (u2 * pngFlateHash4Mult) >> pngFlateHashShift
-				candAbs2 := head[h2]
-				head[h2] = curAbs2
+				c162 := head[h2]
+				head[h2] = cur162
 				var delta2 uint16
-				if diff := curAbs2 - candAbs2; diff <= pngFlateWindowSize && candAbs2 >= minAbs {
-					delta2 = uint16(diff)
+				cand2 := -1
+				if c162 != 0 {
+					cand2 = int(c162) - 1
+					if cand2 >= minCand {
+						if diff := p2 - cand2; diff > 0 && diff <= pngFlateWindowSize {
+							delta2 = uint16(diff)
+						}
+					}
 				}
-				prev[curAbs2&pngFlateWindowMask] = delta2
+				prev[(winBase+uint32(p2))&pngFlateWindowMask] = delta2
 				maxRem2 := min(pngFlateMaxMatch, bufEnd-p2)
 				bestLen2 := ml
 				bestDist2 := 0
 				if delta2 != 0 && bestLen2 < maxRem2 {
+					minCand2 := max(minCand, p2-pngFlateWindowSize)
 					cl2 := curLazyChain
 					if bestLen2 >= goodLen && cl2 > 2 {
 						cl2 >>= 1
 					}
 					endOff2 := bestLen2 - 3
 					endQuad2 := binary.LittleEndian.Uint32(win[p2+endOff2:])
-					for chain := 0; chain < cl2 && candAbs2 >= minCandAbs2; chain++ {
-						d2 := int(curAbs2 - candAbs2)
-						cand := p2 - d2
-						if binary.LittleEndian.Uint32(win[cand+endOff2:]) == endQuad2 {
-							if diff := cv2 ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
+					for chain := 0; chain < cl2 && cand2 >= minCand2; chain++ {
+						d2 := p2 - cand2
+						if binary.LittleEndian.Uint32(win[cand2+endOff2:]) == endQuad2 {
+							if diff := cv2 ^ binary.LittleEndian.Uint64(win[cand2:]); uint32(diff) == 0 {
 								var m2 int
 								if diff != 0 {
 									m2 = bits.TrailingZeros64(diff) >> 3
 								} else if maxRem2 >= 16 {
-									if dx := binary.LittleEndian.Uint64(win[cand+8:]) ^ binary.LittleEndian.Uint64(win[p2+8:]); dx != 0 {
+									if dx := binary.LittleEndian.Uint64(win[cand2+8:]) ^ binary.LittleEndian.Uint64(win[p2+8:]); dx != 0 {
 										m2 = 8 + bits.TrailingZeros64(dx)>>3
 									} else {
-										m2 = 16 + pngFlateExtendMatch(win, cand+16, p2+16, maxRem2-16)
+										m2 = 16 + pngFlateExtendMatch(win, cand2+16, p2+16, maxRem2-16)
 									}
 								} else {
-									m2 = 8 + pngFlateExtendMatch(win, cand+8, p2+8, maxRem2-8)
+									m2 = 8 + pngFlateExtendMatch(win, cand2+8, p2+8, maxRem2-8)
 								}
 								if m2 > maxRem2 {
 									m2 = maxRem2
@@ -2732,11 +2972,11 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 								}
 							}
 						}
-						step := uint32(prev[candAbs2&pngFlateWindowMask])
+						step := int(prev[(winBase+uint32(cand2))&pngFlateWindowMask])
 						if step == 0 {
 							break
 						}
-						candAbs2 -= step
+						cand2 -= step
 					}
 				}
 				if bestDist2 > 0 && (bestLen2 > ml+1 || (bestLen2 == ml+1 && (dist > 64 || bestDist2 <= 4096))) {
@@ -2761,20 +3001,25 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 			pendingLit = 0
 			litFreq[257+int(lc)]++
 			distFreq[dc]++
+			lastDist = dist
 			endIdx := min(pos+ml, limit+1)
 			if ml <= insertLimit && (dist > 1 || ml <= 4) {
 				for idx := pos + kStart; idx < endIdx; idx++ {
 					u1 := binary.LittleEndian.Uint32(win[idx:])
-					cAbs := winBase + uint32(idx)
+					c16 := uint16(idx + 1)
 					h1 := (u1 * pngFlateHash4Mult) >> pngFlateHashShift
-					pAbs := head[h1]
-					head[h1] = cAbs
+					p16 := head[h1]
+					head[h1] = c16
 					var d1 uint16
-					if diff := cAbs - pAbs; diff <= pngFlateWindowSize && pAbs >= minAbs {
-						d1 = uint16(diff)
+					if p16 != 0 {
+						if pIdx := int(p16) - 1; pIdx >= minCand {
+							if diff := idx - pIdx; diff > 0 && diff <= pngFlateWindowSize {
+								d1 = uint16(diff)
+							}
+						}
 					}
-					prev[cAbs&pngFlateWindowMask] = d1
-					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cAbs
+					prev[(winBase+uint32(idx))&pngFlateWindowMask] = d1
+					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = c16
 				}
 			} else {
 				tailStart := max(pos+kStart, pos+ml-3)
@@ -2782,15 +3027,19 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 					stride := max(4, ml>>3)
 					for idx := pos + kStart; idx < tailStart; idx += stride {
 						u1 := binary.LittleEndian.Uint32(win[idx:])
-						cAbs := winBase + uint32(idx)
+						c16 := uint16(idx + 1)
 						h1 := (u1 * pngFlateHash4Mult) >> pngFlateHashShift
-						pAbs := head[h1]
-						head[h1] = cAbs
+						p16 := head[h1]
+						head[h1] = c16
 						var d1 uint16
-						if diff := cAbs - pAbs; diff <= pngFlateWindowSize && pAbs >= minAbs {
-							d1 = uint16(diff)
+						if p16 != 0 {
+							if pIdx := int(p16) - 1; pIdx >= minCand {
+								if diff := idx - pIdx; diff > 0 && diff <= pngFlateWindowSize {
+									d1 = uint16(diff)
+								}
+							}
 						}
-						prev[cAbs&pngFlateWindowMask] = d1
+						prev[(winBase+uint32(idx))&pngFlateWindowMask] = d1
 					}
 				}
 				for idx := tailStart; idx < endIdx; idx++ {
@@ -2798,16 +3047,20 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 					if dist == 1 && u1 == 0 {
 						continue
 					}
-					cAbs := winBase + uint32(idx)
+					c16 := uint16(idx + 1)
 					h1 := (u1 * pngFlateHash4Mult) >> pngFlateHashShift
-					pAbs := head[h1]
-					head[h1] = cAbs
+					p16 := head[h1]
+					head[h1] = c16
 					var d1 uint16
-					if diff := cAbs - pAbs; diff <= pngFlateWindowSize && pAbs >= minAbs {
-						d1 = uint16(diff)
+					if p16 != 0 {
+						if pIdx := int(p16) - 1; pIdx >= minCand {
+							if diff := idx - pIdx; diff > 0 && diff <= pngFlateWindowSize {
+								d1 = uint16(diff)
+							}
+						}
 					}
-					prev[cAbs&pngFlateWindowMask] = d1
-					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = cAbs
+					prev[(winBase+uint32(idx))&pngFlateWindowMask] = d1
+					head3[((u1&0xFFFFFF)*pngFlateHash3Mult)>>pngFlateHash3Shift] = c16
 				}
 			}
 			if ml >= 4 {
@@ -2836,5 +3089,6 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 	w.lits = litsBuf[:nLit]
 	w.pendingLit = pendingLit
 	w.pos = nextEmit
+	w.lastDist = lastDist
 	w.miss = miss
 }

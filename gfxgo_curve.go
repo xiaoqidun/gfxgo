@@ -109,7 +109,7 @@ func ConicBounds(p0, p1, p2 Point, w float64) Rect {
 	return r
 }
 
-// FlattenQuad 使用二阶差分弦高估算与分段重锚定前向差分零分配将二次贝塞尔细分为折线点流
+// FlattenQuad 使用二阶差分弦高估算、零Sqrt精确阈值分段与分段重锚定前向差分零分配将二次贝塞尔细分为折线点流
 // 入参: p0 起点, p1 控制点, p2 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
 func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	if tol <= 0 {
@@ -117,16 +117,7 @@ func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	}
 	ax := p0.X - 2*p1.X + p2.X
 	ay := p0.Y - 2*p1.Y + p2.Y
-	dSq := ax*ax + ay*ay
-	thresh := 4 * tol
-	if dSq <= thresh*thresh {
-		emit(p2)
-		return
-	}
-	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		n = 2048
-	}
+	n := quadFlatSteps(ax*ax+ay*ay, tol)
 	if n <= 1 {
 		emit(p2)
 		return
@@ -159,7 +150,7 @@ func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	emit(p2)
 }
 
-// FlattenCubic 使用Wang估算公式与分段重锚定前向差分零分配将三次贝塞尔细分为折线点流
+// FlattenCubic 使用Wang估算公式、零Sqrt精确阈值分段与分段重锚定前向差分零分配将三次贝塞尔细分为折线点流
 // 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
 func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 	if tol <= 0 {
@@ -169,16 +160,7 @@ func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 	d1y := p0.Y - 2*p1.Y + p2.Y
 	d2x := p1.X - 2*p2.X + p3.X
 	d2y := p1.Y - 2*p2.Y + p3.Y
-	dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
-	thresh := tol * (4.0 / 3.0)
-	if dSq <= thresh*thresh {
-		emit(p3)
-		return
-	}
-	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		n = 2048
-	}
+	n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 	if n <= 1 {
 		emit(p3)
 		return
@@ -327,21 +309,93 @@ func ArcToConics(start Point, rx, ry, xAxisRotDeg float64, largeArc, sweep bool,
 	return true
 }
 
+// quadFlatSteps 以零Sqrt四次方精确阈值二分计算二次贝塞尔细分步数（与Ceil(Sqrt(0.25*Sqrt(dSq)/tol))恒等）
+// 入参: dSq 二阶差分向量模平方, tol 弦高容差
+// 返回: int 细分步数[1..2048]
+func quadFlatSteps(dSq, tol float64) int {
+	thresh := 4 * tol
+	base := thresh * thresh
+	if dSq <= base {
+		return 1
+	}
+	if dSq <= base*256 {
+		if dSq <= base*16 {
+			return 2
+		}
+		if dSq <= base*81 {
+			return 3
+		}
+		return 4
+	}
+	if dSq <= base*4096 {
+		if dSq <= base*1296 {
+			if dSq <= base*625 {
+				return 5
+			}
+			return 6
+		}
+		if dSq <= base*2401 {
+			return 7
+		}
+		return 8
+	}
+	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		return 2048
+	}
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+// cubicFlatSteps 以零Sqrt四次方精确阈值二分计算三次贝塞尔细分步数（与Ceil(Sqrt(0.75*Sqrt(dSq)/tol))恒等）
+// 入参: dSq 最大二阶差分向量模平方, tol 弦高容差
+// 返回: int 细分步数[1..2048]
+func cubicFlatSteps(dSq, tol float64) int {
+	thresh := tol * (4.0 / 3.0)
+	base := thresh * thresh
+	if dSq <= base {
+		return 1
+	}
+	if dSq <= base*256 {
+		if dSq <= base*16 {
+			return 2
+		}
+		if dSq <= base*81 {
+			return 3
+		}
+		return 4
+	}
+	if dSq <= base*4096 {
+		if dSq <= base*1296 {
+			if dSq <= base*625 {
+				return 5
+			}
+			return 6
+		}
+		if dSq <= base*2401 {
+			return 7
+		}
+		return 8
+	}
+	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
+	if n > 2048 {
+		return 2048
+	}
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
 // appendFlatQuad 无闭包将二次贝塞尔前向差分细分顶点追加至目标切片
 // 入参: out 目标顶点切片, p0 起点, p1 控制点, p2 终点, tol 弦高容差
 // 返回: []Point 追加后的顶点切片
 func appendFlatQuad(out []Point, p0, p1, p2 Point, tol float64) []Point {
 	ax := p0.X - 2*p1.X + p2.X
 	ay := p0.Y - 2*p1.Y + p2.Y
-	dSq := ax*ax + ay*ay
-	thresh := 4 * tol
-	if dSq <= thresh*thresh {
-		return append(out, p2)
-	}
-	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		n = 2048
-	}
+	n := quadFlatSteps(ax*ax+ay*ay, tol)
 	if n <= 1 {
 		return append(out, p2)
 	}
@@ -381,15 +435,7 @@ func appendFlatCubic(out []Point, p0, p1, p2, p3 Point, tol float64) []Point {
 	d1y := p0.Y - 2*p1.Y + p2.Y
 	d2x := p1.X - 2*p2.X + p3.X
 	d2y := p1.Y - 2*p2.Y + p3.Y
-	dSq := max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y)
-	thresh := tol * (4.0 / 3.0)
-	if dSq <= thresh*thresh {
-		return append(out, p3)
-	}
-	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		n = 2048
-	}
+	n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 	if n <= 1 {
 		return append(out, p3)
 	}

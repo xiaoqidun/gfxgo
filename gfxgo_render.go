@@ -31,7 +31,7 @@ import (
 const (
 	tileSize            = 128
 	softMaskLRUCap      = 8
-	glyphL1Slots        = 64
+	glyphL1Slots        = 512
 	opFlagIsRect        = uint8(1 << 0)
 	opFlagHasInv        = uint8(1 << 1)
 	opFlagHasPaintInv   = uint8(1 << 2)
@@ -191,9 +191,11 @@ type compiledOpArena struct {
 	patSurfaces    []*Surface
 	gradLUTPool    []*[1024]uint32
 	gradLUTUsed    int
+	opacityChunks  []*[32]float32
+	opacityUsed    int
 }
 
-// glyphL1Entry 保存Worker本地64槽无锁直映字形缓存条目
+// glyphL1Entry 保存Worker本地512槽无锁直映字形缓存条目
 type glyphL1Entry struct {
 	key   glyphCacheKey
 	bm    *glyphBitmap
@@ -202,15 +204,16 @@ type glyphL1Entry struct {
 
 // bandBatch 描述持久化Band Worker池单条带并发执行的瓦片批次任务与完成同步状态
 type bandBatch struct {
-	curBand   *Surface
-	bandRect  image.Rectangle
-	tileStart int
-	bandTiles int
-	nextTask  atomic.Int64
-	errOnce   sync.Once
-	firstErr  error
-	panicVal  any
-	wg        sync.WaitGroup
+	curBand     *Surface
+	bandRect    image.Rectangle
+	tileStart   int
+	bandTiles   int
+	bandCleared bool
+	nextTask    atomic.Int64
+	errOnce     sync.Once
+	firstErr    error
+	panicVal    any
+	wg          sync.WaitGroup
 }
 
 // patternCacheKey 标识单帧渲染期间可复用的预编译底纹单元规格
@@ -276,7 +279,7 @@ type softMaskCacheEntry struct {
 	valid    bool
 }
 
-// tileWorkspace 为单个渲染Worker持久复用解析光栅器、图层栈、离屏/掩码/float32缓冲、64槽无锁L1字形缓存与带脏位图的8槽软蒙版LRU
+// tileWorkspace 为单个渲染Worker持久复用解析光栅器、图层栈、离屏/掩码/float32缓冲、512槽无锁L1字形缓存与带脏位图的8槽软蒙版LRU
 type tileWorkspace struct {
 	ras         *analyticRasterizer
 	layerStack  []tileLayerState
@@ -284,7 +287,7 @@ type tileWorkspace struct {
 	alphaFree   []*tileAlphaBuf
 	floatFree   []*tileFloatBuf
 	glyphL1     [glyphL1Slots]glyphL1Entry
-	glyphRawBuf []byte
+	glyphL1Used bool
 	maskCache   [softMaskLRUCap]softMaskCacheEntry
 	maskStamp   uint32
 	maskUsed    uint8
@@ -415,9 +418,12 @@ type preparedRenderFrame struct {
 	strokeJobs      []strokeCompileJob
 	flatJobs        []flatCompileJob
 	gradEntries     []compiledGradLUT
+	gradByPtr       map[*GradientSpec]int
+	gradByHash      map[uint64]int
 	coldJobs        []coldGlyphJob
 	coldRefs        []coldGlyphRef
 	coldBatches     []pendingGlyphBatch
+	coldByKey       map[glyphCacheKey]int
 	tileIndices     []int
 	hasBg           bool
 	bgEncoded       Color
@@ -1234,10 +1240,13 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		maxTileRows = max(maxTileRows, 6)
 	}
 	cols := frame.cols
-	execTile := func(ws *tileWorkspace, curBand *Surface, bandOrigin image.Point, ti int) error {
+	execTile := func(ws *tileWorkspace, curBand *Surface, bandOrigin image.Point, ti int, bandCleared bool) error {
+		if bandCleared && len(frame.bins[ti]) == 0 {
+			return nil
+		}
 		tx, ty := ti%cols, ti/cols
 		tileRect := makeTileRect(region, tx, ty)
-		if frame.coverStart[ti] < 0 {
+		if !bandCleared && frame.coverStart[ti] < 0 {
 			localTile := tileRect.Sub(bandOrigin)
 			if frame.hasBg {
 				clearSurfaceRegionEncoded(curBand, localTile, frame.bgEncoded)
@@ -1249,6 +1258,23 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			return nil
 		}
 		return renderTile(b, ws, frame.ops, &frame.arena, frame.bins[ti], curBand, bandOrigin, region, tileRect, ty, opts)
+	}
+	prepareBandClear := func(curBand *Surface, tileStart, bandTiles int) bool {
+		needClear := 0
+		for k := range bandTiles {
+			if frame.coverStart[tileStart+k] < 0 {
+				needClear++
+			}
+		}
+		if needClear*10 <= bandTiles*6 {
+			return false
+		}
+		if frame.hasBg {
+			curBand.Clear(frame.bgEncoded)
+		} else {
+			clear(curBand.Data)
+		}
+		return true
 	}
 	poolWorkers := min(workers, maxTileRows*cols)
 	if poolWorkers <= 1 {
@@ -1300,8 +1326,9 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			}
 			tileStart := ty0 * cols
 			bandTiles := (ty1 - ty0) * cols
+			bandCleared := prepareBandClear(curBand, tileStart, bandTiles)
 			for k := range bandTiles {
-				if err := execTile(ws, curBand, bandRect.Min, tileStart+k); err != nil {
+				if err := execTile(ws, curBand, bandRect.Min, tileStart+k, bandCleared); err != nil {
 					if owned {
 						curBand.Release()
 						b.releaseMemory(curMem)
@@ -1375,7 +1402,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 							if k >= batch.bandTiles || b.checkContext() != nil {
 								break
 							}
-							if rerr := execTile(ws, batch.curBand, batch.bandRect.Min, batch.tileStart+k); rerr != nil {
+							if rerr := execTile(ws, batch.curBand, batch.bandRect.Min, batch.tileStart+k, batch.bandCleared); rerr != nil {
 								batch.errOnce.Do(func() { batch.firstErr = rerr })
 								break
 							}
@@ -1464,11 +1491,13 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				}
 				tileStart := ty0 * cols
 				bandTiles := (ty1 - ty0) * cols
+				bandCleared := prepareBandClear(curBand, tileStart, bandTiles)
 				active := min(poolWorkers, bandTiles)
 				batch.curBand = curBand
 				batch.bandRect = bandRect
 				batch.tileStart = tileStart
 				batch.bandTiles = bandTiles
+				batch.bandCleared = bandCleared
 				batch.nextTask.Store(0)
 				batch.firstErr = nil
 				batch.panicVal = nil
@@ -1584,7 +1613,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 						if k >= batch.bandTiles || b.checkContext() != nil {
 							break
 						}
-						if rerr := execTile(ws, batch.curBand, batch.bandRect.Min, batch.tileStart+k); rerr != nil {
+						if rerr := execTile(ws, batch.curBand, batch.bandRect.Min, batch.tileStart+k, batch.bandCleared); rerr != nil {
 							batch.errOnce.Do(func() { batch.firstErr = rerr })
 							break
 						}
@@ -1644,11 +1673,13 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		}
 		tileStart := ty0 * cols
 		bandTiles := (ty1 - ty0) * cols
+		bandCleared := prepareBandClear(curBand, tileStart, bandTiles)
 		active := min(poolWorkers, bandTiles)
 		batch.curBand = curBand
 		batch.bandRect = bandRect
 		batch.tileStart = tileStart
 		batch.bandTiles = bandTiles
+		batch.bandCleared = bandCleared
 		batch.nextTask.Store(0)
 		batch.firstErr = nil
 		batch.panicVal = nil
@@ -1727,6 +1758,22 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 	if cap(ops) < len(scene.ops) {
 		ops = make([]compiledOp, 0, len(scene.ops))
 	}
+	needPaths := len(scene.fills) + len(scene.strokeOps)
+	if cap(frame.arena.paths) < needPaths {
+		frame.arena.paths = make([]compiledPathData, 0, needPaths)
+	}
+	if cap(frame.arena.images) < len(scene.images) {
+		frame.arena.images = make([]compiledImageData, 0, len(scene.images))
+	}
+	if cap(frame.arena.layers) < len(scene.layers) {
+		frame.arena.layers = make([]compiledLayerData, 0, len(scene.layers))
+	}
+	if cap(frame.arena.glyphs) < len(scene.glyphRuns) {
+		frame.arena.glyphs = make([]compiledGlyphData, 0, len(scene.glyphRuns))
+	}
+	if cap(frame.strokeJobs) < len(scene.strokeOps) {
+		frame.strokeJobs = make([]strokeCompileJob, 0, len(scene.strokeOps))
+	}
 	ws := acquireTileWorkspace()
 	st := sceneCompileState{
 		b:           b,
@@ -1739,12 +1786,15 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 		glyphCache:  glyphCache,
 		ws:          ws,
 		gradEntries: frame.gradEntries[:0],
+		gradByPtr:   frame.gradByPtr,
+		gradByHash:  frame.gradByHash,
 		out:         ops,
 		arena:       &frame.arena,
 		strokeJobs:  frame.strokeJobs[:0],
 		coldJobs:    frame.coldJobs[:0],
 		coldRefs:    frame.coldRefs[:0],
 		coldBatches: frame.coldBatches[:0],
+		coldByKey:   frame.coldByKey,
 	}
 	err := compileSceneOps(&st, scene, rootMat, 0, 0)
 	releaseTileWorkspace(ws)
@@ -1753,9 +1803,12 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 	frame.ops = ops
 	frame.strokeJobs = strokeJobs
 	frame.gradEntries = st.gradEntries
+	frame.gradByPtr = st.gradByPtr
+	frame.gradByHash = st.gradByHash
 	frame.coldJobs = st.coldJobs
 	frame.coldRefs = st.coldRefs
 	frame.coldBatches = st.coldBatches
+	frame.coldByKey = st.coldByKey
 	if err != nil {
 		frame.release()
 		return nil, err
@@ -1791,7 +1844,8 @@ func prepareRenderFrame(b *budget, scene *Scene, region image.Rectangle, format 
 	}
 	const maxTileFilterHalo = 64
 	hasGlobalFilter := false
-	var haloStack []int
+	var haloArr [32]int
+	haloStack := haloArr[:0]
 	curHalo := 0
 	for i := range ops {
 		switch ops[i].op {
@@ -2071,8 +2125,13 @@ func foldSingleOpBlendLayers(ops []compiledOp, arena *compiledOpArena, jobs []st
 		return ops
 	}
 	var oldToNew []int
+	var oldToNewBuf [256]int
 	if len(jobs) > 0 {
-		oldToNew = make([]int, len(ops))
+		if len(ops) <= len(oldToNewBuf) {
+			oldToNew = oldToNewBuf[:len(ops)]
+		} else {
+			oldToNew = make([]int, len(ops))
+		}
 	}
 	w := 0
 	for i := 0; i < len(ops); i++ {
@@ -2780,7 +2839,6 @@ func makeTileRect(region image.Rectangle, tx, ty int) image.Rectangle {
 func runColdGlyphJobs(b *budget, ops []compiledOp, arena *compiledOpArena, cache *GlyphCache, jobs []coldGlyphJob, refs []coldGlyphRef, batches []pendingGlyphBatch, workers int) error {
 	n := len(jobs)
 	if workers <= 1 || n < 4 {
-		var rawBuf []byte
 		for i := range n {
 			if i&15 == 0 {
 				if err := b.checkContext(); err != nil {
@@ -2788,7 +2846,7 @@ func runColdGlyphJobs(b *budget, ops []compiledOp, arena *compiledOpArena, cache
 				}
 			}
 			j := &jobs[i]
-			bm := rasterizeGlyphBitmap(j.path, j.subMat, j.pb, j.rule, j.tol, &rawBuf)
+			bm := rasterizeGlyphBitmap(cache, glyphShardIndex(j.key), j.path, j.subMat, j.pb, j.rule, j.tol)
 			j.bm = cache.put(j.key, bm)
 		}
 	} else {
@@ -2799,14 +2857,13 @@ func runColdGlyphJobs(b *budget, ops []compiledOp, arena *compiledOpArena, cache
 		for range gw {
 			go func() {
 				defer wg.Done()
-				var rawBuf []byte
 				for {
 					k := int(next.Add(1) - 1)
 					if k >= n || b.checkContext() != nil {
 						return
 					}
 					j := &jobs[k]
-					bm := rasterizeGlyphBitmap(j.path, j.subMat, j.pb, j.rule, j.tol, &rawBuf)
+					bm := rasterizeGlyphBitmap(cache, glyphShardIndex(j.key), j.path, j.subMat, j.pb, j.rule, j.tol)
 					j.bm = cache.put(j.key, bm)
 				}
 			}()
@@ -3059,7 +3116,7 @@ func compileSceneOps(st *sceneCompileState, s *Scene, parentMat Matrix, depth, l
 				}
 				lIdx := int32(len(arena.layers))
 				arena.layers = append(arena.layers, compiledLayerData{
-					layer:  LayerSpec{Opacity: new(c.opacity), Isolated: true},
+					layer:  LayerSpec{Opacity: arena.allocOpacity(c.opacity), Isolated: true},
 					matrix: m,
 				})
 				st.out = append(st.out, compiledOp{op: opPushLayer, dataIdx: lIdx, paintIdx: -1})
@@ -3112,12 +3169,12 @@ func compileSceneOps(st *sceneCompileState, s *Scene, parentMat Matrix, depth, l
 	return nil
 }
 
-// glyphL1Slot 计算字形缓存键在64槽无锁直映L1缓存中的槽位索引
-// 入参: k 字形缓存键
-// 返回: int 槽位索引[0..63]
-func glyphL1Slot(k glyphCacheKey) int {
-	h := k.fontID ^ uint64(k.gid)*0x9E3779B97F4A7C15 ^ (uint64(k.subXY) << 7) ^ uint64(uint32(k.qm00))
-	h ^= h >> 16
+// glyphL1RunSlot 计算同字体字形序列内指定gid与subXY在512槽无锁直映L1缓存中的槽位索引
+// 入参: baseHash 同run预计算的字体与矩阵哈希基值, gid 字形编号, subXY 打包1/4子像素相位
+// 返回: int 槽位索引[0..511]
+func glyphL1RunSlot(baseHash uint64, gid uint32, subXY uint8) int {
+	h := baseHash ^ ((uint64(gid)<<4 | uint64(subXY)) * 0x9E3779B97F4A7C15)
+	h ^= h >> 17
 	return int(h & (glyphL1Slots - 1))
 }
 
@@ -3318,160 +3375,235 @@ func compileGlyphRunOp(st *sceneCompileState, run *GlyphRun, m Matrix, paint Pai
 	}
 	f2, f5 := run.FontMatrix[2], run.FontMatrix[5]
 	m0, m1, m2, m3, m4, m5 := m[0], m[1], m[2], m[3], m[4], m[5]
-	var rawBuf *[]byte
-	if ws != nil {
-		rawBuf = &ws.glyphRawBuf
-	}
+	baseHash := run.FontID ^ (uint64(run.Flags) << 32) ^ uint64(uint32(qm00)) ^ (uint64(uint32(qm11)) << 16)
 	var outlineCache map[uint32]Path
-	for i, g := range run.Glyphs {
-		if i&63 == 0 {
-			if err := b.checkContext(); err != nil {
-				return err
+	getOutline := func(gid uint32) Path {
+		if run.Outline == nil {
+			return Path{}
+		}
+		if outlineCache != nil {
+			if cp, seen := outlineCache[gid]; seen {
+				return cp
 			}
-		}
-		gxLocal := g.X + f2
-		gyLocal := g.Y + f5
-		tx := m0*gxLocal + m1*gyLocal + m2
-		ty := m3*gxLocal + m4*gyLocal + m5
-		ix, iy, subXY, ok := splitGlyphSubpixel(tx, ty)
-		if !ok {
-			continue
-		}
-		key := glyphCacheKey{
-			fontID: run.FontID,
-			gid:    g.GID,
-			flags:  run.Flags,
-			qm00:   qm00,
-			qm01:   qm01,
-			qm10:   qm10,
-			qm11:   qm11,
-			subXY:  subXY,
-			rule:   run.Rule,
-		}
-		var bm *glyphBitmap
-		var cached bool
-		slotIdx := 0
-		if ws != nil {
-			slotIdx = glyphL1Slot(key)
-			if e := &ws.glyphL1[slotIdx]; e.valid && e.key == key {
-				bm, cached = e.bm, true
+			var p Path
+			if gp, pok := run.Outline(gid); pok {
+				p = gp
 			}
+			outlineCache[gid] = p
+			return p
 		}
-		if !cached {
-			if st.parallel {
-				if bm, cached = cache.get(key); cached {
-					if ws != nil {
-						ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: bm, valid: true}
+		var p Path
+		if gp, pok := run.Outline(gid); pok {
+			p = gp
+		}
+		outlineCache = make(map[uint32]Path, min(len(run.Glyphs), 64))
+		outlineCache[gid] = p
+		return p
+	}
+	const batchCap = 64
+	var bIX [batchCap]int
+	var bIY [batchCap]int
+	var bSrc [batchCap]int
+	var bSub [batchCap]uint8
+	var bKey [batchCap]glyphCacheKey
+	var bSlot [batchCap]uint16
+	var bBM [batchCap]*glyphBitmap
+	var bShardHead [glyphCacheShards]int8
+	var bShardNext [batchCap]int8
+	glyphs := run.Glyphs
+	total := len(glyphs)
+	for base := 0; base < total; base += batchCap {
+		if err := b.checkContext(); err != nil {
+			return err
+		}
+		end := min(base+batchCap, total)
+		count := 0
+		var shardMask uint16
+		for i := base; i < end; i++ {
+			g := glyphs[i]
+			gxLocal := g.X + f2
+			gyLocal := g.Y + f5
+			tx := m0*gxLocal + m1*gyLocal + m2
+			ty := m3*gxLocal + m4*gyLocal + m5
+			ix, iy, subXY, ok := splitGlyphSubpixel(tx, ty)
+			if !ok {
+				continue
+			}
+			key := glyphCacheKey{
+				fontID: run.FontID,
+				gid:    g.GID,
+				flags:  run.Flags,
+				qm00:   qm00,
+				qm01:   qm01,
+				qm10:   qm10,
+				qm11:   qm11,
+				subXY:  subXY,
+				rule:   run.Rule,
+			}
+			slotIdx := glyphL1RunSlot(baseHash, g.GID, subXY)
+			var bm *glyphBitmap
+			if ws != nil {
+				if e := &ws.glyphL1[slotIdx]; e.valid && e.key == key {
+					bm = e.bm
+				}
+			}
+			bIX[count] = ix
+			bIY[count] = iy
+			bSrc[count] = i
+			bSub[count] = subXY
+			bKey[count] = key
+			bSlot[count] = uint16(slotIdx)
+			bBM[count] = bm
+			if bm == nil {
+				sh := glyphShardIndex(key)
+				bit := uint16(1) << sh
+				if shardMask&bit == 0 {
+					shardMask |= bit
+					bShardHead[sh] = -1
+				}
+				bShardNext[count] = bShardHead[sh]
+				bShardHead[sh] = int8(count)
+			}
+			count++
+		}
+		if shardMask != 0 {
+			for sm := shardMask; sm != 0; {
+				sh := bits.TrailingZeros16(sm)
+				sm &= sm - 1
+				cache.lookupShardChain(sh, bShardHead[sh], &bShardNext, &bKey, &bBM)
+			}
+			if ws != nil {
+				for j := range count {
+					if bm := bBM[j]; bm != nil {
+						ws.glyphL1[bSlot[j]] = glyphL1Entry{key: bKey[j], bm: bm, valid: true}
+						ws.glyphL1Used = true
 					}
-				} else {
-					if st.coldByKey != nil {
-						if jobIdx, seen := st.coldByKey[key]; seen {
-							poolIdx := int32(len(arena.glyphPool))
-							arena.glyphPool = append(arena.glyphPool, compiledGlyph{gx: ix, gy: iy})
-							st.coldRefs = append(st.coldRefs, coldGlyphRef{poolIdx: poolIdx, jobIdx: int32(jobIdx)})
-							hasPending = true
+				}
+			}
+		}
+		for j := range count {
+			bm := bBM[j]
+			if bm == nil {
+				key := bKey[j]
+				slotIdx := int(bSlot[j])
+				if ws != nil {
+					if e := &ws.glyphL1[slotIdx]; e.valid && e.key == key {
+						bm = e.bm
+					}
+				}
+				if bm == nil {
+					if st.parallel {
+						if st.coldByKey != nil {
+							if jobIdx, seen := st.coldByKey[key]; seen {
+								poolIdx := int32(len(arena.glyphPool))
+								arena.glyphPool = append(arena.glyphPool, compiledGlyph{gx: bIX[j], gy: bIY[j]})
+								st.coldRefs = append(st.coldRefs, coldGlyphRef{poolIdx: poolIdx, jobIdx: int32(jobIdx)})
+								hasPending = true
+								continue
+							}
+						}
+						if run.Outline == nil {
 							continue
 						}
+						p := getOutline(key.gid)
+						if p.Empty() {
+							ebm := cache.put(key, &glyphBitmap{})
+							if ws != nil {
+								ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: ebm, valid: true}
+								ws.glyphL1Used = true
+							}
+							continue
+						}
+						subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, bSub[j])
+						if !cacheable {
+							flushBatch()
+							emitFallbackFill(glyphs[bSrc[j]], p)
+							continue
+						}
+						if !nonEmpty {
+							ebm := cache.put(key, &glyphBitmap{})
+							if ws != nil {
+								ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: ebm, valid: true}
+								ws.glyphL1Used = true
+							}
+							continue
+						}
+						if st.coldByKey == nil {
+							st.coldByKey = make(map[glyphCacheKey]int, 64)
+						}
+						jobIdx := len(st.coldJobs)
+						st.coldByKey[key] = jobIdx
+						st.coldJobs = append(st.coldJobs, coldGlyphJob{
+							key:    key,
+							path:   p,
+							subMat: subMat,
+							pb:     pb,
+							rule:   run.Rule,
+							tol:    tol,
+						})
+						poolIdx := int32(len(arena.glyphPool))
+						arena.glyphPool = append(arena.glyphPool, compiledGlyph{gx: bIX[j], gy: bIY[j]})
+						st.coldRefs = append(st.coldRefs, coldGlyphRef{poolIdx: poolIdx, jobIdx: int32(jobIdx)})
+						hasPending = true
+						continue
 					}
 					if run.Outline == nil {
 						continue
 					}
-					var p Path
-					if outlineCache != nil {
-						if cp, seen := outlineCache[g.GID]; seen {
-							p = cp
-						} else {
-							if gp, pok := run.Outline(g.GID); pok {
-								p = gp
-							}
-							outlineCache[g.GID] = p
-						}
-					} else {
-						if gp, pok := run.Outline(g.GID); pok {
-							p = gp
-						}
-						outlineCache = make(map[uint32]Path, min(len(run.Glyphs), 64))
-						outlineCache[g.GID] = p
-					}
+					p := getOutline(key.gid)
 					if p.Empty() {
 						ebm := cache.put(key, &glyphBitmap{})
 						if ws != nil {
 							ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: ebm, valid: true}
+							ws.glyphL1Used = true
 						}
 						continue
 					}
-					subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, subXY)
+					subMat, pb, nonEmpty, cacheable := prepareGlyphRasterSpec(p, linMat, bSub[j])
 					if !cacheable {
 						flushBatch()
-						emitFallbackFill(g, p)
+						emitFallbackFill(glyphs[bSrc[j]], p)
 						continue
 					}
 					if !nonEmpty {
 						ebm := cache.put(key, &glyphBitmap{})
 						if ws != nil {
 							ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: ebm, valid: true}
+							ws.glyphL1Used = true
 						}
 						continue
 					}
-					if st.coldByKey == nil {
-						st.coldByKey = make(map[glyphCacheKey]int, 64)
+					bm = cache.put(key, rasterizeGlyphBitmap(cache, glyphShardIndex(key), p, subMat, pb, run.Rule, tol))
+					if ws != nil {
+						ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: bm, valid: true}
+						ws.glyphL1Used = true
 					}
-					jobIdx := len(st.coldJobs)
-					st.coldByKey[key] = jobIdx
-					st.coldJobs = append(st.coldJobs, coldGlyphJob{
-						key:    key,
-						path:   p,
-						subMat: subMat,
-						pb:     pb,
-						rule:   run.Rule,
-						tol:    tol,
-					})
-					poolIdx := int32(len(arena.glyphPool))
-					arena.glyphPool = append(arena.glyphPool, compiledGlyph{gx: ix, gy: iy})
-					st.coldRefs = append(st.coldRefs, coldGlyphRef{poolIdx: poolIdx, jobIdx: int32(jobIdx)})
-					hasPending = true
-					continue
-				}
-			} else if ws != nil {
-				bm, cached = cache.lookupOrRasterizeWithBuf(key, linMat, subXY, run.Rule, tol, run.Outline, rawBuf)
-				if cached {
-					ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: bm, valid: true}
-				}
-			} else {
-				bm, cached = cache.lookupOrRasterize(key, linMat, subXY, run.Rule, tol, run.Outline)
-			}
-		}
-		if !cached {
-			flushBatch()
-			if run.Outline != nil {
-				if p, pok := run.Outline(g.GID); pok {
-					emitFallbackFill(g, p)
 				}
 			}
-			continue
+			if bm == nil || bm.width <= 0 || bm.height <= 0 {
+				continue
+			}
+			ix, iy := bIX[j], bIY[j]
+			if !hasPending {
+				bx0 := ix + bm.offsetX
+				by0 := iy + bm.offsetY
+				bx1 := bx0 + bm.width
+				by1 := by0 + bm.height
+				if bx0 < minX {
+					minX = bx0
+				}
+				if by0 < minY {
+					minY = by0
+				}
+				if bx1 > maxX {
+					maxX = bx1
+				}
+				if by1 > maxY {
+					maxY = by1
+				}
+			}
+			arena.glyphPool = append(arena.glyphPool, compiledGlyph{gx: ix, gy: iy, bm: bm})
 		}
-		if bm == nil || bm.width <= 0 || bm.height <= 0 {
-			continue
-		}
-		if !hasPending {
-			bx0 := ix + bm.offsetX
-			by0 := iy + bm.offsetY
-			bx1 := bx0 + bm.width
-			by1 := by0 + bm.height
-			if bx0 < minX {
-				minX = bx0
-			}
-			if by0 < minY {
-				minY = by0
-			}
-			if bx1 > maxX {
-				maxX = bx1
-			}
-			if by1 > maxY {
-				maxY = by1
-			}
-		}
-		arena.glyphPool = append(arena.glyphPool, compiledGlyph{gx: ix, gy: iy, bm: bm})
 	}
 	flushBatch()
 	return nil
@@ -4400,6 +4532,47 @@ func drawCompiledGlyphRunFloatClip(cmd *compiledOp, arena *compiledOpArena, gd *
 	if px.A == 0 && blend == BlendNormal {
 		return
 	}
+	if blend == BlendNormal && px.A == 255 {
+		var batch [64]glyphBlitItem
+		nb := 0
+		dstData := target.Data
+		dstStride := target.Stride
+		for _, g := range glyphs {
+			bm := g.bm
+			x0 := g.gx + bm.offsetX
+			y0 := g.gy + bm.offsetY
+			gb := image.Rect(x0, y0, x0+bm.width, y0+bm.height).Intersect(drawClip)
+			if gb.Empty() {
+				continue
+			}
+			if gb.In(floatInner) {
+				dstOff := (gb.Min.Y-origin.Y)*dstStride + (gb.Min.X-origin.X)*4
+				srcOff := (gb.Min.Y-y0)*bm.width + (gb.Min.X - x0)
+				batch[nb] = glyphBlitItem{
+					dst:         &dstData[dstOff],
+					alpha:       &bm.alpha[srcOff],
+					alphaStride: bm.width,
+					w:           gb.Max.X - gb.Min.X,
+					h:           gb.Max.Y - gb.Min.Y,
+				}
+				nb++
+				if nb == len(batch) {
+					simdBlitGlyphRunSolid(batch[:nb], dstStride, px.R, px.G, px.B, target.Opaque)
+					nb = 0
+				}
+				continue
+			}
+			if nb > 0 {
+				simdBlitGlyphRunSolid(batch[:nb], dstStride, px.R, px.G, px.B, target.Opaque)
+				nb = 0
+			}
+			blitGlyphAlpha8FloatClipRGBA8(target, origin, drawClip, floatClip, g.gx, g.gy, bm, px, blend)
+		}
+		if nb > 0 {
+			simdBlitGlyphRunSolid(batch[:nb], dstStride, px.R, px.G, px.B, target.Opaque)
+		}
+		return
+	}
 	for _, g := range glyphs {
 		bm := g.bm
 		x0 := g.gx + bm.offsetX
@@ -4691,6 +4864,45 @@ func drawCompiledGlyphRun(cmd *compiledOp, arena *compiledOpArena, gd *compiledG
 	if ks == nil && tr == nil && !trackAlpha && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() {
 		px := col.ToRGBA8()
 		if px.A == 0 && blend == BlendNormal {
+			return
+		}
+		if blend == BlendNormal && clipMask == nil && px.A == 255 {
+			var batch [64]glyphBlitItem
+			nb := 0
+			dstData := target.Data
+			dstStride := target.Stride
+			minX, minY, maxX, maxY := drawClip.Min.X, drawClip.Min.Y, drawClip.Max.X, drawClip.Max.Y
+			for _, g := range glyphs {
+				bm := g.bm
+				x0 := g.gx + bm.offsetX
+				y0 := g.gy + bm.offsetY
+				x1 := x0 + bm.width
+				y1 := y0 + bm.height
+				if x0 >= maxX || y0 >= maxY || x1 <= minX || y1 <= minY {
+					continue
+				}
+				dx0 := max(x0, minX)
+				dy0 := max(y0, minY)
+				dx1 := min(x1, maxX)
+				dy1 := min(y1, maxY)
+				dstOff := (dy0-origin.Y)*dstStride + (dx0-origin.X)*4
+				srcOff := (dy0-y0)*bm.width + (dx0 - x0)
+				batch[nb] = glyphBlitItem{
+					dst:         &dstData[dstOff],
+					alpha:       &bm.alpha[srcOff],
+					alphaStride: bm.width,
+					w:           dx1 - dx0,
+					h:           dy1 - dy0,
+				}
+				nb++
+				if nb == len(batch) {
+					simdBlitGlyphRunSolid(batch[:nb], dstStride, px.R, px.G, px.B, target.Opaque)
+					nb = 0
+				}
+			}
+			if nb > 0 {
+				simdBlitGlyphRunSolid(batch[:nb], dstStride, px.R, px.G, px.B, target.Opaque)
+			}
 			return
 		}
 		for _, g := range glyphs {
@@ -6983,9 +7195,9 @@ func releaseTileWorkspace(ws *tileWorkspace) {
 	if ws == nil {
 		return
 	}
-	clear(ws.glyphL1[:])
-	if cap(ws.glyphRawBuf) > 65536 {
-		ws.glyphRawBuf = nil
+	if ws.glyphL1Used {
+		clear(ws.glyphL1[:])
+		ws.glyphL1Used = false
 	}
 	if ws.ras != nil {
 		if ws.ras.dense && ws.ras.minY < ws.ras.maxY {
@@ -7367,8 +7579,22 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	}
 	cols := frame.cols
 	totalTiles := cols * frame.rows
+	frameCleared := false
+	if frame.hasBg && fullRegion {
+		needClear := 0
+		for i := range totalTiles {
+			if frame.coverStart[i] < 0 {
+				needClear++
+			}
+		}
+		if needClear*10 > totalTiles*6 {
+			target.Clear(frame.bgEncoded)
+			frameCleared = true
+		}
+	}
 	var tileIndices []int
-	if !frame.hasBg {
+	useActiveOnly := !frame.hasBg || frameCleared
+	if useActiveOnly {
 		tileIndices = frame.tileIndices[:0]
 		if cap(tileIndices) < totalTiles {
 			tileIndices = make([]int, 0, totalTiles)
@@ -7385,7 +7611,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		}
 	}
 	taskCount := totalTiles
-	if !frame.hasBg {
+	if useActiveOnly {
 		taskCount = len(tileIndices)
 	}
 	if workers > taskCount {
@@ -7394,7 +7620,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 	execTile := func(ws *tileWorkspace, ti int) error {
 		tx, ty := ti%cols, ti/cols
 		tileRect := makeTileRect(region, tx, ty)
-		if frame.hasBg && frame.coverStart[ti] < 0 {
+		if frame.hasBg && !frameCleared && frame.coverStart[ti] < 0 {
 			clearSurfaceRegionEncoded(target, tileRect, frame.bgEncoded)
 		}
 		if len(frame.bins[ti]) == 0 {
@@ -7407,7 +7633,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 		defer releaseTileWorkspace(ws)
 		for k := range taskCount {
 			ti := k
-			if !frame.hasBg {
+			if useActiveOnly {
 				ti = tileIndices[k]
 			}
 			if err := execTile(ws, ti); err != nil {
@@ -7433,7 +7659,7 @@ func (CPUEngine) Render(ctx context.Context, scene *Scene, dst *Surface, opts Re
 					return
 				}
 				ti := idx
-				if !frame.hasBg {
+				if useActiveOnly {
 					ti = tileIndices[idx]
 				}
 				if err := execTile(ws, ti); err != nil {
@@ -7487,131 +7713,151 @@ func (f *preparedRenderFrame) release() {
 		ps.Release()
 		f.arena.patSurfaces[i] = nil
 	}
-	if cap(f.arena.patSurfaces) > 256 {
+	if cap(f.arena.patSurfaces) > 64 {
 		f.arena.patSurfaces = nil
 	} else {
 		f.arena.patSurfaces = f.arena.patSurfaces[:0]
 	}
 	f.arena.gradLUTUsed = 0
-	if len(f.arena.gradLUTPool) > 64 {
-		clear(f.arena.gradLUTPool[64:])
-		f.arena.gradLUTPool = f.arena.gradLUTPool[:64]
+	if len(f.arena.gradLUTPool) > 16 {
+		clear(f.arena.gradLUTPool[16:])
+		f.arena.gradLUTPool = f.arena.gradLUTPool[:16]
+	}
+	f.arena.opacityUsed = 0
+	if len(f.arena.opacityChunks) > 8 {
+		clear(f.arena.opacityChunks[8:])
+		f.arena.opacityChunks = f.arena.opacityChunks[:8]
 	}
 	clear(f.gradEntries)
-	if cap(f.gradEntries) > 256 {
+	if cap(f.gradEntries) > 64 {
 		f.gradEntries = nil
 	} else {
 		f.gradEntries = f.gradEntries[:0]
 	}
+	if len(f.gradByPtr) > 64 {
+		f.gradByPtr = nil
+	} else if f.gradByPtr != nil {
+		clear(f.gradByPtr)
+	}
+	if len(f.gradByHash) > 64 {
+		f.gradByHash = nil
+	} else if f.gradByHash != nil {
+		clear(f.gradByHash)
+	}
 	clear(f.coldJobs)
-	if cap(f.coldJobs) > 4096 {
+	if cap(f.coldJobs) > 512 {
 		f.coldJobs = nil
 	} else {
 		f.coldJobs = f.coldJobs[:0]
 	}
-	if cap(f.coldRefs) > 8192 {
+	if cap(f.coldRefs) > 2048 {
 		f.coldRefs = nil
 	} else {
 		f.coldRefs = f.coldRefs[:0]
 	}
-	if cap(f.coldBatches) > 1024 {
+	if cap(f.coldBatches) > 256 {
 		f.coldBatches = nil
 	} else {
 		f.coldBatches = f.coldBatches[:0]
 	}
-	if cap(f.ops) > 65536 {
+	if len(f.coldByKey) > 512 {
+		f.coldByKey = nil
+	} else if f.coldByKey != nil {
+		clear(f.coldByKey)
+	}
+	if cap(f.ops) > 8192 {
 		f.ops = nil
 	} else {
 		f.ops = f.ops[:0]
 	}
 	clear(f.arena.paths)
-	if cap(f.arena.paths) > 32768 {
+	if cap(f.arena.paths) > 4096 {
 		f.arena.paths = nil
 	} else {
 		f.arena.paths = f.arena.paths[:0]
 	}
 	clear(f.arena.paints)
-	if cap(f.arena.paints) > 8192 {
+	if cap(f.arena.paints) > 1024 {
 		f.arena.paints = nil
 	} else {
 		f.arena.paints = f.arena.paints[:0]
 	}
 	clear(f.arena.images)
-	if cap(f.arena.images) > 4096 {
+	if cap(f.arena.images) > 512 {
 		f.arena.images = nil
 	} else {
 		f.arena.images = f.arena.images[:0]
 	}
 	clear(f.arena.layers)
-	if cap(f.arena.layers) > 4096 {
+	if cap(f.arena.layers) > 512 {
 		f.arena.layers = nil
 	} else {
 		f.arena.layers = f.arena.layers[:0]
 	}
-	if cap(f.arena.glyphs) > 16384 {
+	if cap(f.arena.glyphs) > 2048 {
 		f.arena.glyphs = nil
 	} else {
 		f.arena.glyphs = f.arena.glyphs[:0]
 	}
 	clear(f.arena.glyphPool)
-	if cap(f.arena.glyphPool) > 131072 {
+	if cap(f.arena.glyphPool) > 16384 {
 		f.arena.glyphPool = nil
 	} else {
 		f.arena.glyphPool = f.arena.glyphPool[:0]
 	}
-	if cap(f.arena.glyphTileIdx) > 8192 {
+	if cap(f.arena.glyphTileIdx) > 1024 {
 		f.arena.glyphTileIdx = nil
 	} else {
 		f.arena.glyphTileIdx = f.arena.glyphTileIdx[:0]
 	}
-	if cap(f.arena.glyphTileStart) > 65536 {
+	if cap(f.arena.glyphTileStart) > 8192 {
 		f.arena.glyphTileStart = nil
 	} else {
 		f.arena.glyphTileStart = f.arena.glyphTileStart[:0]
 	}
-	if cap(f.arena.glyphTileEnd) > 65536 {
+	if cap(f.arena.glyphTileEnd) > 8192 {
 		f.arena.glyphTileEnd = nil
 	} else {
 		f.arena.glyphTileEnd = f.arena.glyphTileEnd[:0]
 	}
 	clear(f.bins)
-	if cap(f.bins) > 16384 {
+	if cap(f.bins) > 2048 {
 		f.bins = nil
 	} else {
 		f.bins = f.bins[:0]
 	}
-	if cap(f.flatBins) > 131072 {
+	if cap(f.flatBins) > 16384 {
 		f.flatBins = nil
 	} else {
 		f.flatBins = f.flatBins[:0]
 	}
-	if cap(f.coverStart) > 16384 {
+	if cap(f.coverStart) > 2048 {
 		f.coverStart = nil
 	} else {
 		f.coverStart = f.coverStart[:0]
 	}
-	if cap(f.binCounts) > 16384 {
+	if cap(f.binCounts) > 2048 {
 		f.binCounts = nil
 	} else {
 		f.binCounts = f.binCounts[:0]
 	}
-	if cap(f.binItems) > 65536 {
+	if cap(f.binItems) > 8192 {
 		f.binItems = nil
 	} else {
 		f.binItems = f.binItems[:0]
 	}
 	clear(f.strokeJobs)
-	if cap(f.strokeJobs) > 16384 {
+	if cap(f.strokeJobs) > 2048 {
 		f.strokeJobs = nil
 	} else {
 		f.strokeJobs = f.strokeJobs[:0]
 	}
-	if cap(f.flatJobs) > 16384 {
+	if cap(f.flatJobs) > 2048 {
 		f.flatJobs = nil
 	} else {
 		f.flatJobs = f.flatJobs[:0]
 	}
-	if cap(f.tileIndices) > 16384 {
+	if cap(f.tileIndices) > 2048 {
 		f.tileIndices = nil
 	} else {
 		f.tileIndices = f.tileIndices[:0]
@@ -7623,6 +7869,21 @@ func (f *preparedRenderFrame) release() {
 	f.hasBg = false
 	f.bgEncoded = Color{}
 	renderFramePool.Put(f)
+}
+
+// allocOpacity 从帧级定长块Arena分配稳定地址的不透明度指针，消除子场景透明组小对象堆逃逸
+// 入参: v 透明度值
+// 返回: *float32 稳定地址不透明度指针
+func (a *compiledOpArena) allocOpacity(v float32) *float32 {
+	ci := a.opacityUsed >> 5
+	off := a.opacityUsed & 31
+	if ci >= len(a.opacityChunks) {
+		a.opacityChunks = append(a.opacityChunks, new([32]float32))
+	}
+	a.opacityUsed++
+	p := &a.opacityChunks[ci][off]
+	*p = v
+	return p
 }
 
 // allocGradLUT 从帧级Arena复用或分配一块1024级渐变查找表，消除帧内反复4KB堆分配

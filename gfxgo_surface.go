@@ -35,9 +35,9 @@ const (
 	PixelGray8
 	PixelGray16
 	PixelGray1
-	surfacePoolMaxItemBytes    = 36 << 20
-	surfacePoolMaxHotItemBytes = 4 << 20
-	surfacePoolSmallTiers      = 16
+	surfacePoolMaxItemBytes    = 16 << 20
+	surfacePoolMaxHotItemBytes = 2 << 20
+	surfacePoolSmallTiers      = 14
 	surfaceMaxAllocBytes       = (uint64(1) << (31 + (^uint(0)>>63)*16)) - 1
 )
 
@@ -59,14 +59,12 @@ var (
 		8 << 20,
 		12 << 20,
 		16 << 20,
-		24 << 20,
-		36 << 20,
 	}
 	surfacePoolTierCaps = [surfacePoolSmallTiers]int{
-		12, 12, 12, 12,
-		12, 12, 16, 10,
-		4, 3, 0, 0,
+		4, 4, 4, 4,
+		4, 4, 3, 3,
 		0, 0, 0, 0,
+		0, 0,
 	}
 	ycbcrCrToR        [256]int32
 	ycbcrCbToG        [256]int32
@@ -113,7 +111,7 @@ type surfacePoolBucket struct {
 	entries []*pooledBuf
 }
 
-// surfaceBufPool 对4MiB及以下常规条带维持低水位常驻强引用热池(总上限<=32MiB)，超出常驻热槽或大于4MiB的大缓冲全部溢流至sync.Pool随GC自动回收
+// surfaceBufPool 对2MiB及以下常规条带维持低水位常驻强引用热池(总上限<=8MiB)，超出常驻热槽或大于2MiB的常规缓冲(<=16MiB)全部溢流至sync.Pool随GC自动回收
 type surfaceBufPool struct {
 	buckets    [surfacePoolSmallTiers]surfacePoolBucket
 	overflow   [surfacePoolSmallTiers]sync.Pool
@@ -375,10 +373,10 @@ func AlphaMaskFromImageContext(ctx context.Context, img image.Image, invert bool
 	return dst, nil
 }
 
-// surfacePoolDefaultMaxBytes 按CPU核心数计算低水位常驻热池字节上限(16MiB..32MiB)
+// surfacePoolDefaultMaxBytes 按CPU核心数计算低水位常驻热池字节上限(6MiB..8MiB)
 // 返回: int64 常驻热池总字节上限
 func surfacePoolDefaultMaxBytes() int64 {
-	return min(max(int64(runtime.GOMAXPROCS(0))*(4<<20), 16<<20), 32<<20)
+	return min(max(int64(runtime.GOMAXPROCS(0))*(1<<20), 6<<20), 8<<20)
 }
 
 // surfacePoolTier 返回满足所需字节数的最小细化分档编号与档位容量，超出池范围返回-1
@@ -534,7 +532,6 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 		if err != nil {
 			return nil, err
 		}
-		const alphaMask64 = uint64(0xFF000000FF000000)
 		allOpaque := true
 		for y := range h {
 			if y&31 == 0 {
@@ -546,55 +543,8 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
 			sRow := src.Pix[sOff : sOff+rowBytes]
 			dRow := s.Data[y*s.Stride : y*s.Stride+rowBytes]
-			rowOpaque := true
-			i := 0
-			for ; i+32 <= rowBytes; i += 32 {
-				a := binary.LittleEndian.Uint64(sRow[i:]) &
-					binary.LittleEndian.Uint64(sRow[i+8:]) &
-					binary.LittleEndian.Uint64(sRow[i+16:]) &
-					binary.LittleEndian.Uint64(sRow[i+24:])
-				if a&alphaMask64 != alphaMask64 {
-					rowOpaque = false
-					break
-				}
-			}
-			if rowOpaque {
-				for ; i+8 <= rowBytes; i += 8 {
-					if binary.LittleEndian.Uint64(sRow[i:])&alphaMask64 != alphaMask64 {
-						rowOpaque = false
-						break
-					}
-				}
-			}
-			if rowOpaque {
-				for ; i < rowBytes; i += 4 {
-					if sRow[i+3] != 255 {
-						rowOpaque = false
-						break
-					}
-				}
-			}
-			if rowOpaque {
-				copy(dRow, sRow)
-				continue
-			}
-			allOpaque = false
-			if i > 0 {
-				copy(dRow[:i], sRow[:i])
-			}
-			for ; i < rowBytes; i += 4 {
-				sa := sRow[i+3]
-				if sa == 255 {
-					dRow[i], dRow[i+1], dRow[i+2], dRow[i+3] = sRow[i], sRow[i+1], sRow[i+2], 255
-				} else if sa == 0 {
-					binary.LittleEndian.PutUint32(dRow[i:], 0)
-				} else {
-					a := uint32(sa)
-					dRow[i] = uint8(div255(uint32(sRow[i]) * a))
-					dRow[i+1] = uint8(div255(uint32(sRow[i+1]) * a))
-					dRow[i+2] = uint8(div255(uint32(sRow[i+2]) * a))
-					dRow[i+3] = sa
-				}
+			if !simdPremulNRGBA8Row(dRow, sRow, w) {
+				allOpaque = false
 			}
 		}
 		s.Opaque = allOpaque
@@ -693,7 +643,8 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 		s.Opaque = true
 		return s, nil
 	case *image.CMYK:
-		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w*4, h) {
+		rowBytes := w * 4
+		if !validImagePixBuffer(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, rowBytes, h) {
 			return nil, ErrInvalid
 		}
 		s, err := alloc(PixelRGBA8Premul)
@@ -708,13 +659,7 @@ func surfaceFromImageInternal(ctx context.Context, img image.Image, space ColorS
 				}
 			}
 			sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
-			dOff := y * s.Stride
-			for range w {
-				r, g, bl := color.CMYKToRGB(src.Pix[sOff], src.Pix[sOff+1], src.Pix[sOff+2], src.Pix[sOff+3])
-				s.Data[dOff], s.Data[dOff+1], s.Data[dOff+2], s.Data[dOff+3] = r, g, bl, 255
-				sOff += 4
-				dOff += 4
-			}
+			simdCMYKToRGBA8Row(s.Data[y*s.Stride:y*s.Stride+rowBytes], src.Pix[sOff:sOff+rowBytes], w)
 		}
 		s.Opaque = true
 		return s, nil

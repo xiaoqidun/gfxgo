@@ -1133,7 +1133,7 @@ func buildJPEGDecHuff(h *jpegDecHuff, counts, vals []byte) bool {
 	return true
 }
 
-// decodeJPEGBlock 使用局部寄存器位流与10位LUT内联快路径解码单个8x8块并反量化，返回最新DC、非零行位图、是否纯DC块及纯DC像素值
+// decodeJPEGBlock 使用局部寄存器位流、64-bit SWAR批量56-bit补位与10位LUT内联快路径解码单个8x8块并反量化
 // 入参: br 位流读取器, dcH DC解码表, acH AC解码表, qt 量化表(ZigZag序), prevDC 上一块DC值, blk 自然序反量化系数缓冲
 // 返回: int32 更新后DC值, uint8 非零行位图, bool 是否仅含DC非零项, uint8 若纯DC块时的8位输出值
 func decodeJPEGBlock(br *jpegBitReader, dcH, acH *jpegDecHuff, qt *[64]int32, prevDC int32, blk *[64]int32) (int32, uint8, bool, uint8) {
@@ -1144,12 +1144,14 @@ func decodeJPEGBlock(br *jpegBitReader, dcH, acH *jpegDecHuff, qt *[64]int32, pr
 	nBits := br.nBits
 	marker := br.marker
 	if nBits < 32 {
-		if marker == 0 && pos+4 <= end {
-			w := binary.BigEndian.Uint32(data[pos:])
-			if ((^w - 0x01010101) & w & 0x80808080) == 0 {
-				bits |= uint64(w) << (32 - nBits)
-				nBits += 32
-				pos += 4
+		if marker == 0 && pos+8 <= end {
+			w := binary.BigEndian.Uint64(data[pos:])
+			if ((^w - 0x0101010101010101) & w & 0x8080808080808080) == 0 {
+				addBytes := (63 - nBits) >> 3
+				addBits := addBytes << 3
+				bits |= (w >> (64 - addBits)) << (64 - nBits - addBits)
+				nBits += addBits
+				pos += int(addBytes)
 			} else {
 				br.pos, br.bits, br.nBits, br.marker = pos, bits, nBits, marker
 				br.refill()
@@ -1202,12 +1204,14 @@ func decodeJPEGBlock(br *jpegBitReader, dcH, acH *jpegDecHuff, qt *[64]int32, pr
 		dc += raw + (^signMask & ((-1 << sn) + 1))
 	}
 	if nBits < 32 {
-		if marker == 0 && pos+4 <= end {
-			w := binary.BigEndian.Uint32(data[pos:])
-			if ((^w - 0x01010101) & w & 0x80808080) == 0 {
-				bits |= uint64(w) << (32 - nBits)
-				nBits += 32
-				pos += 4
+		if marker == 0 && pos+8 <= end {
+			w := binary.BigEndian.Uint64(data[pos:])
+			if ((^w - 0x0101010101010101) & w & 0x8080808080808080) == 0 {
+				addBytes := (63 - nBits) >> 3
+				addBits := addBytes << 3
+				bits |= (w >> (64 - addBits)) << (64 - nBits - addBits)
+				nBits += addBits
+				pos += int(addBytes)
 			} else {
 				br.pos, br.bits, br.nBits, br.marker = pos, bits, nBits, marker
 				br.refill()
@@ -1286,12 +1290,14 @@ func decodeJPEGBlock(br *jpegBitReader, dcH, acH *jpegDecHuff, qt *[64]int32, pr
 			}
 		}
 		if nBits < 26 {
-			if marker == 0 && pos+4 <= end {
-				w := binary.BigEndian.Uint32(data[pos:])
-				if ((^w - 0x01010101) & w & 0x80808080) == 0 {
-					bits |= uint64(w) << (32 - nBits)
-					nBits += 32
-					pos += 4
+			if marker == 0 && pos+8 <= end {
+				w := binary.BigEndian.Uint64(data[pos:])
+				if ((^w - 0x0101010101010101) & w & 0x8080808080808080) == 0 {
+					addBytes := (63 - nBits) >> 3
+					addBits := addBytes << 3
+					bits |= (w >> (64 - addBits)) << (64 - nBits - addBits)
+					nBits += addBits
+					pos += int(addBytes)
 				} else {
 					br.pos, br.bits, br.nBits, br.marker = pos, bits, nBits, marker
 					br.refill()
@@ -1341,13 +1347,86 @@ func jpegClampU8(v int32) uint8 {
 	return 255
 }
 
-// jpegIDCTLLM 执行严格符合ITU-T T.81 IEEE 1180精度的8x8二维IDCT，优先调度AVX2/NEON 32-bit定点内核并在单行或超幅值时回退无截断int64实现
+// jpegIDCTLLM 执行严格符合ITU-T T.81 IEEE 1180精度的8x8二维IDCT，仅第0行非零时纯寄存器1D直出，其余优先调度AVX2/NEON内核并按需回退int64标量实现
 // 入参: src 自然序反量化8x8系数, ws 复用64项int64工作区, rowNZ 非零行位图, dst 输出8x8字节块
 func jpegIDCTLLM(src *[64]int32, ws *[64]int64, rowNZ uint8, dst *[64]uint8) {
+	if rowNZ == 1 {
+		jpegIDCTRow0Only(src, dst)
+		return
+	}
 	if rowNZ > 1 && simdJPEGIDCTLLM(src, dst) {
 		return
 	}
 	jpegIDCTLLMScalar(src, ws, rowNZ, dst)
+}
+
+// jpegIDCTRow0Only 在仅第0行存在非零系数时纯寄存器执行1D IDCT并打包uint64直接铺满8x8块，零工作区读写与清零开销
+// 入参: src 自然序反量化8x8系数, dst 输出8x8字节块
+func jpegIDCTRow0Only(src *[64]int32, dst *[64]uint8) {
+	s0 := int64(src[0])
+	s1 := int64(src[1])
+	s2 := int64(src[2])
+	s3 := int64(src[3])
+	s4 := int64(src[4])
+	s5 := int64(src[5])
+	s6 := int64(src[6])
+	s7 := int64(src[7])
+	var row64 uint64
+	if s1|s2|s3|s4|s5|s6|s7 == 0 {
+		v := jpegClampU8(int32((((s0 << 15) + (1 << 17)) >> 18) + 128))
+		row64 = uint64(v) * 0x0101010101010101
+	} else {
+		z1 := (s2 + s6) * idctFix0541
+		tmp2 := z1 - s6*idctFix1847
+		tmp3 := z1 + s2*idctFix0765
+		tmp0 := (s0 + s4) << 15
+		tmp1 := (s0 - s4) << 15
+		tmp10 := tmp0 + tmp3
+		tmp13 := tmp0 - tmp3
+		tmp11 := tmp1 + tmp2
+		tmp12 := tmp1 - tmp2
+		tmp0 = s7
+		tmp1 = s5
+		tmp2 = s3
+		tmp3 = s1
+		z1 = tmp0 + tmp3
+		z2 := tmp1 + tmp2
+		z3 := tmp0 + tmp2
+		z4 := tmp1 + tmp3
+		z5 := (z3 + z4) * idctFix1175
+		tmp0 *= idctFix0298
+		tmp1 *= idctFix2053
+		tmp2 *= idctFix3072
+		tmp3 *= idctFix1501
+		z1 *= -idctFix0899
+		z2 *= -idctFix2562
+		z3 *= -idctFix1961
+		z4 *= -idctFix0390
+		z3 += z5
+		z4 += z5
+		tmp0 += z1 + z3
+		tmp1 += z2 + z4
+		tmp2 += z2 + z3
+		tmp3 += z1 + z4
+		const rnd = 1 << 17
+		v0 := uint64(jpegClampU8(int32(((tmp10 + tmp3 + rnd) >> 18) + 128)))
+		v7 := uint64(jpegClampU8(int32(((tmp10 - tmp3 + rnd) >> 18) + 128)))
+		v1 := uint64(jpegClampU8(int32(((tmp11 + tmp2 + rnd) >> 18) + 128)))
+		v6 := uint64(jpegClampU8(int32(((tmp11 - tmp2 + rnd) >> 18) + 128)))
+		v2 := uint64(jpegClampU8(int32(((tmp12 + tmp1 + rnd) >> 18) + 128)))
+		v5 := uint64(jpegClampU8(int32(((tmp12 - tmp1 + rnd) >> 18) + 128)))
+		v3 := uint64(jpegClampU8(int32(((tmp13 + tmp0 + rnd) >> 18) + 128)))
+		v4 := uint64(jpegClampU8(int32(((tmp13 - tmp0 + rnd) >> 18) + 128)))
+		row64 = v0 | v1<<8 | v2<<16 | v3<<24 | v4<<32 | v5<<40 | v6<<48 | v7<<56
+	}
+	binary.LittleEndian.PutUint64(dst[0:], row64)
+	binary.LittleEndian.PutUint64(dst[8:], row64)
+	binary.LittleEndian.PutUint64(dst[16:], row64)
+	binary.LittleEndian.PutUint64(dst[24:], row64)
+	binary.LittleEndian.PutUint64(dst[32:], row64)
+	binary.LittleEndian.PutUint64(dst[40:], row64)
+	binary.LittleEndian.PutUint64(dst[48:], row64)
+	binary.LittleEndian.PutUint64(dst[56:], row64)
 }
 
 // jpegIDCTLLMScalar 执行无截断15位定点int64标量8x8二维IDCT，按非零行位图跳过空行并复用工作区
@@ -2288,8 +2367,19 @@ func (c *CMYKImage) AsCMYK() *image.CMYK {
 	return &image.CMYK{Pix: c.Data, Stride: c.Stride, Rect: image.Rect(0, 0, c.Width, c.Height)}
 }
 
-// refill 快速将比特流重填至至少32位，连续4字节无0xFF时走SWAR单次32位加载快路径
+// refill 快速将比特流重填至56..63位，连续8字节无0xFF时走64-bit SWAR批量56-bit加载快路径
 func (br *jpegBitReader) refill() {
+	if br.marker == 0 && br.nBits < 56 && br.pos+8 <= br.end {
+		w := binary.BigEndian.Uint64(br.data[br.pos:])
+		if ((^w - 0x0101010101010101) & w & 0x8080808080808080) == 0 {
+			addBytes := (63 - br.nBits) >> 3
+			addBits := addBytes << 3
+			br.bits |= (w >> (64 - addBits)) << (64 - br.nBits - addBits)
+			br.nBits += addBits
+			br.pos += int(addBytes)
+			return
+		}
+	}
 	if br.marker == 0 && br.nBits <= 32 && br.pos+4 <= br.end {
 		w := binary.BigEndian.Uint32(br.data[br.pos:])
 		if ((^w - 0x01010101) & w & 0x80808080) == 0 {

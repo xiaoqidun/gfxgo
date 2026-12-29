@@ -37,7 +37,7 @@ const (
 	pngAdlerNMax        = 5552
 	pngIDATBufSize      = 256 << 10
 	pngEncoderMaxBufCap = 512 << 10
-	pngEncoderMaxSlots  = 16
+	pngEncoderMaxSlots  = 8
 	pngPalHashSize      = 512
 	pngPalHashMask      = pngPalHashSize - 1
 	PNGNoCompression    = -2
@@ -269,6 +269,26 @@ func isSolidPNGRow(cur []byte, bpp int) bool {
 	return bytes.Equal(cur[bpp:], cur[:n-bpp])
 }
 
+// filterSolidPNGRowInto 对已判定为纯色的扫描行直接向dst输出全零None或单像素Sub滤波结果
+// 入参: dst 长度为len(cur)+1的输出切片, cur 当前纯色行, bpp 每像素字节数
+func filterSolidPNGRowInto(dst, cur []byte, bpp int) {
+	allZero := true
+	for i := range bpp {
+		if cur[i] != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		dst[0] = 0
+		clear(dst[1:])
+		return
+	}
+	dst[0] = 1
+	copy(dst[1:1+bpp], cur[:bpp])
+	clear(dst[1+bpp:])
+}
+
 // filterSolidPNGRow 对已判定为纯色的扫描行输出全零None或单像素Sub滤波结果
 // 入参: cur 当前纯色行, bpp 每像素字节数, cand 候选缓冲数组
 // 返回: []byte 带1字节滤镜头的滤波行切片
@@ -292,6 +312,236 @@ func filterSolidPNGRow(cur []byte, bpp int, cand *[5][]byte) []byte {
 	copy(outSub[1:1+bpp], cur[:bpp])
 	clear(outSub[1+bpp:])
 	return outSub
+}
+
+// filterPNGRowInto 将最佳PNG滤波结果直接写入dst（None、纯色与首候选Up零中转直写），与filterPNGRowBest/filterPNGRowFast逐字节一致
+// 入参: dst 长度为len(cur)+1的窗口直写切片, cur 当前打包行, prev 上一打包行（首行为nil）, bpp 每像素字节数, colorType 颜色类型, bitDepth 位深, level 压缩级别, cand 候选缓冲数组
+func filterPNGRowInto(dst, cur, prev []byte, bpp int, colorType, bitDepth byte, level int, cand *[5][]byte) {
+	n := len(cur)
+	if colorType == 3 || bitDepth < 8 || level <= 1 {
+		dst[0] = 0
+		copy(dst[1:], cur)
+		return
+	}
+	if isSolidPNGRow(cur, bpp) {
+		filterSolidPNGRowInto(dst, cur, bpp)
+		return
+	}
+	if level < 5 {
+		if prev == nil {
+			sadNone := simdPNGRowNoneSAD(cur, ^uint32(0))
+			if sadNone == 0 {
+				dst[0] = 0
+				copy(dst[1:], cur)
+				return
+			}
+			outSub := cand[1][:n+1]
+			outSub[0] = 1
+			dstSub := outSub[1:]
+			var sadSub uint32
+			for i := range bpp {
+				d := cur[i]
+				dstSub[i] = d
+				sadSub += uint32(paethAbs(int32(int8(d))))
+			}
+			if sadSub < sadNone && n > bpp {
+				sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], sadNone-sadSub)
+			}
+			if sadSub < sadNone {
+				copy(dst, outSub)
+				return
+			}
+			dst[0] = 0
+			copy(dst[1:], cur)
+			return
+		}
+		dst[0] = 2
+		bestSAD := simdPNGFilterSubUpSAD(dst[1:], cur, prev, ^uint32(0))
+		if bestSAD == 0 {
+			return
+		}
+		bestIdx := 2
+		if sadNone := simdPNGRowNoneSAD(cur, bestSAD); sadNone < bestSAD {
+			bestSAD = sadNone
+			bestIdx = 0
+			if bestSAD == 0 {
+				dst[0] = 0
+				copy(dst[1:], cur)
+				return
+			}
+		}
+		if bestSAD > uint32(n>>5) {
+			outSub := cand[1][:n+1]
+			outSub[0] = 1
+			dstSub := outSub[1:]
+			var sadSub uint32
+			for i := range bpp {
+				d := cur[i]
+				dstSub[i] = d
+				sadSub += uint32(paethAbs(int32(int8(d))))
+			}
+			if sadSub < bestSAD && n > bpp {
+				sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], bestSAD-sadSub)
+			}
+			if sadSub < bestSAD {
+				copy(dst, outSub)
+				return
+			}
+		}
+		if bestIdx == 0 {
+			dst[0] = 0
+			copy(dst[1:], cur)
+		}
+		return
+	}
+	if prev == nil {
+		bestSAD := simdPNGRowNoneSAD(cur, ^uint32(0))
+		bestIdx := 0
+		if bestSAD > uint32(n>>5) {
+			outSub := cand[1][:n+1]
+			outSub[0] = 1
+			dstSub := outSub[1:]
+			var sadSub uint32
+			for i := range bpp {
+				d := cur[i]
+				dstSub[i] = d
+				sadSub += uint32(paethAbs(int32(int8(d))))
+			}
+			if sadSub < bestSAD && n > bpp {
+				sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], bestSAD-sadSub)
+			}
+			if sadSub < bestSAD {
+				bestSAD = sadSub
+				bestIdx = 1
+			}
+			if bestSAD > uint32(n>>5) {
+				outAvg := cand[3][:n+1]
+				outAvg[0] = 3
+				dstAvg := outAvg[1:]
+				var sadAvg uint32
+				for i := range bpp {
+					d := cur[i]
+					dstAvg[i] = d
+					sadAvg += uint32(paethAbs(int32(int8(d))))
+				}
+				for i := bpp; i < n && sadAvg < bestSAD; i++ {
+					d := cur[i] - (cur[i-bpp] >> 1)
+					dstAvg[i] = d
+					sadAvg += uint32(paethAbs(int32(int8(d))))
+				}
+				if sadAvg < bestSAD {
+					bestIdx = 3
+				}
+			}
+		}
+		if bestIdx == 0 {
+			dst[0] = 0
+			copy(dst[1:], cur)
+			return
+		}
+		copy(dst, cand[bestIdx][:n+1])
+		return
+	}
+	dst[0] = 2
+	bestSAD := simdPNGFilterSubUpSAD(dst[1:], cur, prev, ^uint32(0))
+	bestIdx := 2
+	earlyLow := uint32(n >> 5)
+	if bestSAD <= earlyLow {
+		return
+	}
+	if sadNone := simdPNGRowNoneSAD(cur, bestSAD); sadNone < bestSAD {
+		bestSAD = sadNone
+		bestIdx = 0
+		if bestSAD <= earlyLow {
+			dst[0] = 0
+			copy(dst[1:], cur)
+			return
+		}
+	}
+	outSub := cand[1][:n+1]
+	outSub[0] = 1
+	dstSub := outSub[1:]
+	var sadSub uint32
+	for i := range bpp {
+		d := cur[i]
+		dstSub[i] = d
+		sadSub += uint32(paethAbs(int32(int8(d))))
+	}
+	if sadSub < bestSAD && n > bpp {
+		sadSub += simdPNGFilterSubUpSAD(dstSub[bpp:], cur[bpp:], cur[:n-bpp], bestSAD-sadSub)
+	}
+	if sadSub < bestSAD {
+		bestSAD = sadSub
+		bestIdx = 1
+		if bestSAD <= earlyLow {
+			copy(dst, outSub)
+			return
+		}
+	}
+	outAvg := cand[3][:n+1]
+	outAvg[0] = 3
+	dstAvg := outAvg[1:]
+	var sadAvg uint32
+	for i := range bpp {
+		d := cur[i] - (prev[i] >> 1)
+		dstAvg[i] = d
+		sadAvg += uint32(paethAbs(int32(int8(d))))
+	}
+	if sadAvg < bestSAD && n > bpp {
+		sadAvg += simdPNGFilterAvgSAD(dstAvg[bpp:], cur[bpp:], cur[:n-bpp], prev[bpp:], bestSAD-sadAvg)
+	}
+	if sadAvg < bestSAD {
+		bestSAD = sadAvg
+		bestIdx = 3
+		if bestSAD == 0 {
+			copy(dst, outAvg)
+			return
+		}
+	}
+	outPaeth := cand[4][:n+1]
+	outPaeth[0] = 4
+	dstPaeth := outPaeth[1:]
+	var sadPaeth uint32
+	for i := range bpp {
+		d := cur[i] - prev[i]
+		dstPaeth[i] = d
+		sadPaeth += uint32(paethAbs(int32(int8(d))))
+	}
+	if sadPaeth < bestSAD && n > bpp {
+		sadPaeth += simdPNGFilterPaethSAD(dstPaeth[bpp:], cur[bpp:], cur[:n-bpp], prev[bpp:], prev[:n-bpp], bestSAD-sadPaeth)
+	}
+	if sadPaeth < bestSAD {
+		copy(dst, outPaeth)
+		return
+	}
+	if bestIdx == 0 {
+		dst[0] = 0
+		copy(dst[1:], cur)
+		return
+	}
+	if bestIdx != 2 {
+		copy(dst, cand[bestIdx][:n+1])
+	}
+}
+
+// filterAndWritePNGRow 优先将PNG滤波行直写进FlateWriter滑动窗口以省去中转拷贝，同步增量更新Adler-32
+// 入参: fw 压缩器实例, adler 当前校验和, cur 当前打包行, prev 上一打包行（首行为nil）, cand 候选缓冲数组, bpp 每像素字节数, colorType 颜色类型, bitDepth 位深, level 压缩级别
+// 返回: uint32 更新后校验和, error 写入错误
+func filterAndWritePNGRow(fw *FlateWriter, adler uint32, cur, prev []byte, cand *[5][]byte, bpp int, colorType, bitDepth byte, level int) (uint32, error) {
+	rowTotal := len(cur) + 1
+	if dst := fw.reserveRow(rowTotal); dst != nil {
+		filterPNGRowInto(dst, cur, prev, bpp, colorType, bitDepth, level, cand)
+		adler = pngAdler32Update(adler, dst)
+		return adler, fw.commitRow(rowTotal)
+	}
+	var filtered []byte
+	if level >= 5 {
+		filtered = filterPNGRowBest(cur, prev, bpp, colorType, bitDepth, cand)
+	} else {
+		filtered = filterPNGRowFast(cur, prev, cand, bpp, colorType, bitDepth, level)
+	}
+	adler = pngAdler32Update(adler, filtered)
+	return adler, fw.writeRow(filtered)
 }
 
 // filterPNGRowFast 面向Level 1..4执行SIMD极速行滤波（Level 1选None/Up，Level 2..4按早停精确SAD选None/Sub/Up）
@@ -441,6 +691,7 @@ func NewPNGStreamEncoder(w io.Writer, opts PNGStreamOptions) (*PNGStreamEncoder,
 	}
 	st := opts.Encoder.acquire(level, iw)
 	st.ensureWorkBuffers(rowLen, level, true)
+	st.fw.setRowStride(rowLen + 1)
 	return &PNGStreamEncoder{
 		dst:       w,
 		enc:       opts.Encoder,
@@ -552,6 +803,12 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	var packed1Bit bool
 	var packed1BitInv bool
 	var scan pngScanResult
+	var sameSlab *pngSameSlabBuf
+	var sameRows []bool
+	var sameValid bool
+	defer func() {
+		releasePNGSameSlab(sameSlab)
+	}()
 	scanWorkers := opts.Workers
 	if scanWorkers <= 0 {
 		scanWorkers = min(8, runtime.GOMAXPROCS(0))
@@ -568,7 +825,11 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		if opts.MaxProbeBytes < 0 {
 			scan = scanPNGOpaqueOnly(pix, width, height, stride, opts.KnownOpaque)
 		} else {
-			scan = scanPNGImageInfo(pix, width, height, stride, true, opts.KnownOpaque, scanWorkers)
+			if height > 1 {
+				sameSlab = acquirePNGSameSlab(height)
+				sameRows = sameSlab.data
+			}
+			scan, sameValid = scanPNGImageInfo(pix, width, height, stride, true, opts.KnownOpaque, sameRows, scanWorkers)
 		}
 	case *image.NRGBA:
 		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
@@ -581,7 +842,11 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 		if opts.MaxProbeBytes < 0 {
 			scan = scanPNGOpaqueOnly(pix, width, height, stride, opts.KnownOpaque)
 		} else {
-			scan = scanPNGImageInfo(pix, width, height, stride, false, opts.KnownOpaque, scanWorkers)
+			if height > 1 {
+				sameSlab = acquirePNGSameSlab(height)
+				sameRows = sameSlab.data
+			}
+			scan, sameValid = scanPNGImageInfo(pix, width, height, stride, false, opts.KnownOpaque, sameRows, scanWorkers)
 		}
 	case *image.Gray:
 		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
@@ -705,6 +970,7 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 	}
 	encodeStripe := func(runCtx context.Context, dst io.Writer, startY, endY int, isLast bool) (*pngStripeState, uint32, int64, error) {
 		st := enc.acquire(level, dst)
+		st.fw.setRowStride(rowLen + 1)
 		if dst == nil {
 			est := min((endY-startY)*rowLen/12, 256<<10)
 			if est > 0 && st.buf.Cap() < est {
@@ -810,7 +1076,15 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 				}
 				for y := warmStart; y < startY; y++ {
 					cSrc := pix[y*stride : y*stride+srcRowBytes]
-					if hasP && bytes.Equal(cSrc, pSrc) {
+					isSame := false
+					if hasP {
+						if sameValid {
+							isSame = sameRows[y]
+						} else {
+							isSame = bytes.Equal(cSrc, pSrc)
+						}
+					}
+					if isSame {
 						pos := len(preset)
 						preset = preset[:pos+rowLen+1]
 						preset[pos] = 2
@@ -929,9 +1203,9 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 				if hasPrev {
 					pSlice = prevSrc
 				}
-				filtered := filterRow(curSrc, pSlice, st)
-				adler = pngAdler32Update(adler, filtered)
-				if err := st.fw.writeRow(filtered); err != nil {
+				var err error
+				adler, err = filterAndWritePNGRow(st.fw, adler, curSrc, pSlice, &st.cand, bpp, colorType, bitDepth, level)
+				if err != nil {
 					return st, 0, 0, err
 				}
 				rawBytes += int64(rowLen + 1)
@@ -957,7 +1231,15 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 					}
 				}
 				curSrc := pix[y*stride : y*stride+srcRowBytes]
-				if hasPrev && bytes.Equal(curSrc, prevSrc) {
+				isSame := false
+				if hasPrev {
+					if sameValid {
+						isSame = sameRows[y]
+					} else {
+						isSame = bytes.Equal(curSrc, prevSrc)
+					}
+				}
+				if isSame {
 					if err := st.fw.writeZeroUpRow(rowLen); err != nil {
 						return st, 0, 0, err
 					}
@@ -971,9 +1253,9 @@ func EncodePNGContext(ctx context.Context, w io.Writer, img image.Image, opts PN
 				if hasPrev {
 					pSlice = prev
 				}
-				filtered := filterRow(raw, pSlice, st)
-				adler = pngAdler32Update(adler, filtered)
-				if err := st.fw.writeRow(filtered); err != nil {
+				var err error
+				adler, err = filterAndWritePNGRow(st.fw, adler, raw, pSlice, &st.cand, bpp, colorType, bitDepth, level)
+				if err != nil {
 					return st, 0, 0, err
 				}
 				rawBytes += int64(rowLen + 1)
@@ -1466,25 +1748,25 @@ func scanPNGOpaqueOnly(pix []byte, width, height, stride int, knownOpaque bool) 
 	return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
 }
 
-// scanPNGImageInfo 按并发度融合扫描RGBA或NRGBA源图同时判定不透明、Gray1/2/4/8与256色无损调色板(含可选tRNS)
-// 入参: pix 像素切片, width 宽度, height 高度, stride 行字节跨度, premul 是否预乘, knownOpaque 调用方是否确认全不透明, workers 并发扫描度
-// 返回: pngScanResult 无损颜色类型与可选调色板查找表
-func scanPNGImageInfo(pix []byte, width, height, stride int, premul, knownOpaque bool, workers int) pngScanResult {
+// scanPNGImageInfo 按并发度融合扫描RGBA或NRGBA源图同时判定不透明、Gray1/2/4/8与256色无损调色板，并返回sameRows是否全图有效
+// 入参: pix 像素切片, width 宽度, height 高度, stride 行字节跨度, premul 是否预乘, knownOpaque 调用方是否确认全不透明, sameRows 可选相邻行相等输出切片, workers 并发扫描度
+// 返回: pngScanResult 无损颜色类型与可选调色板查找表, bool sameRows是否全图完整有效
+func scanPNGImageInfo(pix []byte, width, height, stride int, premul, knownOpaque bool, sameRows []bool, workers int) (pngScanResult, bool) {
 	var sc pngStreamScanner
 	sc.init(premul, knownOpaque)
-	if sc.scanBandSame(pix, width, height, stride, nil, nil, workers) {
+	if sc.scanBandSame(pix, width, height, stride, nil, sameRows, workers) {
 		if knownOpaque {
-			return pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}
+			return pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}, false
 		}
 		if !sc.opaque {
-			return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
+			return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}, false
 		}
 		if pngImageOpaqueFrom(pix, width, height, stride, 0) {
-			return pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}
+			return pngScanResult{colorType: 2, bitDepth: 8, bpp: 3}, false
 		}
-		return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}
+		return pngScanResult{colorType: 6, bitDepth: 8, bpp: 4}, false
 	}
-	return sc.finish(int64(width) * int64(height))
+	return sc.finish(int64(width) * int64(height)), len(sameRows) >= height
 }
 
 // packPNGGrayLowBit 将8位灰度行无损打包为1/2/4-bit高位优先紧凑字节行
@@ -1597,19 +1879,7 @@ func packPNGRow(dst, src []byte, colorType, bitDepth byte, premul bool, scan *pn
 				dst[di] = src[si] & 0xF0
 			}
 		default:
-			di := 0
-			si := 0
-			for ; si+16 <= n; si += 16 {
-				dst[di] = src[si]
-				dst[di+1] = src[si+4]
-				dst[di+2] = src[si+8]
-				dst[di+3] = src[si+12]
-				di += 4
-			}
-			for ; si < n; si += 4 {
-				dst[di] = src[si]
-				di++
-			}
+			simdPackRGBAtoGray8(dst, src, n>>2)
 		}
 	case 2:
 		simdPackRGBAtoRGB24(dst, src, n>>2)
@@ -1805,6 +2075,7 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 	}
 	srcRowBytes := width * 4
 	st := enc.acquire(level, nil)
+	st.fw.setRowStride(rowLen + 1)
 	est := min(rows*rowLen/12, 256<<10)
 	if est > 0 && st.buf.Cap() < est {
 		st.buf.Grow(est)
@@ -1911,9 +2182,9 @@ func encodePNGRGBABand(ctx context.Context, enc *PNGEncoder, pix, prevSrc []byte
 		if hasPrev {
 			pSlice = prev
 		}
-		filtered := filterRow(raw, pSlice)
-		adler = pngAdler32Update(adler, filtered)
-		if err := st.fw.writeRow(filtered); err != nil {
+		var err error
+		adler, err = filterAndWritePNGRow(st.fw, adler, raw, pSlice, &st.cand, bpp, colorType, bitDepth, level)
+		if err != nil {
 			if outTailCh != nil {
 				close(outTailCh)
 			}
@@ -1980,6 +2251,7 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 		st := pngOpts.Encoder.acquire(level, iw)
 		defer pngOpts.Encoder.release(st)
 		st.ensureWorkBuffers(rowLen, level, true)
+		st.fw.setRowStride(rowLen + 1)
 		srcRowBytes := width * 4
 		raw := st.raw[:rowLen]
 		prev := st.prev[:rowLen]
@@ -2017,14 +2289,9 @@ func encodePNGSurfaceBands(ctx context.Context, w io.Writer, bands []*Surface, b
 				if hasPrev {
 					pSlice = prev
 				}
-				var filtered []byte
-				if level >= 5 {
-					filtered = filterPNGRowBest(raw, pSlice, bpp, colorType, bitDepth, &st.cand)
-				} else {
-					filtered = filterPNGRowFast(raw, pSlice, &st.cand, bpp, colorType, bitDepth, level)
-				}
-				adler = pngAdler32Update(adler, filtered)
-				if err := st.fw.writeRow(filtered); err != nil {
+				var err error
+				adler, err = filterAndWritePNGRow(st.fw, adler, raw, pSlice, &st.cand, bpp, colorType, bitDepth, level)
+				if err != nil {
 					return err
 				}
 				raw, prev = prev, raw
@@ -2440,7 +2707,7 @@ func normalizePacked1BitRow(dst, src []byte, inverted bool, tailMask byte) {
 	dst[n-1] &= tailMask
 }
 
-// packPNGRowAlpha 将含Alpha的RGBA或NRGBA扫描行打包为非预乘RGBA行，预乘像素通过256项倒数表无除法精确反预乘
+// packPNGRowAlpha 将含Alpha的RGBA或NRGBA扫描行打包为非预乘RGBA行，8像素全不透明/全透明走64-bit SWAR快路径，半透明像素无除法精确反预乘
 // 入参: dst 输出扫描行, src 源4字节像素行, premul 源像素是否预乘
 func packPNGRowAlpha(dst, src []byte, premul bool) {
 	if !premul {
@@ -2448,13 +2715,62 @@ func packPNGRowAlpha(dst, src []byte, premul bool) {
 		return
 	}
 	n := len(src)
-	for si := 0; si < n; si += 4 {
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	_ = src[n-1]
+	const alphaMask64 = uint64(0xFF000000FF000000)
+	si := 0
+	for ; si+32 <= n; si += 32 {
+		w0 := binary.LittleEndian.Uint64(src[si:])
+		w1 := binary.LittleEndian.Uint64(src[si+8:])
+		w2 := binary.LittleEndian.Uint64(src[si+16:])
+		w3 := binary.LittleEndian.Uint64(src[si+24:])
+		if (w0&w1&w2&w3)&alphaMask64 == alphaMask64 {
+			binary.LittleEndian.PutUint64(dst[si:], w0)
+			binary.LittleEndian.PutUint64(dst[si+8:], w1)
+			binary.LittleEndian.PutUint64(dst[si+16:], w2)
+			binary.LittleEndian.PutUint64(dst[si+24:], w3)
+			continue
+		}
+		if (w0|w1|w2|w3)&alphaMask64 == 0 {
+			binary.LittleEndian.PutUint64(dst[si:], 0)
+			binary.LittleEndian.PutUint64(dst[si+8:], 0)
+			binary.LittleEndian.PutUint64(dst[si+16:], 0)
+			binary.LittleEndian.PutUint64(dst[si+24:], 0)
+			continue
+		}
+		end := si + 32
+		for j := si; j < end; j += 4 {
+			a := src[j+3]
+			if a == 255 {
+				binary.LittleEndian.PutUint32(dst[j:], binary.LittleEndian.Uint32(src[j:]))
+			} else if a == 0 {
+				binary.LittleEndian.PutUint32(dst[j:], 0)
+			} else {
+				rec := unpremulRecip[a]
+				r, g, b := src[j], src[j+1], src[j+2]
+				if r > a {
+					r = a
+				}
+				if g > a {
+					g = a
+				}
+				if b > a {
+					b = a
+				}
+				dst[j] = uint8((uint32(r) * rec) >> 24)
+				dst[j+1] = uint8((uint32(g) * rec) >> 24)
+				dst[j+2] = uint8((uint32(b) * rec) >> 24)
+				dst[j+3] = a
+			}
+		}
+	}
+	for ; si < n; si += 4 {
 		a := src[si+3]
 		if a == 255 {
-			dst[si] = src[si]
-			dst[si+1] = src[si+1]
-			dst[si+2] = src[si+2]
-			dst[si+3] = 255
+			binary.LittleEndian.PutUint32(dst[si:], binary.LittleEndian.Uint32(src[si:]))
 		} else if a == 0 {
 			binary.LittleEndian.PutUint32(dst[si:], 0)
 		} else {
@@ -2778,11 +3094,15 @@ func (e *PNGEncoder) acquire(level int, dst io.Writer) *pngStripeState {
 	return st
 }
 
-// release 归还条带工作状态，超过512KB的大缓冲立即截断释放以严控常驻RSS
+// release 归还条带工作状态，始终将FlateWriter退回全局池消除双重强引用并截断超过512KB的大缓冲以严控常驻RSS
 // 入参: st 条带状态
 func (e *PNGEncoder) release(st *pngStripeState) {
 	if st == nil {
 		return
+	}
+	if st.fw != nil {
+		releasePNGFlateWriter(st.fw)
+		st.fw = nil
 	}
 	if st.buf.Cap() > pngEncoderMaxBufCap {
 		st.buf = bytes.Buffer{}
@@ -2806,9 +3126,6 @@ func (e *PNGEncoder) release(st *pngStripeState) {
 		}
 	}
 	if e != nil {
-		if st.fw != nil {
-			st.fw.reset(io.Discard)
-		}
 		e.mu.Lock()
 		if len(e.slots) < pngEncoderMaxSlots {
 			e.slots = append(e.slots, st)
@@ -2816,10 +3133,6 @@ func (e *PNGEncoder) release(st *pngStripeState) {
 			return
 		}
 		e.mu.Unlock()
-	}
-	if st.fw != nil {
-		releasePNGFlateWriter(st.fw)
-		st.fw = nil
 	}
 	pngStripePool.Put(st)
 }
@@ -2896,7 +3209,7 @@ func (iw *pngIDATWriter) flush() error {
 	return err
 }
 
-// emitPackedRow 对单行已打包像素按压缩档位执行SIMD快速滤波或全5路早停精准滤波、Adler-32更新并零拷贝直接写入压缩窗口
+// emitPackedRow 对单行已打包像素优先直写压缩窗口执行SIMD滤波与Adler-32更新
 // 入参: raw 当前打包行, prev 上一打包行
 // 返回: error 写入错误
 func (e *PNGStreamEncoder) emitPackedRow(raw, prev []byte) error {
@@ -2905,14 +3218,9 @@ func (e *PNGStreamEncoder) emitPackedRow(raw, prev []byte) error {
 	if e.hasPrev {
 		pSlice = prev
 	}
-	var filtered []byte
-	if e.level >= 5 {
-		filtered = filterPNGRowBest(raw, pSlice, e.bpp, e.colorType, e.bitDepth, &st.cand)
-	} else {
-		filtered = filterPNGRowFast(raw, pSlice, &st.cand, e.bpp, e.colorType, e.bitDepth, e.level)
-	}
-	e.adler = pngAdler32Update(e.adler, filtered)
-	if err := st.fw.writeRow(filtered); err != nil {
+	adler, err := filterAndWritePNGRow(st.fw, e.adler, raw, pSlice, &st.cand, e.bpp, e.colorType, e.bitDepth, e.level)
+	e.adler = adler
+	if err != nil {
 		e.err = err
 		return err
 	}

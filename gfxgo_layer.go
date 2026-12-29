@@ -184,14 +184,16 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 				}
 				return surf, ownBuf, memBytes, nil
 			}
-			rec := NewRecorder()
+			rec := acquireRecorder()
 			rec.PushClip(rectPath(mask.Bounds), FillNonZero)
 			if mask.Backdrop.A > 0 {
 				rec.Fill(rectPath(mask.Bounds), FillNonZero, Solid(mask.Backdrop))
 			}
 			rec.DrawScene(mask.Scene, Identity(), 1)
 			rec.PopClip()
-			if err := Render(b.ctx, rec.Finish(), surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+			subScene := rec.Finish()
+			releaseRecorder(rec)
+			if err := Render(b.ctx, subScene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
 				releaseTileOffscreen(ws, surf, ownBuf)
 				b.releaseMemory(memBytes)
 				return nil, nil, 0, err
@@ -218,9 +220,11 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 			}
 		} else {
 			m := Translate(-float64(maskRect.Min.X), -float64(maskRect.Min.Y)).Mul(totalMat)
-			rec := NewRecorder()
+			rec := acquireRecorder()
 			rec.Fill(rectPath(mask.Bounds), FillNonZero, Solid(mask.Backdrop))
-			if err := Render(b.ctx, rec.Finish(), surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+			subScene := rec.Finish()
+			releaseRecorder(rec)
+			if err := Render(b.ctx, subScene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
 				releaseTileOffscreen(ws, surf, ownBuf)
 				b.releaseMemory(memBytes)
 				return nil, nil, 0, err
@@ -640,30 +644,55 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 				}
 				return
 			}
+			count := clipRect.Dx()
+			if count <= 0 {
+				return
+			}
+			srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
+			dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
+			mXOff := clipRect.Min.X - tileRect.Min.X
 			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
-				sy := y - srcOrigin.Y
-				dy := y - dstOrigin.Y
-				sRow := src.Data[sy*src.Stride:]
-				dRow := dst.Data[dy*dst.Stride:]
-				mRow := (y - tileRect.Min.Y) * tw
-				for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
-					so := (x - srcOrigin.X) * 4
-					s := binary.LittleEndian.Uint32(sRow[so:])
-					if s>>24 == 0 {
+				sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
+				dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
+				mSlice := clipMask[(y-tileRect.Min.Y)*tw+mXOff : (y-tileRect.Min.Y)*tw+mXOff+count]
+				i := 0
+				for i < count {
+					if i+8 <= count {
+						mv := binary.LittleEndian.Uint64(mSlice[i:])
+						if mv == 0 {
+							i += 8
+							continue
+						}
+						if mv == ^uint64(0) {
+							runStart := i
+							i += 8
+							for i+8 <= count && binary.LittleEndian.Uint64(mSlice[i:]) == ^uint64(0) {
+								i += 8
+							}
+							simdBlendPremulRow(dPix[runStart*4:], sPix[runStart*4:], i-runStart, opByte)
+							continue
+						}
+					}
+					cov := uint32(mSlice[i])
+					if cov == 0 {
+						i++
 						continue
 					}
-					cov := uint32(clipMask[mRow+(x-tileRect.Min.X)])
-					if cov == 0 {
+					s := binary.LittleEndian.Uint32(sPix[i*4:])
+					if s>>24 == 0 {
+						i++
 						continue
 					}
 					scale := opByte
 					if cov < 255 {
 						scale = div255(scale * cov)
 						if scale == 0 {
+							i++
 							continue
 						}
 					}
-					blendPackedPremulRGBA8(dRow[(x-dstOrigin.X)*4:], s, scale)
+					blendPackedPremulRGBA8(dPix[i*4:], s, scale)
+					i++
 				}
 			}
 			return
@@ -691,56 +720,90 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 		hasSoft := softMask != nil && maskSpec != nil && softMask.Format == PixelRGBA8Premul
 		if softMask == nil || maskSpec == nil || hasSoft {
 			skipZero := blendPreservesZeroSrc(mode)
+			count := clipRect.Dx()
+			if count <= 0 {
+				return
+			}
+			srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
+			dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
+			mXOff := clipRect.Min.X - tileRect.Min.X
+			smXOff := (clipRect.Min.X - maskOrigin.X) * 4
 			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
-				sRow := src.Data[(y-srcOrigin.Y)*src.Stride:]
-				dRow := dst.Data[(y-dstOrigin.Y)*dst.Stride:]
-				var smRow []byte
+				sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
+				dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
+				var smPix []byte
 				if hasSoft {
-					smRow = softMask.Data[(y-maskOrigin.Y)*softMask.Stride:]
+					smPix = softMask.Data[(y-maskOrigin.Y)*softMask.Stride+smXOff:]
 				}
-				mRow := (y - tileRect.Min.Y) * tw
-				for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+				var mSlice []byte
+				if clipMask != nil {
+					mSlice = clipMask[(y-tileRect.Min.Y)*tw+mXOff : (y-tileRect.Min.Y)*tw+mXOff+count]
+				}
+				i := 0
+				for i < count {
 					cov := uint32(255)
-					if clipMask != nil {
-						cov = uint32(clipMask[mRow+(x-tileRect.Min.X)])
+					if mSlice != nil {
+						if i+8 <= count {
+							mv := binary.LittleEndian.Uint64(mSlice[i:])
+							if mv == 0 {
+								i += 8
+								continue
+							}
+							if !hasSoft && mv == ^uint64(0) {
+								runStart := i
+								i += 8
+								for i+8 <= count && binary.LittleEndian.Uint64(mSlice[i:]) == ^uint64(0) {
+									i += 8
+								}
+								blendRowRGBA8Mode(dPix[runStart*4:], sPix[runStart*4:], i-runStart, opByte, mode)
+								continue
+							}
+						}
+						cov = uint32(mSlice[i])
 						if cov == 0 {
+							i++
 							continue
 						}
 					}
-					so := (x - srcOrigin.X) * 4
-					sa := sRow[so+3]
+					so := i * 4
+					sa := sPix[so+3]
 					if skipZero && sa == 0 {
+						i++
 						continue
 					}
 					scale := opByte
 					if hasSoft {
-						mv := sampleSoftMaskRGBA8(smRow, (x-maskOrigin.X)*4, maskSpec.Mode, maskLUT)
+						mv := sampleSoftMaskRGBA8(smPix, so, maskSpec.Mode, maskLUT)
 						if mv < 255 {
 							scale = div255(scale * mv)
 						}
 					}
 					if !skipZero {
 						if scale == 0 {
-							blendPixelRGBA8(dRow[(x-dstOrigin.X)*4:], 0, 0, 0, 0, uint8(cov), mode)
+							blendPixelRGBA8(dPix[so:], 0, 0, 0, 0, uint8(cov), mode)
+							i++
 							continue
 						}
-						sr, sg, sb, psa := sRow[so], sRow[so+1], sRow[so+2], sa
+						sr, sg, sb, psa := sPix[so], sPix[so+1], sPix[so+2], sa
 						if scale < 255 {
 							sr = uint8(div255(uint32(sr) * scale))
 							sg = uint8(div255(uint32(sg) * scale))
 							sb = uint8(div255(uint32(sb) * scale))
 							psa = uint8(div255(uint32(psa) * scale))
 						}
-						blendPixelRGBA8(dRow[(x-dstOrigin.X)*4:], sr, sg, sb, psa, uint8(cov), mode)
+						blendPixelRGBA8(dPix[so:], sr, sg, sb, psa, uint8(cov), mode)
+						i++
 						continue
 					}
 					if cov < 255 {
 						scale = div255(scale * cov)
 					}
 					if scale == 0 {
+						i++
 						continue
 					}
-					blendPixelRGBA8(dRow[(x-dstOrigin.X)*4:], sRow[so], sRow[so+1], sRow[so+2], sa, uint8(scale), mode)
+					blendPixelRGBA8(dPix[so:], sPix[so], sPix[so+1], sPix[so+2], sa, uint8(scale), mode)
+					i++
 				}
 			}
 			return
