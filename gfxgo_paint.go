@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -172,6 +172,7 @@ type meshSpanCursor struct {
 	bvh    *meshBVH
 	dx, dy float64
 	tri    *meshTriAccel
+	triIdx int
 	u, v   float64
 	du, dv float64
 	active bool
@@ -685,13 +686,10 @@ func buildMeshBVHBudget(b *budget, m *MeshSpec, tol float64) (*meshBVH, error) {
 		bvh.nodes = make([]meshBVHNode, 0, nodeCap)
 		bvh.buildNode(0, len(bvh.tris))
 	}
-	if b != nil {
-		if err := b.checkContext(); err != nil {
-			bvh.release()
-			return nil, err
-		}
+	if err := bvh.markUnoccluded(b); err != nil {
+		bvh.release()
+		return nil, err
 	}
-	bvh.markUnoccluded()
 	return bvh, nil
 }
 
@@ -1042,6 +1040,20 @@ func bilerpPatchColor(cols [2][2]Color, u, v float64) Color {
 	})
 }
 
+// packPremulColorRGBA8 将预乘浮点Color直接量化打包为小端RGBA8像素，免除反预乘与重预乘往返
+// 入参: pm 预乘浮点颜色
+// 返回: uint32 小端打包预乘RGBA8像素
+func packPremulColorRGBA8(pm Color) uint32 {
+	if pm.A <= 1e-7 {
+		return 0
+	}
+	r := uint32(clampByte32(pm.R * 255))
+	g := uint32(clampByte32(pm.G * 255))
+	b := uint32(clampByte32(pm.B * 255))
+	a := uint32(clampByte32(pm.A * 255))
+	return r | g<<8 | b<<16 | a<<24
+}
+
 // release 归还网格BVH记账的临时预算内存
 func (m *meshBVH) release() {
 	if m == nil {
@@ -1130,22 +1142,30 @@ func (m *meshBVH) appendTriangle(a, b, c MeshVertex) {
 	})
 }
 
-// markUnoccluded 标记严格不被任何更晚绘制三角形内部重叠的三角形，供扫描线沿X增量步进免查BVH
-func (b *meshBVH) markUnoccluded() {
+// markUnoccluded 借助meshBVH剪枝标记全部严格不被更晚三角形内部重叠的三角形，供扫描线沿X增量步进免查BVH
+// 入参: b 可选预算跟踪器用于响应取消
+// 返回: error 取消错误
+func (b *meshBVH) markUnoccluded(bd *budget) error {
 	n := len(b.tris)
 	if n == 0 {
-		return
+		return nil
 	}
 	b.tris[n-1].unoccluded = true
-	if n == 1 || n > 4096 {
-		return
+	if n == 1 {
+		return nil
 	}
 	for i := range n - 1 {
+		if bd != nil && i&63 == 0 {
+			if err := bd.checkContext(); err != nil {
+				return err
+			}
+		}
 		ti := &b.tris[i]
 		if !b.hasLaterOverlap(i, ti) {
 			ti.unoccluded = true
 		}
 	}
+	return nil
 }
 
 // hasLaterOverlap 检查是否存在绘制序号大于idx且与目标三角形有严格内部重叠的三角形
@@ -1322,6 +1342,227 @@ func (b *meshBVH) sampleNodeWithTri(index, first, end int, x, y float64) (*meshT
 		return tri, u, v, col, true
 	}
 	return b.sampleNodeWithTri(index+1, first, mid, x, y)
+}
+
+// sampleWithTriPremul 采样局部坐标预乘颜色并返回命中的三角形索引、指针与重心坐标，采用无递归显式栈BVH遍历免除调用开销
+// 入参: x 横坐标, y 纵坐标
+// 返回: int 命中三角形索引(-1表示背景或未命中), *meshTriAccel 命中三角形, float64 重心u, float64 重心v, Color 预乘颜色, bool 是否命中
+func (b *meshBVH) sampleWithTriPremul(x, y float64) (int, *meshTriAccel, float64, float64, Color, bool) {
+	if b == nil {
+		return -1, nil, 0, 0, Transparent, false
+	}
+	n := len(b.tris)
+	if len(b.nodes) > 0 {
+		type stackItem struct {
+			index int
+			first int
+			end   int
+		}
+		var stack [64]stackItem
+		sp := 1
+		stack[0] = stackItem{index: 0, first: 0, end: n}
+		for sp > 0 {
+			sp--
+			it := stack[sp]
+			node := b.nodes[it.index]
+			if x < node.minX || x > node.maxX || y < node.minY || y > node.maxY {
+				continue
+			}
+			if it.end-it.first <= 8 {
+				for i := it.end - 1; i >= it.first; i-- {
+					if u, v, pm, ok := b.tris[i].sampleBaryPremul(x, y); ok {
+						return i, &b.tris[i], u, v, pm, true
+					}
+				}
+				continue
+			}
+			mid := it.first + (it.end-it.first)/2
+			stack[sp] = stackItem{index: it.index + 1, first: it.first, end: mid}
+			sp++
+			stack[sp] = stackItem{index: node.right, first: mid, end: it.end}
+			sp++
+		}
+	} else {
+		for i := n - 1; i >= 0; i-- {
+			if u, v, pm, ok := b.tris[i].sampleBaryPremul(x, y); ok {
+				return i, &b.tris[i], u, v, pm, true
+			}
+		}
+	}
+	if b.bg != nil {
+		return -1, nil, 0, 0, b.bg.Premul(), true
+	}
+	return -1, nil, 0, 0, Transparent, false
+}
+
+// stepPremulRGBA8 沿扫描线推进一像素并直接输出打包预乘RGBA8像素，离开当前三角形时优先探测相邻未遮挡三角形免查BVH
+// 入参: x 当前局部X, y 当前局部Y
+// 返回: uint32 打包预乘RGBA8像素, bool 是否命中
+func (c *meshSpanCursor) stepPremulRGBA8(x, y float64) (uint32, bool) {
+	if c.active {
+		u := c.u + c.du
+		v := c.v + c.dv
+		if u > 1e-6 && v > 1e-6 && u+v < 1-1e-6 {
+			c.u = u
+			c.v = v
+			t := c.tri
+			fu, fv := float32(u), float32(v)
+			if t.opaque {
+				r := uint32(clampByte32((t.cc.R + t.dCa.R*fu + t.dCb.R*fv) * 255))
+				g := uint32(clampByte32((t.cc.G + t.dCa.G*fu + t.dCb.G*fv) * 255))
+				b := uint32(clampByte32((t.cc.B + t.dCa.B*fu + t.dCb.B*fv) * 255))
+				return r | g<<8 | b<<16 | 0xFF000000, true
+			}
+			pm := Color{
+				R: t.cc.R + t.dCa.R*fu + t.dCb.R*fv,
+				G: t.cc.G + t.dCa.G*fu + t.dCb.G*fv,
+				B: t.cc.B + t.dCa.B*fu + t.dCb.B*fv,
+				A: t.cc.A + t.dCa.A*fu + t.dCb.A*fv,
+			}
+			return packPremulColorRGBA8(pm), true
+		}
+		c.active = false
+	}
+	if c.tri != nil {
+		tris := c.bvh.tris
+		n := len(tris)
+		for _, off := range [3]int{1, 2, -1} {
+			ni := c.triIdx + off
+			if ni >= 0 && ni < n && tris[ni].unoccluded {
+				nt := &tris[ni]
+				if u, v, pm, ok := nt.sampleBaryPremul(x, y); ok && u > 1e-6 && v > 1e-6 && u+v < 1-1e-6 {
+					c.tri = nt
+					c.triIdx = ni
+					c.u = u
+					c.v = v
+					c.du = nt.uX*c.dx + nt.uY*c.dy
+					c.dv = nt.vX*c.dx + nt.vY*c.dy
+					c.active = true
+					return packPremulColorRGBA8(pm), true
+				}
+			}
+		}
+	}
+	idx, tri, u, v, pm, ok := c.bvh.sampleWithTriPremul(x, y)
+	if ok && tri != nil && tri.unoccluded {
+		c.tri = tri
+		c.triIdx = idx
+		c.u = u
+		c.v = v
+		c.du = tri.uX*c.dx + tri.uY*c.dy
+		c.dv = tri.vX*c.dx + tri.vY*c.dy
+		c.active = true
+	}
+	if !ok {
+		return 0, false
+	}
+	return packPremulColorRGBA8(pm), true
+}
+
+// activeLinearRun 计算当前未遮挡三角形沿X连续内部像素长度并输出255缩放线性差分起点与步长，供SIMD批量写出
+// 入参: maxCount 剩余最大像素数
+// 返回: int 连续内部像素数, float32 起点r0, float32 起点g0, float32 起点b0, float32 起点a0, float32 步长dr, float32 步长dg, float32 步长db, float32 步长da, bool 是否全不透明
+func (c *meshSpanCursor) activeLinearRun(maxCount int) (int, float32, float32, float32, float32, float32, float32, float32, float32, bool) {
+	if !c.active || maxCount <= 0 {
+		return 0, 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	du, dv := c.du, c.dv
+	u1, v1 := c.u+du, c.v+dv
+	if !(u1 > 1e-6 && v1 > 1e-6 && u1+v1 < 1-1e-6) {
+		c.active = false
+		return 0, 0, 0, 0, 0, 0, 0, 0, 0, false
+	}
+	maxK := maxCount - 1
+	if du < -1e-15 {
+		if k := int((u1 - 1e-6) / (-du)); k < maxK {
+			maxK = k
+		}
+	}
+	if dv < -1e-15 {
+		if k := int((v1 - 1e-6) / (-dv)); k < maxK {
+			maxK = k
+		}
+	}
+	if duv := du + dv; duv > 1e-15 {
+		if k := int((1 - 1e-6 - (u1 + v1)) / duv); k < maxK {
+			maxK = k
+		}
+	}
+	if maxK < 0 {
+		maxK = 0
+	}
+	for maxK > 0 {
+		ue := u1 + float64(maxK)*du
+		ve := v1 + float64(maxK)*dv
+		if ue > 1e-6 && ve > 1e-6 && ue+ve < 1-1e-6 {
+			break
+		}
+		maxK--
+	}
+	run := maxK + 1
+	t := c.tri
+	fu, fv := float32(u1), float32(v1)
+	fdu, fdv := float32(du), float32(dv)
+	r0 := (t.cc.R + t.dCa.R*fu + t.dCb.R*fv) * 255
+	g0 := (t.cc.G + t.dCa.G*fu + t.dCb.G*fv) * 255
+	b0 := (t.cc.B + t.dCa.B*fu + t.dCb.B*fv) * 255
+	dr := (t.dCa.R*fdu + t.dCb.R*fdv) * 255
+	dg := (t.dCa.G*fdu + t.dCb.G*fdv) * 255
+	db := (t.dCa.B*fdu + t.dCb.B*fdv) * 255
+	var a0, da float32
+	if t.opaque {
+		a0 = 255
+	} else {
+		a0 = (t.cc.A + t.dCa.A*fu + t.dCb.A*fv) * 255
+		da = (t.dCa.A*fdu + t.dCb.A*fdv) * 255
+	}
+	c.u = u1 + float64(maxK)*du
+	c.v = v1 + float64(maxK)*dv
+	return run, r0, g0, b0, a0, dr, dg, db, da, t.opaque
+}
+
+// sampleBaryPremul 计算单个三角形的重心坐标(u,v)与预乘空间插值颜色，免除反预乘除法
+// 入参: x 横坐标, y 纵坐标
+// 返回: float64 重心u, float64 重心v, Color 预乘颜色, bool 是否位于三角形内
+func (t *meshTriAccel) sampleBaryPremul(x, y float64) (float64, float64, Color, bool) {
+	if x < t.padMinX || x > t.padMaxX || y < t.padMinY || y > t.padMaxY {
+		return 0, 0, Transparent, false
+	}
+	dx, dy := x-t.cx, y-t.cy
+	u := t.uX*dx + t.uY*dy
+	if u < -1e-6 {
+		return 0, 0, Transparent, false
+	}
+	v := t.vX*dx + t.vY*dy
+	if v < -1e-6 {
+		return 0, 0, Transparent, false
+	}
+	w := 1 - u - v
+	if w < -1e-6 {
+		return 0, 0, Transparent, false
+	}
+	if u >= 0 && v >= 0 && w >= 0 {
+		fu, fv := float32(u), float32(v)
+		return u, v, Color{
+			R: t.cc.R + t.dCa.R*fu + t.dCb.R*fv,
+			G: t.cc.G + t.dCa.G*fu + t.dCb.G*fv,
+			B: t.cc.B + t.dCa.B*fu + t.dCb.B*fv,
+			A: t.cc.A + t.dCa.A*fu + t.dCb.A*fv,
+		}, true
+	}
+	fu, fv, fw := float32(max(u, 0)), float32(max(v, 0)), float32(max(w, 0))
+	sum := fu + fv + fw
+	if sum <= 0 {
+		return 0, 0, Transparent, false
+	}
+	inv := 1 / sum
+	fu, fv, fw = fu*inv, fv*inv, fw*inv
+	return u, v, Color{
+		R: t.ca.R*fu + t.cb.R*fv + t.cc.R*fw,
+		G: t.ca.G*fu + t.cb.G*fv + t.cc.G*fw,
+		B: t.ca.B*fu + t.cb.B*fv + t.cc.B*fw,
+		A: t.ca.A*fu + t.cb.A*fv + t.cc.A*fw,
+	}, true
 }
 
 // step 推进一像素并在未遮挡三角形内部以纯加法线性增量求值颜色，离开内部时平滑回退至BVH查询

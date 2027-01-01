@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/binary"
 	"image"
+	"image/color"
 	"math"
 	"math/bits"
 	"runtime"
@@ -543,7 +544,67 @@ func scaleSurfaceInternal(ctx context.Context, src *Surface, dstW, dstH int, fil
 	return dst, nil
 }
 
-// ResizeImageContext 将任意标准库image.Image高精度零相位偏移缩放为*image.RGBA并响应Context取消
+// extractImageRowRGBA8 按行将常见标准库image.Image直接解包或预乘写入目标RGBA8行缓冲，消除整帧中间拷贝
+// 入参: src 源图像, bounds 源图像边界, sy 相对行索引[0..H-1], dst 目标RGBA8行缓冲(长度>=W*4)
+func extractImageRowRGBA8(src image.Image, bounds image.Rectangle, sy int, dst []byte) {
+	w := bounds.Dx()
+	y := bounds.Min.Y + sy
+	switch img := src.(type) {
+	case *image.RGBA:
+		off := img.PixOffset(bounds.Min.X, y)
+		copy(dst[:w*4], img.Pix[off:off+w*4])
+	case *image.NRGBA:
+		off := img.PixOffset(bounds.Min.X, y)
+		simdPremulNRGBA8Row(dst[:w*4], img.Pix[off:off+w*4], w)
+	case *image.Gray:
+		off := img.PixOffset(bounds.Min.X, y)
+		simdUnpackGray8ToRGBA8(dst[:w*4], img.Pix[off:off+w], w)
+	case *image.YCbCr:
+		yOff := img.YOffset(bounds.Min.X, y)
+		cOff := img.COffset(bounds.Min.X, y)
+		yRow := img.Y[yOff : yOff+w]
+		switch img.SubsampleRatio {
+		case image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio440:
+			simdYCbCr444RowToRGBA(dst[:w*4], yRow, img.Cb[cOff:cOff+w], img.Cr[cOff:cOff+w], w)
+		case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+			if bounds.Min.X&1 == 0 {
+				pairs := w >> 1
+				if pairs > 0 {
+					simdYCbCr42xRowToRGBA(dst[:pairs*8], yRow[:pairs*2], img.Cb[cOff:cOff+pairs], img.Cr[cOff:cOff+pairs], pairs)
+				}
+				if w&1 != 0 {
+					x := w - 1
+					r, g, b := color.YCbCrToRGB(yRow[x], img.Cb[cOff+pairs], img.Cr[cOff+pairs])
+					o := x * 4
+					dst[o], dst[o+1], dst[o+2], dst[o+3] = r, g, b, 255
+				}
+				return
+			}
+			for x := range w {
+				ci := img.COffset(bounds.Min.X+x, y)
+				r, g, b := color.YCbCrToRGB(yRow[x], img.Cb[ci], img.Cr[ci])
+				o := x * 4
+				dst[o], dst[o+1], dst[o+2], dst[o+3] = r, g, b, 255
+			}
+		default:
+			for x := range w {
+				ci := img.COffset(bounds.Min.X+x, y)
+				r, g, b := color.YCbCrToRGB(yRow[x], img.Cb[ci], img.Cr[ci])
+				o := x * 4
+				dst[o], dst[o+1], dst[o+2], dst[o+3] = r, g, b, 255
+			}
+		}
+	default:
+		minX := bounds.Min.X
+		for x := range w {
+			r, g, b, a := src.At(minX+x, y).RGBA()
+			o := x * 4
+			dst[o], dst[o+1], dst[o+2], dst[o+3] = uint8(r>>8), uint8(g>>8), uint8(b>>8), uint8(a>>8)
+		}
+	}
+}
+
+// ResizeImageContext 将任意标准库image.Image高精度零相位偏移缩放为*image.RGBA并响应Context取消（行直写零整帧源图拷贝）
 // 入参: ctx 取消Context, src 源图像, dstW 目标宽度, dstH 目标高度, filter 重采样模式
 // 返回: *image.RGBA 缩放结果图像, error 参数或取消错误
 func ResizeImageContext(ctx context.Context, src image.Image, dstW, dstH int, filter FilterMode) (*image.RGBA, error) {
@@ -555,6 +616,168 @@ func ResizeImageContext(ctx context.Context, src image.Image, dstW, dstH int, fi
 	}
 	if src == nil || dstW <= 0 || dstH <= 0 {
 		return nil, ErrInvalid
+	}
+	bounds := src.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return nil, ErrInvalid
+	}
+	if rgba, ok := src.(*image.RGBA); ok {
+		off := rgba.PixOffset(bounds.Min.X, bounds.Min.Y)
+		need := (srcH-1)*rgba.Stride + srcW*4
+		if off >= 0 && rgba.Stride >= srcW*4 && off+need <= len(rgba.Pix) {
+			view := &Surface{
+				Width:  srcW,
+				Height: srcH,
+				Stride: rgba.Stride,
+				Format: PixelRGBA8Premul,
+				Space:  SRGB(),
+				Data:   rgba.Pix[off : off+need],
+			}
+			scaled, err := ScaleSurfaceContext(ctx, view, dstW, dstH, filter)
+			if err != nil {
+				return nil, err
+			}
+			return &image.RGBA{
+				Pix:    scaled.Data,
+				Stride: scaled.Stride,
+				Rect:   image.Rect(0, 0, dstW, dstH),
+			}, nil
+		}
+	}
+	if srcW == dstW && srcH == dstH {
+		out := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+		for y := range dstH {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			extractImageRowRGBA8(src, bounds, y, out.Pix[y*out.Stride:])
+		}
+		return out, nil
+	}
+	scaleU := float64(srcW) / float64(dstW)
+	scaleV := float64(srcH) / float64(dstH)
+	needMipmap := filter == FilterAuto && int64(srcW)*int64(srcH) >= 65536 && (scaleU >= 2.0 || scaleV >= 2.0)
+	if !needMipmap {
+		boxU := filter == FilterAuto && scaleU > 1.0+1e-6
+		boxV := filter == FilterAuto && scaleV > 1.0+1e-6
+		baseFilter := filter
+		if baseFilter == FilterAuto {
+			baseFilter = FilterBilinear
+		}
+		planSc := imageTileScratchPool.Get().(*imageTileScratch)
+		defer releaseImageTileScratch(planSc)
+		xPlan := &planSc.xPlan
+		yPlan := &planSc.yPlan
+		buildAxisPlanInto(xPlan, 0, dstW, 0, float64(dstW), srcW, 1, 0, baseFilter, boxU, scaleU)
+		buildAxisPlanInto(yPlan, 0, dstH, 0, float64(dstH), srcH, 1, 0, baseFilter, boxV, scaleV)
+		if xPlan.nonNegative && yPlan.nonNegative {
+			out := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+			srcOpaque := false
+			switch src.(type) {
+			case *image.Gray, *image.YCbCr:
+				srcOpaque = true
+			}
+			workers := min(runtime.GOMAXPROCS(0), max(1, dstH/32))
+			runStripe := func(y0, y1 int) error {
+				subY, ok := sliceAxisPlan(yPlan, y0, y1)
+				if !ok {
+					return nil
+				}
+				sc := imageTileScratchPool.Get().(*imageTileScratch)
+				defer releaseImageTileScratch(sc)
+				spanY := subY.maxSrc - subY.minSrc + 1
+				slots := nextPow2(min(spanY, subY.maxSrcSpan()))
+				slotMask := slots - 1
+				need := slots * dstW
+				if cap(sc.horizU16) < need {
+					sc.horizU16 = make([][4]uint16, need)
+				}
+				horiz := sc.horizU16[:need]
+				slotTag := sc.prepareRingSlots(slots)
+				rowBuf := make([]byte, srcW*4)
+				var tapRowsBuf [64][][4]uint16
+				var tapWBuf [64]uint32
+				var dynRows [][][4]uint16
+				var dynW []uint32
+				for yi, y := range subY.dst {
+					if yi&31 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					yOff := subY.tapOff[yi]
+					nTaps := subY.tapLen[yi]
+					yEnd := yOff + nTaps
+					for ti := yOff; ti < yEnd; ti++ {
+						sy := subY.taps[ti].idx
+						slot := (sy - subY.minSrc) & slotMask
+						if slotTag[slot] != sy {
+							extractImageRowRGBA8(src, bounds, sy, rowBuf)
+							resampleRowRGBA8FixedU16(rowBuf, xPlan, horiz[slot*dstW:(slot+1)*dstW])
+							slotTag[slot] = sy
+						}
+					}
+					var tRows [][][4]uint16
+					var tW []uint32
+					if nTaps <= len(tapRowsBuf) {
+						tRows = tapRowsBuf[:nTaps]
+						tW = tapWBuf[:nTaps]
+					} else {
+						if cap(dynRows) < nTaps {
+							dynRows = make([][][4]uint16, nTaps)
+							dynW = make([]uint32, nTaps)
+						}
+						tRows = dynRows[:nTaps]
+						tW = dynW[:nTaps]
+					}
+					for k := range nTaps {
+						tap := subY.taps[yOff+k]
+						slot := (tap.idx - subY.minSrc) & slotMask
+						tRows[k] = horiz[slot*dstW : (slot+1)*dstW]
+						tW[k] = uint32(tap.wi)
+					}
+					dRow := out.Pix[y*out.Stride : y*out.Stride+dstW*4]
+					if srcOpaque {
+						writeVertFixedOpaqueRow(dRow, xPlan.dst, 0, true, tRows, tW, nTaps, dstW)
+					} else {
+						writeVertFixedDirectRow(dRow, tRows, tW, nTaps, dstW)
+					}
+				}
+				return nil
+			}
+			if workers <= 1 {
+				if err := runStripe(0, dstH); err != nil {
+					return nil, err
+				}
+				return out, nil
+			}
+			var wg sync.WaitGroup
+			var errMu sync.Mutex
+			var firstErr error
+			wg.Add(workers)
+			for wi := range workers {
+				y0 := wi * dstH / workers
+				y1 := (wi + 1) * dstH / workers
+				go func(startY, endY int) {
+					defer wg.Done()
+					if serr := runStripe(startY, endY); serr != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = serr
+						}
+						errMu.Unlock()
+					}
+				}(y0, y1)
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			return out, nil
+		}
 	}
 	surf, err := SurfaceFromImagePooledContext(ctx, src, SRGB())
 	if err != nil {

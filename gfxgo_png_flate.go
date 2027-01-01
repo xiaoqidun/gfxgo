@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -2662,11 +2662,10 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 	w.miss = miss
 }
 
-// compressChainSeg 执行Level 6..9双层紧凑16位哈希(15-bit 4B主链+14-bit 3B表)、PNG行步距预探测、SIMD匹配扩展与多步Lazy Match高速LZ77压缩
+// compressChainSeg 执行Level 6..9双层紧凑16位哈希(15-bit 4B主链+14-bit 3B表)、PNG行步距预探测、全寄存器汇编与多步Lazy Match高速LZ77压缩
 // 入参: start 起始窗口索引, limitEnd 扫描终止索引, bufEnd 有效缓冲终止索引
 func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 	win := w.win[:bufEnd+8]
-	pos := start
 	limit := min(limitEnd-1, bufEnd-4)
 	winBase := w.winBase
 	minCand := w.minCand
@@ -2690,14 +2689,68 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 		maxChain, lazyChain, goodLen, maxLazy, niceLen, insertLimit = 256, 128, 32, 258, 258, 258
 		highEntropyThresh = ^uint32(0)
 	}
+	seqsBuf := w.seqs[:cap(w.seqs)]
+	litsBuf := w.lits[:cap(w.lits)]
+	st := flateChainScanState{
+		win:               &win[0],
+		head:              &w.head[0],
+		head3:             &w.head3[0],
+		prev:              &w.prev[0],
+		seqs:              &seqsBuf[0],
+		lits:              &litsBuf[0],
+		litFreq:           &w.litFreq[0],
+		distFreq:          &w.distFreq[0],
+		lenSym:            &pngFlateLenSymTable[0],
+		distLo:            &pngFlateDistCodeLo[0],
+		distHi:            &pngFlateDistCodeHi[0],
+		pos:               start,
+		limit:             limit,
+		bufEnd:            bufEnd,
+		minCand:           minCand,
+		nextEmit:          start,
+		nSeq:              len(w.seqs),
+		nLit:              len(w.lits),
+		pendingLit:        w.pendingLit,
+		rowStride:         rowStride,
+		lastDist:          lastDist,
+		winBase:           winBase,
+		miss:              w.miss,
+		maxChain:          uint32(maxChain),
+		lazyChain:         uint32(lazyChain),
+		goodLen:           uint32(goodLen),
+		maxLazy:           uint32(maxLazy),
+		niceLen:           uint32(niceLen),
+		insertLimit:       uint32(insertLimit),
+		highEntropyThresh: highEntropyThresh,
+	}
+	if start <= limit && simdFlateChainScan(&st) {
+		nSeq := st.nSeq
+		nLit := st.nLit
+		pendingLit := st.pendingLit
+		nextEmit := st.nextEmit
+		if nextEmit < limitEnd {
+			seg := win[nextEmit:limitEnd]
+			copy(litsBuf[nLit:], seg)
+			nLit += len(seg)
+			pngFlateAddLitFreq(&w.litFreq, seg)
+			pendingLit += len(seg)
+			nextEmit = limitEnd
+		}
+		w.seqs = seqsBuf[:nSeq]
+		w.lits = litsBuf[:nLit]
+		w.pendingLit = pendingLit
+		w.pos = nextEmit
+		w.lastDist = st.lastDist
+		w.miss = st.miss
+		return
+	}
+	pos := start
 	head := &w.head
 	head3 := w.head3
 	prev := w.prev
 	litFreq := &w.litFreq
 	distFreq := &w.distFreq
-	seqsBuf := w.seqs[:cap(w.seqs)]
 	nSeq := len(w.seqs)
-	litsBuf := w.lits[:cap(w.lits)]
 	nLit := len(w.lits)
 	pendingLit := w.pendingLit
 	nextEmit := start

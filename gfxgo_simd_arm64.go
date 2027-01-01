@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -50,6 +50,21 @@ func flateDecodeHuffFastAsm(st *flateDecodeFastState)
 //
 //go:noescape
 func flateSlideHashNEON(tbl *uint16, n int, shift uint32)
+
+// flateFastScanAsm 使用ARM64全寄存器汇编执行Level 1..3快速LZ77扫描热循环
+//
+//go:noescape
+func flateFastScanAsm(st *flateFastScanState)
+
+// flateBucket4ScanAsm 使用ARM64全寄存器汇编执行Level 4..5 4路紧凑桶LZ77扫描热循环
+//
+//go:noescape
+func flateBucket4ScanAsm(st *flateBucket4ScanState)
+
+// flateChainScanAsm 使用ARM64全寄存器汇编执行Level 6..9主链LZ77扫描热循环
+//
+//go:noescape
+func flateChainScanAsm(st *flateChainScanState)
 
 // pngRowNoneSADNEON 使用NEON内核按16字节步进计算None滤波行带提前剪枝SAD
 //
@@ -196,10 +211,30 @@ func blendNRGBABg16x16NEON(dst, src *byte, stride int, bgRGB uint32, hasBg uint3
 //go:noescape
 func blendRowModeNEON(dst, src *byte, count int, opByte, mode uint32) int
 
-// fillLinearGradSpanOpaqueNEON 使用ARM64 4路展开内核填充不透明线性渐变Span
+// fillLinearGradSpanOpaqueNEON 使用NEON 4路向量内核填充不透明线性渐变Span
 //
 //go:noescape
 func fillLinearGradSpanOpaqueNEON(dst *byte, lut *uint32, tf, dtf int32, count int)
+
+// fillLinearColorSpanRGBA8NEON 使用NEON 4路单精度向量内核按线性差分写出预乘RGBA8颜色Span
+//
+//go:noescape
+func fillLinearColorSpanRGBA8NEON(dst *byte, r0, g0, b0, a0, dr, dg, db, da float32, count int)
+
+// fillLinearGradSpanSpreadNEON 使用NEON 4路定点周期掩码/镜像内核填充Repeat/Reflect线性渐变Span
+//
+//go:noescape
+func fillLinearGradSpanSpreadNEON(dst *byte, lut *uint32, phase, dphase, reflect uint32, count int)
+
+// fillRadialGradSpanSpreadNEON 使用NEON 2路双精度VFSQRT/VFRINTM内核填充同心圆Repeat/Reflect径向渐变Span
+//
+//go:noescape
+func fillRadialGradSpanSpreadNEON(dst *byte, lut *uint32, rx, ry, m0, m3, invPeriod float64, reflect uint32, count int)
+
+// fillSweepGradSpanNEON 使用NEON 2路双精度有理逼近atan2内核填充扫描角渐变Span，遇边界提前返回已完成像素数
+//
+//go:noescape
+func fillSweepGradSpanNEON(dst *byte, lut *uint32, p *sweepGradSpanParams, lx, ly float64, count int) int
 
 // pngUnfilterUpNEON 使用NEON 16B VADD内核执行PNG Up行原地逆滤波
 //
@@ -341,6 +376,11 @@ func extractBilinearAlphaRGBA8NEON(dst, r0, r1 *byte, count int, w00, w10, w01, 
 //go:noescape
 func composeShadowOverRGBA8NEON(dst, src, mask *byte, lut *uint32, count int)
 
+// composeInnerShadowRGBA8NEON 使用NEON 4像素精确div255内核执行内阴影SrcAtop合成
+//
+//go:noescape
+func composeInnerShadowRGBA8NEON(dst, src, blurAlpha *byte, lut *uint32, count int)
+
 // colorMatrixRGBA8RowNEON 使用ARM64双精度内核逐像素执行无损5x4色彩矩阵变换
 //
 //go:noescape
@@ -480,18 +520,28 @@ func simdFlateSlideHash(tbl []uint16, shift uint16) {
 	}
 }
 
-// simdFlateFastScan 在arm64平台返回false回退纯Go优化快速LZ77扫描
+// simdFlateFastScan 在arm64平台调用全寄存器汇编热循环执行Level 1..3快速LZ77扫描
 // 入参: st 扫描状态
-// 返回: bool 恒为false
-func simdFlateFastScan(_ *flateFastScanState) bool {
-	return false
+// 返回: bool 恒为true
+func simdFlateFastScan(st *flateFastScanState) bool {
+	flateFastScanAsm(st)
+	return true
 }
 
-// simdFlateBucket4Scan 在arm64平台返回false回退纯Go 64-bit打包4路桶LZ77扫描
+// simdFlateBucket4Scan 在arm64平台调用全寄存器汇编热循环执行Level 4..5 4路紧凑桶LZ77扫描
 // 入参: st 扫描状态
-// 返回: bool 恒为false
-func simdFlateBucket4Scan(_ *flateBucket4ScanState) bool {
-	return false
+// 返回: bool 恒为true
+func simdFlateBucket4Scan(st *flateBucket4ScanState) bool {
+	flateBucket4ScanAsm(st)
+	return true
+}
+
+// simdFlateChainScan 在arm64平台调用全寄存器汇编热循环执行Level 6..9主链LZ77扫描
+// 入参: st 扫描状态
+// 返回: bool 恒为true
+func simdFlateChainScan(st *flateChainScanState) bool {
+	flateChainScanAsm(st)
+	return true
 }
 
 // simdPNGRowNoneSAD 通过NEON内核计算None滤波行带提前剪枝SAD
@@ -1092,6 +1142,99 @@ func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, 
 	}
 }
 
+// simdFillLinearColorSpanRGBA8 通过NEON 4路单精度向量内核按线性差分步进写出预乘RGBA8颜色Span
+// 入参: dst 目标RGBA8起始切片, r0/g0/b0/a0 255缩放起始预乘通道, dr/dg/db/da 单像素增量, count 像素数
+func simdFillLinearColorSpanRGBA8(dst []byte, r0, g0, b0, a0, dr, dg, db, da float32, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdFillLinearColorSpanRGBA8Generic(dst, r0, g0, b0, a0, dr, dg, db, da, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 3
+	fillLinearColorSpanRGBA8NEON(&dst[0], r0, g0, b0, a0, dr, dg, db, da, vec)
+	if vec < count {
+		fv := float32(vec)
+		simdFillLinearColorSpanRGBA8Generic(dst[vec*4:], r0+fv*dr, g0+fv*dg, b0+fv*db, a0+fv*da, dr, dg, db, da, count-vec)
+	}
+}
+
+// simdFillLinearGradSpanSpread 通过NEON 4路定点周期掩码/镜像内核填充Repeat/Reflect线性渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, phase 初始相位, dphase 步进增量, reflect 是否反射, count 像素数
+func simdFillLinearGradSpanSpread(dst []byte, lut *[1024]uint32, phase, dphase uint32, reflect bool, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdFillLinearGradSpanSpreadGeneric(dst, lut, phase, dphase, reflect, count)
+		return
+	}
+	_ = dst[count*4-1]
+	var rFlag uint32
+	if reflect {
+		rFlag = 1
+	}
+	vec := count &^ 3
+	fillLinearGradSpanSpreadNEON(&dst[0], &lut[0], phase, dphase, rFlag, vec)
+	if vec < count {
+		simdFillLinearGradSpanSpreadGeneric(dst[vec*4:], lut, phase+uint32(vec)*dphase, dphase, reflect, count-vec)
+	}
+}
+
+// simdFillRadialGradSpanSpread 通过NEON 2路双精度向量内核填充同心圆Repeat/Reflect径向渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对坐标, m0/m3 步进增量, invPeriod 周期倒数, reflect 是否反射, count 像素数
+func simdFillRadialGradSpanSpread(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, invPeriod float64, reflect bool, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 2 {
+		simdFillRadialGradSpanSpreadGeneric(dst, lut, rx, ry, m0, m3, invPeriod, reflect, count)
+		return
+	}
+	_ = dst[count*4-1]
+	var rFlag uint32
+	if reflect {
+		rFlag = 1
+	}
+	vec := count &^ 1
+	fillRadialGradSpanSpreadNEON(&dst[0], &lut[0], rx, ry, m0, m3, invPeriod, rFlag, vec)
+	if vec < count {
+		fv := float64(vec)
+		simdFillRadialGradSpanSpreadGeneric(dst[vec*4:], lut, rx+fv*m0, ry+fv*m3, m0, m3, invPeriod, reflect, count-vec)
+	}
+}
+
+// simdFillSweepGradSpan 通过NEON 2路双精度有理逼近atan2内核填充扫描角渐变Span，遇边界±1e-8精确回退标量保0像素差异
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 扫描角参数, lx/ly 初始相对坐标, count 像素数
+func simdFillSweepGradSpan(dst []byte, lut *[1024]uint32, p *sweepGradSpanParams, lx, ly float64, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 2 {
+		simdFillSweepGradSpanGeneric(dst, lut, p, lx, ly, count)
+		return
+	}
+	_ = dst[count*4-1]
+	i := 0
+	for i+2 <= count {
+		remVec := (count - i) &^ 1
+		fi := float64(i)
+		done := fillSweepGradSpanNEON(&dst[i*4], &lut[0], p, lx+fi*p.m0, ly+fi*p.m3, remVec)
+		i += done
+		if done < remVec {
+			fj := float64(i)
+			simdFillSweepGradSpanGeneric(dst[i*4:], lut, p, lx+fj*p.m0, ly+fj*p.m3, 2)
+			i += 2
+		}
+	}
+	if i < count {
+		fi := float64(i)
+		simdFillSweepGradSpanGeneric(dst[i*4:], lut, p, lx+fi*p.m0, ly+fi*p.m3, count-i)
+	}
+}
+
 // simdPNGUnfilterUp 通过NEON 16B VADD内核执行PNG Up行原地逆滤波
 // 入参: cur 当前行切片, prev 上一行切片
 func simdPNGUnfilterUp(cur, prev []byte) {
@@ -1579,6 +1722,26 @@ func simdComposeShadowOverRGBA8(dst, src, mask []byte, lut *[256]uint32, count i
 	}
 }
 
+// simdComposeInnerShadowRGBA8 通过NEON 4像素内核将反相模糊后的内阴影LUT与源RGBA8行按SrcAtop合成
+// 入参: dst 目标行, src 源行, blurAlpha 模糊后源Alpha行, lut 预乘查找表, count 像素数
+func simdComposeInnerShadowRGBA8(dst, src, blurAlpha []byte, lut *[256]uint32, count int) {
+	if count <= 0 {
+		return
+	}
+	if count < 4 {
+		simdComposeInnerShadowRGBA8Generic(dst, src, blurAlpha, lut, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	_ = blurAlpha[count-1]
+	vec := count &^ 3
+	composeInnerShadowRGBA8NEON(&dst[0], &src[0], &blurAlpha[0], &lut[0], vec)
+	if vec < count {
+		simdComposeInnerShadowRGBA8Generic(dst[vec*4:], src[vec*4:], blurAlpha[vec:], lut, count-vec)
+	}
+}
+
 // simdColorMatrixRGBA8Row 通过ARM64双精度内核逐像素执行5x4色彩矩阵变换
 // 入参: dst 目标行, src 源行, count 像素数, km 预打包列向量矩阵, invAlpha Alpha倒数表
 func simdColorMatrixRGBA8Row(dst, src []byte, count int, km *colorMatrixKernel, invAlpha *[256]float64) {
@@ -1641,12 +1804,21 @@ func simdSampleAffineBilinearRGBA8(dst, src []byte, srcStride int, uFix, vFix, d
 	sampleAffineBilinearRGBA8NEON(&dst[0], &src[0], srcStride, uFix, vFix, duFix, dvFix, count, opFlag)
 }
 
-// simdFillTwoCircleRadialGradSpan 通过ARM64双精度FSQRTD内核填充双圆径向渐变SpreadPad扫描行
+// simdFillTwoCircleRadialGradSpan 通过NEON 2路双精度向量内核填充双圆径向渐变SpreadPad扫描行
 // 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 双圆渐变预计算参数, lx/ly 初始局部坐标, count 像素数
 func simdFillTwoCircleRadialGradSpan(dst []byte, lut *[1024]uint32, p *twoCircleRadialSpanParams, lx, ly float64, count int) {
 	if count <= 0 {
 		return
 	}
+	if count < 2 {
+		simdFillTwoCircleRadialGradSpanGeneric(dst, lut, p, lx, ly, count)
+		return
+	}
 	_ = dst[count*4-1]
-	fillTwoCircleRadialGradSpanNEON(&dst[0], &lut[0], p, lx, ly, count)
+	vec := count &^ 1
+	fillTwoCircleRadialGradSpanNEON(&dst[0], &lut[0], p, lx, ly, vec)
+	if vec < count {
+		fv := float64(vec)
+		simdFillTwoCircleRadialGradSpanGeneric(dst[vec*4:], lut, p, lx+fv*p.m0, ly+fv*p.m3, count-vec)
+	}
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -549,7 +549,7 @@ func RenderBands(ctx context.Context, scene *Scene, width, height int, opts Rend
 		return err
 	}
 	defer frame.release()
-	return renderBandsPrepared(b, frame, region, space, bandH, nil, opts, false, onBand)
+	return renderBandsPrepared(b, frame, region, space, bandH, nil, opts, nil, onBand)
 }
 
 // RenderPNGContext 通过大带零拷贝流式渲染、增量无损色深/调色板探测与复用前带已滤波窗口输出标准无损PNG
@@ -593,68 +593,56 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 	}
 	srcRowBytes64 := int64(outW) * 4
 	srcRowBytes := int(srcRowBytes64)
-	totalPageBytes, totalPageOK := checkedRGBA8Bytes(outW, outH)
-	const pngFullProbeMaxBytes = int64(4 << 20)
-	const pngStreamTargetBandBytes = int64(2 << 20)
-	const pngHotPoolMaxBandBytes = int64(surfacePoolMaxHotItemBytes)
 	bandH := renderOpts.BandHeight
-	var probeBandH int
-	adaptiveLarge := false
 	if bandH > 0 {
 		bandH = alignBandHeight(bandH, outH)
-	} else if !totalPageOK || totalPageBytes > pngFullProbeMaxBytes {
-		maxStreamH := max(tileSize, int((pngStreamTargetBandBytes/srcRowBytes64)/int64(tileSize))*tileSize)
-		bandH = min(outH, min(tileSize*2, maxStreamH))
-		maxProbeH := max(tileSize, int((pngHotPoolMaxBandBytes/srcRowBytes64)/int64(tileSize))*tileSize)
-		probeBandH = min(outH, min(tileSize*4, maxProbeH))
-		adaptiveLarge = probeBandH > bandH
-	} else if pngWorkers <= 1 || outH <= 768 {
-		pngWorkers = 1
-		bandH = outH
 	} else {
-		targetBands := min(pngWorkers, max(2, (outH+319)/640))
-		ideal := alignBandHeight((outH-1)/targetBands+1, outH)
-		bandH = min(max(ideal, 640), 1024)
-		if bandH >= outH {
-			bandH = outH
-			pngWorkers = 1
-		}
+		bandH = defaultBandHeight(outW, outH, pngWorkers)
 	}
 	numBands := (outH-1)/bandH + 1
 	if pngWorkers > numBands {
 		pngWorkers = numBands
 	}
 	level := normalizePNGLevel(pngOpts.CompressionLevel)
-	probeBudget := int64(8 << 20)
-	if pngOpts.MaxProbeBytes < 0 {
-		probeBudget = 0
-	} else if pngOpts.MaxProbeBytes > 0 {
-		probeBudget = pngOpts.MaxProbeBytes
+	var probeLimit int64
+	if pngOpts.MaxProbeBytes > 0 {
+		probeLimit = pngOpts.MaxProbeBytes
 	}
 	if b.limits.MaxMemoryBytes > 0 {
-		probeBudget = min(probeBudget, b.limits.MaxMemoryBytes/2)
+		memCap := b.limits.MaxMemoryBytes / 2
+		if probeLimit == 0 || memCap < probeLimit {
+			probeLimit = memCap
+		}
 	}
-	probing := level != 0 && totalPageOK && probeBudget >= totalPageBytes && !frameLikelyHighColor(frame, region)
+	probing := level != 0 && pngOpts.MaxProbeBytes >= 0 && !frameLikelyHighColor(frame, region) && !(isGray && opaque && frameLikelyHighGray(frame, region))
 	var scanner pngStreamScanner
 	if probing {
 		scanner.init(true, opaque)
 	}
-	var probedBands []*Surface
-	var probedSame [][]bool
+	var probedBandsBuf [32]pngProbeBand
+	probedBands := probedBandsBuf[:0]
+	var probeArena pngProbeArena
+	var probeRowsBuf *pngProbeRowsBuf
+	var probeRowSlab [][]byte
 	var sameSlabBuf *pngSameSlabBuf
 	var sameSlab []bool
 	var sameOff int
+	var prevProbeTailBuf *pngPrevRowBuf
 	var prevProbeTail []byte
-	var probedBytes int64
 	if probing {
 		sameSlabBuf = acquirePNGSameSlab(outH)
 		sameSlab = sameSlabBuf.data
 		defer releasePNGSameSlab(sameSlabBuf)
+		probeRowsBuf = acquirePNGProbeRows(min(outH, 1024))
+		probeRowSlab = probeRowsBuf.rows
 	}
 	defer func() {
-		for _, pb := range probedBands {
-			pb.Release()
+		if probeRowsBuf != nil {
+			probeRowsBuf.rows = probeRowSlab
+			releasePNGProbeRows(probeRowsBuf)
 		}
+		probeArena.release()
+		releasePNGPrevRow(prevProbeTailBuf)
 	}()
 	var streamEnc *PNGStreamEncoder
 	var iw *pngIDATWriter
@@ -676,8 +664,8 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 	var prevWarmBuf *pngPrevRowBuf
 	var prevWarmRows int
 	var prevWarmHasPrev bool
-	var prevTailCh chan pngTailWindow
-	var streamTailChs []chan pngTailWindow
+	var prevWarmPremul bool
+	var prevTailSlot *pngTailSlot
 	streamActive := false
 	pipelineClosed := false
 	closePipeline := func() {
@@ -691,16 +679,8 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		close(ordered)
 		<-consumerDone
 		encWG.Wait()
-		for _, ch := range streamTailChs {
-			select {
-			case tw, ok := <-ch:
-				if ok {
-					tw.release()
-				}
-			default:
-			}
-		}
-		streamTailChs = nil
+		prevTailSlot.release()
+		prevTailSlot = nil
 		if prevWarmBuf != nil {
 			releasePNGPrevRow(prevWarmBuf)
 			prevWarmBuf = nil
@@ -789,19 +769,28 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		}()
 		return nil
 	}
-	ownedBands := probing || pngWorkers > 1
-	submitStreamBand := func(band *Surface, isLast bool) error {
+	submitStreamBand := func(band *Surface, bandOwned, isLast bool) error {
 		if streamEnc != nil {
 			err := streamEnc.WriteSurfaceBand(ctx, band)
-			if ownedBands {
+			if bandOwned {
 				band.Release()
 			}
 			return err
 		}
+		submitSurf := band
+		if !bandOwned {
+			cloned, cerr := acquireSurfaceRaw(band.Width, band.Height, PixelRGBA8Premul, space)
+			if cerr != nil {
+				return cerr
+			}
+			cloned.Opaque = band.Opaque
+			copy(cloned.Data, band.Data)
+			submitSurf = cloned
+		}
 		select {
 		case inflightSem <- struct{}{}:
 		case <-pipeCtx.Done():
-			band.Release()
+			submitSurf.Release()
 			return pipeCtx.Err()
 		}
 		ch := make(chan pngBandResult, 1)
@@ -809,23 +798,25 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		case ordered <- ch:
 		case <-pipeCtx.Done():
 			<-inflightSem
-			band.Release()
+			submitSurf.Release()
 			return pipeCtx.Err()
 		}
 		warmCopy := prevWarmBuf
 		curWarmRows := prevWarmRows
 		curWarmHasPrev := prevWarmHasPrev
+		curWarmPremul := prevWarmPremul
 		prevWarmBuf = nil
 		prevWarmRows = 0
 		prevWarmHasPrev = false
+		prevWarmPremul = true
 		if !isLast {
 			streamRowLen := int64(outW) * int64(streamScan.bpp)
 			warmTargetRows := int(min(max(int64(1), (int64(pngFlateWindowSize)+streamRowLen)/(streamRowLen+1)), int64(256)))
-			nextRows := min(band.Height, warmTargetRows)
-			startRow := band.Height - nextRows
+			nextRows := min(submitSurf.Height, warmTargetRows)
+			startRow := submitSurf.Height - nextRows
 			var nextWarmPrev []byte
 			if startRow > 0 {
-				nextWarmPrev = band.Data[(startRow-1)*band.Stride : (startRow-1)*band.Stride+srcRowBytes]
+				nextWarmPrev = submitSurf.Data[(startRow-1)*submitSurf.Stride : (startRow-1)*submitSurf.Stride+srcRowBytes]
 			} else if warmCopy != nil && curWarmRows > 0 {
 				offLast := curWarmRows - 1
 				if curWarmHasPrev {
@@ -842,29 +833,33 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 			if int64(extra+nextRows) > maxWarmRows {
 				nextHasPrev = false
 				extra = 0
-				nextRows = int(min(int64(nextRows), maxWarmRows))
+				nextRows = 0
 			}
-			nextBuf := acquirePNGPrevRow((extra + nextRows) * srcRowBytes)
-			if nextHasPrev {
-				copy(nextBuf.data[:srcRowBytes], nextWarmPrev)
+			if nextRows > 0 {
+				nextBuf := acquirePNGPrevRow((extra + nextRows) * srcRowBytes)
+				if nextHasPrev {
+					copy(nextBuf.data[:srcRowBytes], nextWarmPrev)
+				}
+				for r := range nextRows {
+					sy := startRow + r
+					copy(nextBuf.data[(extra+r)*srcRowBytes:(extra+r+1)*srcRowBytes], submitSurf.Data[sy*submitSurf.Stride:sy*submitSurf.Stride+srcRowBytes])
+				}
+				prevWarmBuf = nextBuf
+				prevWarmRows = nextRows
+				prevWarmHasPrev = nextHasPrev
+				prevWarmPremul = true
 			}
-			for r := range nextRows {
-				sy := startRow + r
-				copy(nextBuf.data[(extra+r)*srcRowBytes:(extra+r+1)*srcRowBytes], band.Data[sy*band.Stride:sy*band.Stride+srcRowBytes])
-			}
-			prevWarmBuf = nextBuf
-			prevWarmRows = nextRows
-			prevWarmHasPrev = nextHasPrev
 		}
-		ptCh := prevTailCh
-		var otCh chan pngTailWindow
+		ptSlot := prevTailSlot
+		var otSlot *pngTailSlot
 		if !isLast {
-			otCh = make(chan pngTailWindow, 1)
-			prevTailCh = otCh
-			streamTailChs = append(streamTailChs, otCh)
+			otSlot = &pngTailSlot{}
+			prevTailSlot = otSlot
+		} else {
+			prevTailSlot = nil
 		}
 		encWG.Add(1)
-		go func(surf *Surface, warmBuf *pngPrevRowBuf, wRows int, wHasPrev bool, pt <-chan pngTailWindow, ot chan<- pngTailWindow, last bool, out chan<- pngBandResult) {
+		go func(surf *Surface, warmBuf *pngPrevRowBuf, wRows int, wHasPrev, wPremul bool, pt, ot *pngTailSlot, last bool, out chan<- pngBandResult) {
 			defer func() {
 				releasePNGPrevRow(warmBuf)
 				surf.Release()
@@ -880,71 +875,218 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 				}
 				prevBytes = warmPix[(wRows-1)*srcRowBytes : wRows*srcRowBytes]
 			}
-			st, adler, rawLen, berr := encodePNGRGBABand(pipeCtx, pngOpts.Encoder, surf.Data, prevBytes, pt, ot, warmPix, warmPrev, wRows, nil, outW, surf.Height, surf.Stride, &streamScan, level, true, last)
+			st, adler, rawLen, berr := encodePNGRGBABand(pipeCtx, pngOpts.Encoder, surf.Data, prevBytes, pt, ot, warmPix, warmPrev, wRows, wPremul, nil, outW, surf.Height, surf.Stride, &streamScan, level, true, last)
 			out <- pngBandResult{state: st, adler: adler, rawLen: rawLen, err: berr}
-		}(band, warmCopy, curWarmRows, curWarmHasPrev, ptCh, otCh, isLast, ch)
+		}(submitSurf, warmCopy, curWarmRows, curWarmHasPrev, curWarmPremul, ptSlot, otSlot, isLast, ch)
 		return nil
 	}
-	firstBandDone := false
-	var nextBandH func() int
-	if adaptiveLarge {
-		nextBandH = func() int {
-			if !firstBandDone {
-				return bandH
+	submitProbedBands := func(colors *[256]pngPalEntry) error {
+		if streamEnc != nil {
+			for i := range probedBands {
+				if err := streamEnc.writeProbedBand(ctx, &probedBands[i], colors, outW); err != nil {
+					probedBands = probedBands[:0]
+					probeArena.release()
+					return err
+				}
 			}
-			if probing {
-				return probeBandH
-			}
-			return bandH
+			probedBands = probedBands[:0]
+			probeArena.release()
+			return nil
 		}
-	}
-	renderErr := renderBandsPrepared(b, frame, region, space, bandH, nextBandH, renderOpts, ownedBands, func(bandRect image.Rectangle, band *Surface) error {
-		firstBandDone = true
-		isLast := bandRect.Max.Y >= region.Max.Y
-		if probing {
-			bandBytes := int64(len(band.Data))
-			if probedBytes+bandBytes <= probeBudget {
-				bandSame := sameSlab[sameOff : sameOff+band.Height]
-				aborted := scanner.scanBandSame(band.Data, outW, band.Height, band.Stride, prevProbeTail, bandSame, pngWorkers)
-				if !aborted && isGray {
-					if opaque {
-						aborted = !scanner.gray4 && (scanner.tooMany || scanner.palCount > 16)
-					} else {
-						aborted = scanner.tooMany
+		rowLen := outW * streamScan.bpp
+		streamRowLen := int64(rowLen)
+		warmTargetRows := int(min(max(int64(1), (int64(pngFlateWindowSize)+streamRowLen)/(streamRowLen+1)), int64(256)))
+		maxPackWarmRows := int64(surfaceMaxAllocBytes) / max(streamRowLen, int64(1))
+		maxRGBAWarmRows := int64(surfaceMaxAllocBytes) / srcRowBytes64
+		var curPackBuf *pngPrevRowBuf
+		var curWarmRows int
+		var curWarmHasPrev bool
+		var prevBandLastIdx []byte
+		nProbed := len(probedBands)
+		for i := range nProbed {
+			pb := probedBands[i]
+			probedBands[i] = pngProbeBand{}
+			select {
+			case inflightSem <- struct{}{}:
+			case <-pipeCtx.Done():
+				releasePNGPrevRow(curPackBuf)
+				probedBands = probedBands[:0]
+				return pipeCtx.Err()
+			}
+			ch := make(chan pngBandResult, 1)
+			select {
+			case ordered <- ch:
+			case <-pipeCtx.Done():
+				<-inflightSem
+				releasePNGPrevRow(curPackBuf)
+				probedBands = probedBands[:0]
+				return pipeCtx.Err()
+			}
+			bandPackBuf := curPackBuf
+			bandWarmRows := curWarmRows
+			bandWarmHasPrev := curWarmHasPrev
+			curPackBuf = nil
+			curWarmRows = 0
+			curWarmHasPrev = false
+			maxRows := maxPackWarmRows
+			if i == nProbed-1 {
+				maxRows = maxRGBAWarmRows
+			}
+			nextRows := min(pb.height, warmTargetRows)
+			if int64(nextRows) > maxRows {
+				nextRows = int(maxRows)
+			}
+			startRow := pb.height - nextRows
+			curIdx := prevBandLastIdx
+			var startPrevIdx []byte
+			rIdx := 0
+			if startRow == 0 {
+				startPrevIdx = prevBandLastIdx
+			} else {
+				for ry := range startRow {
+					if !pb.same[ry] {
+						curIdx = pb.rows[rIdx]
+						rIdx++
+					}
+					if ry == startRow-1 {
+						startPrevIdx = curIdx
 					}
 				}
-				if !aborted {
-					probedBands = append(probedBands, band)
-					probedSame = append(probedSame, bandSame)
-					sameOff += band.Height
-					prevProbeTail = band.Data[(band.Height-1)*band.Stride : (band.Height-1)*band.Stride+srcRowBytes]
-					probedBytes += bandBytes
-					return nil
+			}
+			nextHasPrev := len(startPrevIdx) == outW && int64(1+nextRows) <= maxRows
+			extra := 0
+			if nextHasPrev {
+				extra = 1
+			}
+			if i < nProbed-1 {
+				if nextRows > 0 {
+					nextBuf := acquirePNGPrevRow((extra + nextRows) * rowLen)
+					if nextHasPrev {
+						unpackProbeRowToTarget(nextBuf.data[:rowLen], startPrevIdx, colors, streamScan.colorType)
+					}
+					for ry := startRow; ry < pb.height; ry++ {
+						if !pb.same[ry] {
+							curIdx = pb.rows[rIdx]
+							rIdx++
+						}
+						r := ry - startRow
+						dst := nextBuf.data[(extra+r)*rowLen : (extra+r+1)*rowLen]
+						if r == 0 && pb.same[ry] && nextHasPrev {
+							copy(dst, nextBuf.data[:rowLen])
+						} else if r > 0 && pb.same[ry] {
+							copy(dst, nextBuf.data[(extra+r-1)*rowLen:(extra+r)*rowLen])
+						} else if len(curIdx) == outW {
+							unpackProbeRowToTarget(dst, curIdx, colors, streamScan.colorType)
+						}
+					}
+					curPackBuf = nextBuf
+					curWarmRows = nextRows
+					curWarmHasPrev = nextHasPrev
+				} else {
+					for ry := startRow; ry < pb.height; ry++ {
+						if !pb.same[ry] {
+							curIdx = pb.rows[rIdx]
+							rIdx++
+						}
+					}
 				}
+			} else if nextRows > 0 {
+				nextBuf := acquirePNGPrevRow((extra + nextRows) * srcRowBytes)
+				if nextHasPrev {
+					unpackProbeRowToNRGBA(nextBuf.data[:srcRowBytes], startPrevIdx, colors)
+				}
+				for ry := startRow; ry < pb.height; ry++ {
+					if !pb.same[ry] {
+						curIdx = pb.rows[rIdx]
+						rIdx++
+					}
+					r := ry - startRow
+					dst := nextBuf.data[(extra+r)*srcRowBytes : (extra+r+1)*srcRowBytes]
+					if r == 0 && pb.same[ry] && nextHasPrev {
+						copy(dst, nextBuf.data[:srcRowBytes])
+					} else if r > 0 && pb.same[ry] {
+						copy(dst, nextBuf.data[(extra+r-1)*srcRowBytes:(extra+r)*srcRowBytes])
+					} else if len(curIdx) == outW {
+						unpackProbeRowToNRGBA(dst, curIdx, colors)
+					}
+				}
+				prevWarmBuf = nextBuf
+				prevWarmRows = nextRows
+				prevWarmHasPrev = nextHasPrev
+				prevWarmPremul = false
+			}
+			prevBandLastIdx = curIdx
+			ptSlot := prevTailSlot
+			otSlot := &pngTailSlot{}
+			prevTailSlot = otSlot
+			encWG.Add(1)
+			go func(bData pngProbeBand, pBuf *pngPrevRowBuf, wRows int, wHasPrev bool, pt, ot *pngTailSlot, out chan<- pngBandResult) {
+				defer func() {
+					releasePNGPrevRow(pBuf)
+					encWG.Done()
+				}()
+				var pPack, wPack, wPrevPack []byte
+				if pBuf != nil && wRows > 0 {
+					if wHasPrev {
+						wPrevPack = pBuf.data[:rowLen]
+						wPack = pBuf.data[rowLen : (1+wRows)*rowLen]
+					} else {
+						wPack = pBuf.data[:wRows*rowLen]
+					}
+					pPack = wPack[(wRows-1)*rowLen : wRows*rowLen]
+				}
+				st, adler, rawLen, berr := encodePNGProbeBand(pipeCtx, pngOpts.Encoder, &bData, pt, ot, pPack, wPack, wPrevPack, wRows, colors, nil, outW, &streamScan, level, false)
+				out <- pngBandResult{state: st, adler: adler, rawLen: rawLen, err: berr}
+			}(pb, bandPackBuf, bandWarmRows, bandWarmHasPrev, ptSlot, otSlot, ch)
+		}
+		probedBands = probedBands[:0]
+		return nil
+	}
+	renderErr := renderBandsPrepared(b, frame, region, space, bandH, nil, renderOpts, func() bool { return !probing && pngWorkers > 1 }, func(bandRect image.Rectangle, band *Surface) error {
+		bandOwned := !probing && pngWorkers > 1
+		isLast := bandRect.Max.Y >= region.Max.Y
+		if probing {
+			bandSame := sameSlab[sameOff : sameOff+band.Height]
+			rowStart := len(probeRowSlab)
+			var aborted bool
+			probeRowSlab, aborted = scanner.scanBandToArena(band.Data, outW, band.Height, band.Stride, prevProbeTail, bandSame, &probeArena, probeRowSlab, isGray, probeLimit)
+			if !aborted {
+				probedBands = append(probedBands, pngProbeBand{
+					height: band.Height,
+					same:   bandSame,
+					rows:   probeRowSlab[rowStart:],
+				})
+				sameOff += band.Height
+				if prevProbeTailBuf == nil {
+					prevProbeTailBuf = acquirePNGPrevRow(srcRowBytes)
+				}
+				copy(prevProbeTailBuf.data[:srcRowBytes], band.Data[(band.Height-1)*band.Stride:(band.Height-1)*band.Stride+srcRowBytes])
+				prevProbeTail = prevProbeTailBuf.data[:srcRowBytes]
+				return nil
 			}
 			probing = false
 		}
 		if !streamActive {
 			if err := startStreaming(); err != nil {
-				band.Release()
+				if bandOwned {
+					band.Release()
+				}
 				return err
 			}
-			probedSame = nil
-			for idx, pb := range probedBands {
-				probedBands[idx] = nil
-				if err := submitStreamBand(pb, false); err != nil {
-					for j := idx + 1; j < len(probedBands); j++ {
-						probedBands[j].Release()
-						probedBands[j] = nil
+			if len(probedBands) > 0 {
+				colorsCopy := new([256]pngPalEntry)
+				*colorsCopy = scanner.colors
+				if err := submitProbedBands(colorsCopy); err != nil {
+					if bandOwned {
+						band.Release()
 					}
-					probedBands = probedBands[:0]
-					band.Release()
 					return err
 				}
+			} else {
+				probeArena.release()
 			}
-			probedBands = probedBands[:0]
 		}
-		return submitStreamBand(band, isLast)
+		return submitStreamBand(band, bandOwned, isLast)
 	})
 	closePipeline()
 	if writeErr != nil {
@@ -971,8 +1113,8 @@ func RenderPNGContext(ctx context.Context, w io.Writer, scene *Scene, width, hei
 		_, err = w.Write(iend[:])
 		return err
 	}
-	scan := scanner.finish(int64(outW) * int64(outH))
-	return encodePNGSurfaceBands(ctx, w, probedBands, probedSame, outW, outH, &scan, pngOpts, pngWorkers)
+	scan, remap := scanner.finishWithRemap(int64(outW) * int64(outH))
+	return encodePNGIndexedBands(ctx, w, probedBands, outW, outH, &scan, &remap, &scanner.colors, pngOpts, pngWorkers)
 }
 
 // RenderJPEGContext 通过分带流式渲染直连多核基线JPEG流式编码器输出标准ITU-T T.81 JPEG，支持纯灰直出与不透明SIMD快路径
@@ -1020,16 +1162,9 @@ func RenderJPEGContext(ctx context.Context, w io.Writer, scene *Scene, width, he
 	if bandH > 0 {
 		bandH = alignBandHeight(bandH, outH)
 	} else {
-		srcRowBytes := int64(outW) * 4
-		totalPageBytes, totalPageOK := checkedRGBA8Bytes(outW, outH)
-		if totalPageOK && totalPageBytes <= 4<<20 && outH <= 512 {
-			bandH = outH
-		} else {
-			maxH := max(tileSize, int((int64(4<<20)/srcRowBytes)/int64(tileSize))*tileSize)
-			bandH = min(outH, min(256, maxH))
-		}
+		bandH = defaultBandHeight(outW, outH, 1)
 	}
-	err = renderBandsPrepared(b, frame, region, space, bandH, nil, renderOpts, false, func(_ image.Rectangle, band *Surface) error {
+	err = renderBandsPrepared(b, frame, region, space, bandH, nil, renderOpts, nil, func(_ image.Rectangle, band *Surface) error {
 		if isGray {
 			return enc.WriteRGBAGrayRows(ctx, band.Data, band.Stride, band.Height, true)
 		}
@@ -1042,29 +1177,23 @@ func RenderJPEGContext(ctx context.Context, w io.Writer, scene *Scene, width, he
 	return enc.Close()
 }
 
-// renderBandsPrepared 复用已编译帧数据按定高或自适应条带流式渲染，owned为true时每条带独立移交池化Surface所有权以消除外部拷贝
-// 入参: b 预算跟踪器, frame 已编译帧数据, region 渲染视口, space 目标色彩空间, bandH 默认对齐条带高度, nextBandH 可选动态条带高度回调, opts 渲染选项, owned 是否向onBand移交独立池化Surface所有权, onBand 条带回调
+// renderBandsPrepared 复用已编译帧数据按定高或自适应条带流式渲染，owned回调返回true时动态移交独立池化Surface所有权消除外部拷贝
+// 入参: b 预算跟踪器, frame 已编译帧数据, region 渲染视口, space 目标色彩空间, bandH 默认对齐条带高度, nextBandH 可选动态条带高度回调, opts 渲染选项, owned 可选动态所有权判定回调, onBand 条带回调
 // 返回: error 渲染、回调或取消错误
-func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rectangle, space ColorSpace, bandH int, nextBandH func() int, opts RenderOptions, owned bool, onBand func(bandRect image.Rectangle, band *Surface) error) error {
+func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rectangle, space ColorSpace, bandH int, nextBandH func() int, opts RenderOptions, owned func() bool, onBand func(bandRect image.Rectangle, band *Surface) error) error {
 	frameOpaque := frameIsOpaque(frame, region, PixelRGBA8Premul, space, opts.HDRPeakNits)
+	wantOwned := func() bool {
+		return owned != nil && owned()
+	}
 	if len(frame.ops) == 0 {
 		var shared *Surface
-		if !owned {
-			sharedBytes, ok := checkedSurfaceMemBytes(region.Dx(), bandH, PixelRGBA8Premul)
-			if !ok {
-				return ErrLimit
+		var sharedBytes int64
+		defer func() {
+			if shared != nil {
+				shared.Release()
+				b.releaseMemory(sharedBytes)
 			}
-			if err := b.addMemory(sharedBytes); err != nil {
-				return err
-			}
-			defer b.releaseMemory(sharedBytes)
-			var berr error
-			shared, berr = acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
-			if berr != nil {
-				return berr
-			}
-			defer shared.Release()
-		}
+		}()
 		for y0 := region.Min.Y; y0 < region.Max.Y; {
 			if err := b.checkContext(); err != nil {
 				return err
@@ -1075,9 +1204,16 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			}
 			y1 := min(y0+stepH, region.Max.Y)
 			curH := y1 - y0
+			curOwned := wantOwned()
 			var curBand *Surface
 			var curMem int64
-			if owned {
+			if curOwned {
+				if shared != nil {
+					shared.Release()
+					b.releaseMemory(sharedBytes)
+					shared = nil
+					sharedBytes = 0
+				}
 				var ok bool
 				curMem, ok = checkedSurfaceMemBytes(region.Dx(), curH, PixelRGBA8Premul)
 				if !ok {
@@ -1094,6 +1230,22 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				}
 				curBand.Opaque = frameOpaque
 			} else {
+				if shared == nil {
+					var ok bool
+					sharedBytes, ok = checkedSurfaceMemBytes(region.Dx(), bandH, PixelRGBA8Premul)
+					if !ok {
+						return ErrLimit
+					}
+					if err := b.addMemory(sharedBytes); err != nil {
+						return err
+					}
+					var berr error
+					shared, berr = acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
+					if berr != nil {
+						b.releaseMemory(sharedBytes)
+						return berr
+					}
+				}
 				cb := Surface{
 					Width:    region.Dx(),
 					Height:   curH,
@@ -1112,7 +1264,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				clear(curBand.Data)
 			}
 			err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), curBand)
-			if owned {
+			if curOwned {
 				b.releaseMemory(curMem)
 			}
 			if err != nil {
@@ -1168,9 +1320,10 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			y1 := min(y0+stepH, region.Max.Y)
 			curH := y1 - y0
 			off := (y0 - region.Min.Y) * full.Stride
+			curOwned := wantOwned()
 			var curBand *Surface
 			var curMem int64
-			if owned {
+			if curOwned {
 				var bok bool
 				curMem, bok = checkedSurfaceMemBytes(region.Dx(), curH, PixelRGBA8Premul)
 				if !bok {
@@ -1201,7 +1354,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				curBand = &cb
 			}
 			err := onBand(image.Rect(region.Min.X, y0, region.Max.X, y1), curBand)
-			if owned {
+			if curOwned {
 				b.releaseMemory(curMem)
 			}
 			if err != nil {
@@ -1213,7 +1366,16 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 	}
 	var shared *Surface
 	var sharedBytes int64
-	if !owned {
+	defer func() {
+		if shared != nil {
+			shared.Release()
+			b.releaseMemory(sharedBytes)
+		}
+	}()
+	ensureShared := func() error {
+		if shared != nil {
+			return nil
+		}
 		var ok bool
 		sharedBytes, ok = checkedSurfaceMemBytes(region.Dx(), bandH, PixelRGBA8Premul)
 		if !ok {
@@ -1222,13 +1384,13 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		if err := b.addMemory(sharedBytes); err != nil {
 			return err
 		}
-		defer b.releaseMemory(sharedBytes)
 		var berr error
 		shared, berr = acquireSurfaceRaw(region.Dx(), bandH, PixelRGBA8Premul, space)
 		if berr != nil {
+			b.releaseMemory(sharedBytes)
 			return berr
 		}
-		defer shared.Release()
+		return nil
 	}
 	workers := opts.Workers
 	if workers <= 0 {
@@ -1293,9 +1455,16 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			bandY1 := min(region.Min.Y+ty1*tileSize, region.Max.Y)
 			curH := bandY1 - bandY0
 			bandRect := image.Rect(region.Min.X, bandY0, region.Max.X, bandY1)
+			curOwned := wantOwned()
 			var curBand *Surface
 			var curMem int64
-			if owned {
+			if curOwned {
+				if shared != nil {
+					shared.Release()
+					b.releaseMemory(sharedBytes)
+					shared = nil
+					sharedBytes = 0
+				}
 				var ok bool
 				curMem, ok = checkedSurfaceMemBytes(region.Dx(), curH, PixelRGBA8Premul)
 				if !ok {
@@ -1312,6 +1481,9 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				}
 				curBand.Opaque = frameOpaque
 			} else {
+				if err := ensureShared(); err != nil {
+					return err
+				}
 				cb := Surface{
 					Width:    region.Dx(),
 					Height:   curH,
@@ -1329,7 +1501,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			bandCleared := prepareBandClear(curBand, tileStart, bandTiles)
 			for k := range bandTiles {
 				if err := execTile(ws, curBand, bandRect.Min, tileStart+k, bandCleared); err != nil {
-					if owned {
+					if curOwned {
 						curBand.Release()
 						b.releaseMemory(curMem)
 					}
@@ -1337,7 +1509,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				}
 			}
 			err := onBand(bandRect, curBand)
-			if owned {
+			if curOwned {
 				b.releaseMemory(curMem)
 			}
 			if err != nil {
@@ -1347,9 +1519,12 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		}
 		return nil
 	}
-	useDoubleBuf := poolWorkers > 1 && nextBandH == nil && frame.rows > bandTileRows
+	useDoubleBuf := owned == nil && poolWorkers > 1 && nextBandH == nil && frame.rows > bandTileRows
 	var sb1 *Surface
-	if useDoubleBuf && !owned {
+	if useDoubleBuf {
+		if err := ensureShared(); err != nil {
+			return err
+		}
 		if err := b.addMemory(sharedBytes); err != nil {
 			useDoubleBuf = false
 		} else {
@@ -1365,22 +1540,16 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 	}
 	if useDoubleBuf {
 		type bandDone struct {
-			rect     image.Rectangle
-			surf     *Surface
-			bufIdx   int
-			memBytes int64
-			err      error
-			pan      any
+			rect   image.Rectangle
+			surf   *Surface
+			bufIdx int
+			err    error
+			pan    any
 		}
-		var sharedBufs [2]*Surface
-		var freeCh chan int
-		if !owned {
-			sharedBufs[0] = shared
-			sharedBufs[1] = sb1
-			freeCh = make(chan int, 2)
-			freeCh <- 0
-			freeCh <- 1
-		}
+		sharedBufs := [2]*Surface{shared, sb1}
+		freeCh := make(chan int, 2)
+		freeCh <- 0
+		freeCh <- 1
 		batchCh := make(chan *bandBatch, poolWorkers)
 		var poolWG sync.WaitGroup
 		poolWG.Add(poolWorkers)
@@ -1439,56 +1608,24 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				bandY1 := min(region.Min.Y+ty1*tileSize, region.Max.Y)
 				curH := bandY1 - bandY0
 				bandRect := image.Rect(region.Min.X, bandY0, region.Max.X, bandY1)
-				var curBand *Surface
-				var curMem int64
-				bufIdx := -1
-				if owned {
-					var ok bool
-					curMem, ok = checkedSurfaceMemBytes(region.Dx(), curH, PixelRGBA8Premul)
-					if !ok {
-						select {
-						case doneCh <- bandDone{err: ErrLimit}:
-						case <-stopCh:
-						}
-						return
-					}
-					if err := b.addMemory(curMem); err != nil {
-						select {
-						case doneCh <- bandDone{err: err}:
-						case <-stopCh:
-						}
-						return
-					}
-					var berr error
-					curBand, berr = acquireSurfaceRaw(region.Dx(), curH, PixelRGBA8Premul, space)
-					if berr != nil {
-						b.releaseMemory(curMem)
-						select {
-						case doneCh <- bandDone{err: berr}:
-						case <-stopCh:
-						}
-						return
-					}
-					curBand.Opaque = frameOpaque
-				} else {
-					select {
-					case bufIdx = <-freeCh:
-					case <-stopCh:
-						return
-					}
-					sb := sharedBufs[bufIdx]
-					cb := Surface{
-						Width:    region.Dx(),
-						Height:   curH,
-						Stride:   sb.Stride,
-						Channels: 4,
-						Format:   PixelRGBA8Premul,
-						Space:    space,
-						Opaque:   frameOpaque,
-						Data:     sb.Data[:curH*sb.Stride],
-					}
-					curBand = &cb
+				var bufIdx int
+				select {
+				case bufIdx = <-freeCh:
+				case <-stopCh:
+					return
 				}
+				sb := sharedBufs[bufIdx]
+				cb := Surface{
+					Width:    region.Dx(),
+					Height:   curH,
+					Stride:   sb.Stride,
+					Channels: 4,
+					Format:   PixelRGBA8Premul,
+					Space:    space,
+					Opaque:   frameOpaque,
+					Data:     sb.Data[:curH*sb.Stride],
+				}
+				curBand := &cb
 				tileStart := ty0 * cols
 				bandTiles := (ty1 - ty0) * cols
 				bandCleared := prepareBandClear(curBand, tileStart, bandTiles)
@@ -1508,10 +1645,6 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				}
 				batch.wg.Wait()
 				if batch.panicVal != nil {
-					if owned {
-						curBand.Release()
-						b.releaseMemory(curMem)
-					}
 					select {
 					case doneCh <- bandDone{pan: batch.panicVal}:
 					case <-stopCh:
@@ -1519,10 +1652,6 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 					return
 				}
 				if batch.firstErr != nil {
-					if owned {
-						curBand.Release()
-						b.releaseMemory(curMem)
-					}
 					select {
 					case doneCh <- bandDone{err: batch.firstErr}:
 					case <-stopCh:
@@ -1530,10 +1659,6 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 					return
 				}
 				if err := b.checkContext(); err != nil {
-					if owned {
-						curBand.Release()
-						b.releaseMemory(curMem)
-					}
 					select {
 					case doneCh <- bandDone{err: err}:
 					case <-stopCh:
@@ -1541,12 +1666,8 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 					return
 				}
 				select {
-				case doneCh <- bandDone{rect: bandRect, surf: curBand, bufIdx: bufIdx, memBytes: curMem}:
+				case doneCh <- bandDone{rect: bandRect, surf: curBand, bufIdx: bufIdx}:
 				case <-stopCh:
-					if owned {
-						curBand.Release()
-						b.releaseMemory(curMem)
-					}
 					return
 				}
 				ty0 = ty1
@@ -1559,13 +1680,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			}
 			stopped = true
 			close(stopCh)
-			for rem := range doneCh {
-				if owned {
-					if rem.surf != nil {
-						rem.surf.Release()
-					}
-					b.releaseMemory(rem.memBytes)
-				}
+			for range doneCh {
 			}
 			prodWG.Wait()
 			close(batchCh)
@@ -1581,11 +1696,7 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 				return item.err
 			}
 			err := onBand(item.rect, item.surf)
-			if owned {
-				b.releaseMemory(item.memBytes)
-			} else if item.bufIdx >= 0 {
-				freeCh <- item.bufIdx
-			}
+			freeCh <- item.bufIdx
 			if err != nil {
 				return err
 			}
@@ -1640,9 +1751,16 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		bandY1 := min(region.Min.Y+ty1*tileSize, region.Max.Y)
 		curH := bandY1 - bandY0
 		bandRect := image.Rect(region.Min.X, bandY0, region.Max.X, bandY1)
+		curOwned := wantOwned()
 		var curBand *Surface
 		var curMem int64
-		if owned {
+		if curOwned {
+			if shared != nil {
+				shared.Release()
+				b.releaseMemory(sharedBytes)
+				shared = nil
+				sharedBytes = 0
+			}
 			var ok bool
 			curMem, ok = checkedSurfaceMemBytes(region.Dx(), curH, PixelRGBA8Premul)
 			if !ok {
@@ -1659,6 +1777,9 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 			}
 			curBand.Opaque = frameOpaque
 		} else {
+			if err := ensureShared(); err != nil {
+				return err
+			}
 			cb := Surface{
 				Width:    region.Dx(),
 				Height:   curH,
@@ -1690,28 +1811,28 @@ func renderBandsPrepared(b *budget, frame *preparedRenderFrame, region image.Rec
 		}
 		batch.wg.Wait()
 		if batch.panicVal != nil {
-			if owned {
+			if curOwned {
 				curBand.Release()
 				b.releaseMemory(curMem)
 			}
 			panic(batch.panicVal)
 		}
 		if batch.firstErr != nil {
-			if owned {
+			if curOwned {
 				curBand.Release()
 				b.releaseMemory(curMem)
 			}
 			return batch.firstErr
 		}
 		if err := b.checkContext(); err != nil {
-			if owned {
+			if curOwned {
 				curBand.Release()
 				b.releaseMemory(curMem)
 			}
 			return err
 		}
 		err := onBand(bandRect, curBand)
-		if owned {
+		if curOwned {
 			b.releaseMemory(curMem)
 		}
 		if err != nil {
@@ -2808,7 +2929,7 @@ func estimateGlobalFilterMinExtraBytes(frame *preparedRenderFrame, region image.
 // 入参: width 视口宽度, height 视口高度, pngWorkers 编码并行度
 // 返回: int 默认条带高度
 func defaultBandHeight(width, height, pngWorkers int) int {
-	const targetBandBytes = int64(2 << 20)
+	const targetBandBytes = int64(surfacePoolMaxHotItemBytes)
 	rowBytes := max(int64(width)*4, int64(1))
 	maxBandH := max(tileSize, int((targetBandBytes/rowBytes)/int64(tileSize))*tileSize)
 	bandH := min(tileSize*2, maxBandH)
@@ -2846,8 +2967,7 @@ func runColdGlyphJobs(b *budget, ops []compiledOp, arena *compiledOpArena, cache
 				}
 			}
 			j := &jobs[i]
-			bm := rasterizeGlyphBitmap(cache, glyphShardIndex(j.key), j.path, j.subMat, j.pb, j.rule, j.tol)
-			j.bm = cache.put(j.key, bm)
+			j.bm = rasterizeAndPutGlyph(cache, j.key, j.path, j.subMat, j.pb, j.rule, j.tol)
 		}
 	} else {
 		gw := min(workers, n)
@@ -2863,8 +2983,7 @@ func runColdGlyphJobs(b *budget, ops []compiledOp, arena *compiledOpArena, cache
 						return
 					}
 					j := &jobs[k]
-					bm := rasterizeGlyphBitmap(cache, glyphShardIndex(j.key), j.path, j.subMat, j.pb, j.rule, j.tol)
-					j.bm = cache.put(j.key, bm)
+					j.bm = rasterizeAndPutGlyph(cache, j.key, j.path, j.subMat, j.pb, j.rule, j.tol)
 				}
 			}()
 		}
@@ -3418,7 +3537,7 @@ func compileGlyphRunOp(st *sceneCompileState, run *GlyphRun, m Matrix, paint Pai
 		}
 		end := min(base+batchCap, total)
 		count := 0
-		var shardMask uint16
+		var shardMask uint64
 		for i := base; i < end; i++ {
 			g := glyphs[i]
 			gxLocal := g.X + f2
@@ -3456,7 +3575,7 @@ func compileGlyphRunOp(st *sceneCompileState, run *GlyphRun, m Matrix, paint Pai
 			bBM[count] = bm
 			if bm == nil {
 				sh := glyphShardIndex(key)
-				bit := uint16(1) << sh
+				bit := uint64(1) << sh
 				if shardMask&bit == 0 {
 					shardMask |= bit
 					bShardHead[sh] = -1
@@ -3468,7 +3587,7 @@ func compileGlyphRunOp(st *sceneCompileState, run *GlyphRun, m Matrix, paint Pai
 		}
 		if shardMask != 0 {
 			for sm := shardMask; sm != 0; {
-				sh := bits.TrailingZeros16(sm)
+				sh := bits.TrailingZeros64(sm)
 				sm &= sm - 1
 				cache.lookupShardChain(sh, bShardHead[sh], &bShardNext, &bKey, &bBM)
 			}
@@ -3573,7 +3692,7 @@ func compileGlyphRunOp(st *sceneCompileState, run *GlyphRun, m Matrix, paint Pai
 						}
 						continue
 					}
-					bm = cache.put(key, rasterizeGlyphBitmap(cache, glyphShardIndex(key), p, subMat, pb, run.Rule, tol))
+					bm = rasterizeAndPutGlyph(cache, key, p, subMat, pb, run.Rule, tol)
 					if ws != nil {
 						ws.glyphL1[slotIdx] = glyphL1Entry{key: key, bm: bm, valid: true}
 						ws.glyphL1Used = true
@@ -4848,6 +4967,60 @@ func frameLikelyHighColor(frame *preparedRenderFrame, region image.Rectangle) bo
 	return imgVisArea >= minImgArea && uniq > 256
 }
 
+// frameLikelyHighGray 静态判断全不透明灰阶帧是否含大面积灰阶渐变或8位灰度大图以直接流式输出Gray8
+// 入参: frame 已编译帧对象, region 渲染视口
+// 返回: bool 是否可直接进入Gray8流式编码
+func frameLikelyHighGray(frame *preparedRenderFrame, region image.Rectangle) bool {
+	if frame == nil || !frame.isGray {
+		return false
+	}
+	regionArea := int64(region.Dx()) * int64(region.Dy())
+	if regionArea <= 0 {
+		return false
+	}
+	minGradArea := max(int64(4096), regionArea/64)
+	for i := range frame.ops {
+		cmd := &frame.ops[i]
+		if cmd.op == opDrawImage {
+			s := frame.arena.images[cmd.dataIdx].surface
+			if s != nil && (s.Format == PixelGray8 || s.Format == PixelGray16) {
+				vis := cmd.pxBounds.Intersect(region)
+				if int64(vis.Dx())*int64(vis.Dy()) >= minGradArea {
+					return true
+				}
+			}
+			continue
+		}
+		if cmd.paintIdx < 0 {
+			continue
+		}
+		vis := cmd.pxBounds.Intersect(region)
+		if int64(vis.Dx())*int64(vis.Dy()) < minGradArea {
+			continue
+		}
+		p := frame.arena.paints[cmd.paintIdx].paint
+		switch p.Kind {
+		case PaintLinear, PaintRadial, PaintSweep:
+			if p.Gradient != nil {
+				if p.Gradient.Sample != nil {
+					return true
+				}
+				stops := p.Gradient.Stops
+				for k := range len(stops) - 1 {
+					if stops[k].Color != stops[k+1].Color && stops[k+1].Offset-stops[k].Offset > 1e-3 {
+						return true
+					}
+				}
+			}
+		case PaintMesh:
+			if p.Mesh != nil && (len(p.Mesh.Patches) > 0 || len(p.Mesh.Triangles) > 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // drawCompiledGlyphRun 将已缓存的字形Alpha8位图序列按瓦片范围裁剪并贴图合成至目标表面
 // 入参: cmd 编译后的字形序列热头, arena 冷数据仓库, gd 字形冷数据, target 目标表面, origin 目标原点, tileRect 瓦片矩形, drawClip 有效裁剪矩形, clipMask 可选裁剪掩码, ks 可选挖空状态, ng 可选非隔离透明组, tr 可选形状跟踪器, opts 渲染选项
 func drawCompiledGlyphRun(cmd *compiledOp, arena *compiledOpArena, gd *compiledGlyphData, target *Surface, origin image.Point, tileRect, drawClip image.Rectangle, clipMask []byte, ks *knockoutState, ng *nonIsolatedGroup, tr *shapeTracker, opts RenderOptions) {
@@ -5122,6 +5295,14 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, arena *compiledOp
 			fillMeshSpansRGBA8(ras, cmd.rule, pd.mesh, pd.paintInv, blend, target, origin, tileRect, clipMask)
 			return
 		}
+		if ks == nil && tr == nil && !trackAlpha && cmd.flags&opFlagHasPaintInv != 0 && pd.paintInv.IsAffine() && target.Format == PixelRGBA8Premul && target.Space.IsSRGB() && opts.HDRPeakNits <= 0 {
+			if pd.paint.Kind == PaintPattern && pd.patternSurf != nil && pd.paint.Pattern != nil && fillPatternSpansRGBA8(ras, cmd.rule, pd.patternSurf, pd.patternTile, pd.paint.Pattern, pd.paintInv, blend, target, origin, tileRect, clipMask) {
+				return
+			}
+			if pd.paint.Kind == PaintImage && pd.paint.Image != nil && pd.paint.Image.Surface != nil && !pd.paint.Image.AlphaMask && fillImagePaintSpansRGBA8(ras, cmd.rule, pd.paint.Image, pd.paintInv, blend, target, origin, tileRect, clipMask) {
+				return
+			}
+		}
 	}
 	toneMap := opts.HDRPeakNits > 0 && target.Format != PixelRGBA32FPremul
 	pe := initPaintSpanEval(cmd, arena, toneMap, opts.HDRPeakNits)
@@ -5171,12 +5352,13 @@ func fillRasterSpans(ras *analyticRasterizer, cmd *compiledOp, arena *compiledOp
 	})
 }
 
-// fillMeshSpansRGBA8 使用预计算重心增量游标沿扫描线X步进高速渲染sRGB RGBA8网格渐变
+// fillMeshSpansRGBA8 使用预乘直步进、连续段线性差分与SIMD写出沿扫描线X步进高速渲染sRGB RGBA8网格渐变
 // 入参: ras 解析光栅器, rule 填充规则, mesh 预编译网格BVH, paintInv 局部仿射逆矩阵, blend 混合模式, target 目标表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码
 func fillMeshSpansRGBA8(ras *analyticRasterizer, rule FillRule, mesh *meshBVH, paintInv Matrix, blend BlendMode, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte) {
 	tw := tileRect.Dx()
 	m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
 	normalBlend := blend == BlendNormal
+	var meshTmp [tileSize * 4]byte
 	ras.sweepBatch(rule, func(spans []aaSpan) {
 		for _, sp := range spans {
 			y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
@@ -5188,21 +5370,44 @@ func fillMeshSpansRGBA8(ras *analyticRasterizer, rule FillRule, mesh *meshBVH, p
 			lx := m0*px0 + m1*py + m2
 			ly := m3*px0 + m4*py + m5
 			cur := newMeshSpanCursor(mesh, m0, m3)
-			if normalBlend && clipMask == nil && cov == 255 {
+			if normalBlend && clipMask == nil {
+				count := x1 - x0
 				off := (x0 - origin.X) * 4
-				for range x1 - x0 {
-					col, ok := cur.step(lx, ly)
+				i := 0
+				for i < count {
+					if cur.active && count-i >= 2 {
+						run, r0, g0, b0, a0, dr, dg, db, da, opaque := cur.activeLinearRun(count - i)
+						if run > 0 {
+							if opaque && cov == 255 {
+								simdFillLinearColorSpanRGBA8(row[off:off+run*4], r0, g0, b0, a0, dr, dg, db, da, run)
+							} else {
+								for done := 0; done < run; done += tileSize {
+									chunk := min(tileSize, run-done)
+									fd := float32(done)
+									simdFillLinearColorSpanRGBA8(meshTmp[:chunk*4], r0+fd*dr, g0+fd*dg, b0+fd*db, a0+fd*da, dr, dg, db, da, chunk)
+									simdBlendPremulRow(row[off+done*4:], meshTmp[:chunk*4], chunk, uint32(cov))
+								}
+							}
+							lx += float64(run) * m0
+							ly += float64(run) * m3
+							off += run * 4
+							i += run
+							continue
+						}
+					}
+					px, ok := cur.stepPremulRGBA8(lx, ly)
 					lx += m0
 					ly += m3
-					if ok && col.A > 0 {
-						px := col.ToRGBA8()
-						if px.A == 255 {
-							binary.LittleEndian.PutUint32(row[off:], uint32(px.R)|uint32(px.G)<<8|uint32(px.B)<<16|0xFF000000)
-						} else if px.A > 0 {
-							blendPixelRGBA8(row[off:], px.R, px.G, px.B, px.A, 255, BlendNormal)
+					if ok {
+						a := uint8(px >> 24)
+						if a == 255 && cov == 255 {
+							binary.LittleEndian.PutUint32(row[off:], px)
+						} else if a > 0 {
+							blendPixelRGBA8(row[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, cov, BlendNormal)
 						}
 					}
 					off += 4
+					i++
 				}
 				continue
 			}
@@ -5223,20 +5428,620 @@ func fillMeshSpansRGBA8(ras *analyticRasterizer, rule FillRule, mesh *meshBVH, p
 						continue
 					}
 				}
-				col, ok := cur.step(cx, cy)
-				if !ok || (col.A <= 0 && normalBlend) {
+				px, ok := cur.stepPremulRGBA8(cx, cy)
+				if !ok {
 					continue
 				}
-				px := col.ToRGBA8()
+				a := uint8(px >> 24)
+				if a == 0 && normalBlend {
+					continue
+				}
 				off := (x - origin.X) * 4
-				if normalBlend && c == 255 && px.A == 255 {
-					binary.LittleEndian.PutUint32(row[off:], uint32(px.R)|uint32(px.G)<<8|uint32(px.B)<<16|0xFF000000)
+				if normalBlend && c == 255 && a == 255 {
+					binary.LittleEndian.PutUint32(row[off:], px)
 				} else {
-					blendPixelRGBA8(row[off:], px.R, px.G, px.B, px.A, c, blend)
+					blendPixelRGBA8(row[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, blend)
 				}
 			}
 		}
 	})
+}
+
+// wrapPosMod 将实数v规约至半开周期区间[0,period)
+// 入参: v 原始坐标, period 正周期长度
+// 返回: float64 规约后坐标
+func wrapPosMod(v, period float64) float64 {
+	r := math.Mod(v, period)
+	if r < 0 {
+		r += period
+		if r >= period {
+			return 0
+		}
+	}
+	return r
+}
+
+// mapCoord1DSpread 按指定延展模式将整数坐标映射至有效范围[0,size-1]
+// 入参: i 整数坐标, size 轴长度, spread 延展模式
+// 返回: int 映射索引, bool 是否有效
+func mapCoord1DSpread(i, size int, spread SpreadMode) (int, bool) {
+	switch spread {
+	case SpreadNone:
+		if i < 0 || i >= size {
+			return 0, false
+		}
+		return i, true
+	case SpreadRepeat:
+		r := i % size
+		if r < 0 {
+			r += size
+		}
+		return r, true
+	case SpreadReflect:
+		if size <= 1 {
+			return 0, true
+		}
+		p := size * 2
+		r := i % p
+		if r < 0 {
+			r += p
+		}
+		if r >= size {
+			r = p - 1 - r
+		}
+		return r, true
+	default:
+		if i < 0 {
+			return 0, true
+		}
+		if i >= size {
+			return size - 1, true
+		}
+		return i, true
+	}
+}
+
+// sampleRGBA8BilinearSpreadPx 按指定延展模式在浮点源坐标(u,v)处执行精确双线性RGBA8采样
+// 入参: s RGBA8预乘源表面, u 源X坐标, v 源Y坐标, spread 延展模式
+// 返回: uint32 打包预乘RGBA8像素
+func sampleRGBA8BilinearSpreadPx(s *Surface, u, v float64, spread SpreadMode) uint32 {
+	w, h := s.Width, s.Height
+	if spread == SpreadNone && (u < 0 || v < 0 || u >= float64(w) || v >= float64(h)) {
+		return 0
+	}
+	fx, fy := u-0.5, v-0.5
+	x0 := int(math.Floor(fx))
+	y0 := int(math.Floor(fy))
+	tx := float32(fx - float64(x0))
+	ty := float32(fy - float64(y0))
+	ix0, okX0 := mapCoord1DSpread(x0, w, spread)
+	ix1, okX1 := mapCoord1DSpread(x0+1, w, spread)
+	iy0, okY0 := mapCoord1DSpread(y0, h, spread)
+	iy1, okY1 := mapCoord1DSpread(y0+1, h, spread)
+	ux, uy := 1-tx, 1-ty
+	w00, w10, w01, w11 := ux*uy, tx*uy, ux*ty, tx*ty
+	var r, g, b, a float32
+	if okY0 {
+		row0 := s.Data[iy0*s.Stride:]
+		if okX0 {
+			o := ix0 * 4
+			r += float32(row0[o]) * w00
+			g += float32(row0[o+1]) * w00
+			b += float32(row0[o+2]) * w00
+			a += float32(row0[o+3]) * w00
+		}
+		if okX1 {
+			o := ix1 * 4
+			r += float32(row0[o]) * w10
+			g += float32(row0[o+1]) * w10
+			b += float32(row0[o+2]) * w10
+			a += float32(row0[o+3]) * w10
+		}
+	}
+	if okY1 {
+		row1 := s.Data[iy1*s.Stride:]
+		if okX0 {
+			o := ix0 * 4
+			r += float32(row1[o]) * w01
+			g += float32(row1[o+1]) * w01
+			b += float32(row1[o+2]) * w01
+			a += float32(row1[o+3]) * w01
+		}
+		if okX1 {
+			o := ix1 * 4
+			r += float32(row1[o]) * w11
+			g += float32(row1[o+1]) * w11
+			b += float32(row1[o+2]) * w11
+			a += float32(row1[o+3]) * w11
+		}
+	}
+	r8, g8, b8, a8 := clampByte32(r), clampByte32(g), clampByte32(b), clampByte32(a)
+	if s.Opaque && spread != SpreadNone {
+		a8 = 255
+	}
+	return uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | uint32(a8)<<24
+}
+
+// blitRGBA8RowNormalClipped 将连续RGBA8源切片按Normal模式与可选裁剪掩码高速合成至目标行
+// 入参: dst 目标起始切片, src 源起始切片, mask 可选裁剪掩码切片(与count等长或为nil), count 像素数, cov 覆盖率, srcOpaque 源是否全不透明
+func blitRGBA8RowNormalClipped(dst, src, mask []byte, count int, cov uint32, srcOpaque bool) {
+	if count <= 0 || cov == 0 {
+		return
+	}
+	if mask == nil {
+		if srcOpaque && cov == 255 {
+			copy(dst[:count*4], src[:count*4])
+		} else {
+			simdBlendPremulRow(dst, src, count, cov)
+		}
+		return
+	}
+	i := 0
+	for i < count {
+		for i+8 <= count && binary.LittleEndian.Uint64(mask[i:]) == 0 {
+			i += 8
+		}
+		for i < count && mask[i] == 0 {
+			i++
+		}
+		if i >= count {
+			break
+		}
+		if mask[i] == 255 {
+			runStart := i
+			i++
+			for i+8 <= count && binary.LittleEndian.Uint64(mask[i:]) == ^uint64(0) {
+				i += 8
+			}
+			for i < count && mask[i] == 255 {
+				i++
+			}
+			runLen := i - runStart
+			off := runStart * 4
+			if srcOpaque && cov == 255 {
+				copy(dst[off:off+runLen*4], src[off:off+runLen*4])
+			} else {
+				simdBlendPremulRow(dst[off:], src[off:], runLen, cov)
+			}
+			continue
+		}
+		c := uint8(div255(cov * uint32(mask[i])))
+		if c != 0 {
+			off := i * 4
+			a := src[off+3]
+			if a != 0 {
+				blendPixelRGBA8(dst[off:], src[off], src[off+1], src[off+2], a, c, BlendNormal)
+			}
+		}
+		i++
+	}
+}
+
+// affineBilinearSafeRun 计算双线性采样坐标在源表面安全内区[0,w-1)x[0,h-1)内满足16.16定点无越界的最大连续像素数
+// 入参: fx/fy 当前像素中心坐标(u-0.5,v-0.5), du/dv X步进, w/h 源宽高, maxRun 最大允许步数
+// 返回: int 安全连续像素数, int64 初始uFix, int64 初始vFix, int64 步进duFix, int64 步进dvFix
+func affineBilinearSafeRun(fx, fy, du, dv float64, w, h, maxRun int) (int, int64, int64, int64, int64) {
+	maxFx := float64(w - 1)
+	maxFy := float64(h - 1)
+	if fx < 0 || fx >= maxFx || fy < 0 || fy >= maxFy || math.Abs(du) >= 16384 || math.Abs(dv) >= 16384 {
+		return 0, 0, 0, 0, 0
+	}
+	remX := maxRun
+	if du > 1e-12 {
+		remX = int((maxFx-fx)/du) + 1
+	} else if du < -1e-12 {
+		remX = int(fx/(-du)) + 1
+	}
+	remY := maxRun
+	if dv > 1e-12 {
+		remY = int((maxFy-fy)/dv) + 1
+	} else if dv < -1e-12 {
+		remY = int(fy/(-dv)) + 1
+	}
+	run := min(maxRun, min(remX, remY))
+	if run <= 0 {
+		return 0, 0, 0, 0, 0
+	}
+	uFix := fastRoundInt64(fx * 65536)
+	vFix := fastRoundInt64(fy * 65536)
+	duFix := fastRoundInt64(du * 65536)
+	dvFix := fastRoundInt64(dv * 65536)
+	maxUFix := int64(w-1) << 16
+	maxVFix := int64(h-1) << 16
+	if uFix < 0 || uFix >= maxUFix || vFix < 0 || vFix >= maxVFix {
+		return 0, 0, 0, 0, 0
+	}
+	for run > 0 {
+		eu := uFix + int64(run-1)*duFix
+		ev := vFix + int64(run-1)*dvFix
+		if eu >= 0 && eu < maxUFix && ev >= 0 && ev < maxVFix {
+			break
+		}
+		run--
+	}
+	return run, uFix, vFix, duFix, dvFix
+}
+
+// fillPatternSpansRGBA8 为sRGB RGBA8平铺底纹提供轴对齐周期切片与仿射双线性安全分段SIMD快速渲染通路
+// 入参: ras 解析光栅器, rule 填充规则, patSurf 预光栅化底纹表面, tile 底纹逻辑矩形, pat 底纹规格, paintInv 仿射逆矩阵, blend 混合模式, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码
+// 返回: bool 是否已由快速通路完成渲染
+func fillPatternSpansRGBA8(ras *analyticRasterizer, rule FillRule, patSurf *Surface, tile Rect, pat *PatternSpec, paintInv Matrix, blend BlendMode, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte) bool {
+	if blend != BlendNormal || patSurf.Format != PixelRGBA8Premul || !patSurf.Space.IsSRGB() || patSurf.Width <= 0 || patSurf.Height <= 0 {
+		return false
+	}
+	xStep := pat.XStep
+	if xStep <= DefaultEpsilon {
+		xStep = tile.Width()
+	}
+	yStep := pat.YStep
+	if yStep <= DefaultEpsilon {
+		yStep = tile.Height()
+	}
+	if xStep <= DefaultEpsilon || yStep <= DefaultEpsilon || tile.Width() <= DefaultEpsilon || tile.Height() <= DefaultEpsilon {
+		return false
+	}
+	if math.Abs(xStep-tile.Width()) > DefaultEpsilon || math.Abs(yStep-tile.Height()) > DefaultEpsilon {
+		return false
+	}
+	m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
+	patW, patH := patSurf.Width, patSurf.Height
+	patUScale := float64(patW) / tile.Width()
+	patVScale := float64(patH) / tile.Height()
+	scaleX := math.Hypot(m0, m3) * patUScale
+	scaleY := math.Hypot(m1, m4) * patVScale
+	filter := pat.Filter
+	if filter == FilterAuto {
+		if scaleX > 1.0+1e-6 || scaleY > 1.0+1e-6 {
+			return false
+		}
+		filter = FilterBilinear
+	}
+	if filter != FilterBilinear && filter != FilterNearest {
+		return false
+	}
+	tw := tileRect.Dx()
+	if math.Abs(m1) <= 1e-9 && math.Abs(m3) <= 1e-9 && math.Abs(m0*patUScale-1) <= 1e-9 && math.Abs(m4*patVScale-1) <= 1e-9 {
+		u0 := (m0*(float64(tileRect.Min.X)+0.5)+m2-tile.Min.X)*patUScale - 0.5
+		v0 := (m4*(float64(tileRect.Min.Y)+0.5)+m5-tile.Min.Y)*patVScale - 0.5
+		offX := int(math.Round(u0)) - tileRect.Min.X
+		offY := int(math.Round(v0)) - tileRect.Min.Y
+		uLast := (m0*(float64(tileRect.Max.X-1)+0.5)+m2-tile.Min.X)*patUScale - 0.5
+		vLast := (m4*(float64(tileRect.Max.Y-1)+0.5)+m5-tile.Min.Y)*patVScale - 0.5
+		if math.Abs(u0-float64(tileRect.Min.X+offX)) <= 1e-6 && math.Abs(v0-float64(tileRect.Min.Y+offY)) <= 1e-6 &&
+			math.Abs(uLast-float64(tileRect.Max.X-1+offX)) <= 1e-5 && math.Abs(vLast-float64(tileRect.Max.Y-1+offY)) <= 1e-5 {
+			ras.sweepBatch(rule, func(spans []aaSpan) {
+				for _, sp := range spans {
+					y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
+					sy := (y + offY) % patH
+					if sy < 0 {
+						sy += patH
+					}
+					srcRow := patSurf.Data[sy*patSurf.Stride:]
+					dstRow := target.Data[(y-origin.Y)*target.Stride:]
+					mRow := (y - tileRect.Min.Y) * tw
+					sx := (x0 + offX) % patW
+					if sx < 0 {
+						sx += patW
+					}
+					rem := x1 - x0
+					dx := x0
+					for rem > 0 {
+						seg := min(rem, patW-sx)
+						var segMask []byte
+						if clipMask != nil {
+							mo := mRow + (dx - tileRect.Min.X)
+							segMask = clipMask[mo : mo+seg]
+						}
+						blitRGBA8RowNormalClipped(dstRow[(dx-origin.X)*4:], srcRow[sx*4:], segMask, seg, uint32(cov), patSurf.Opaque)
+						dx += seg
+						rem -= seg
+						sx = 0
+					}
+				}
+			})
+			return true
+		}
+	}
+	if filter != FilterBilinear || patW < 2 || patH < 2 {
+		return false
+	}
+	wf, hf := float64(patW), float64(patH)
+	du := m0 * patUScale
+	dv := m3 * patVScale
+	var patTmp [tileSize * 4]byte
+	ras.sweepBatch(rule, func(spans []aaSpan) {
+		for _, sp := range spans {
+			y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
+			dstRow := target.Data[(y-origin.Y)*target.Stride:]
+			mRow := (y - tileRect.Min.Y) * tw
+			py := float64(y) + 0.5
+			px0 := float64(x0) + 0.5
+			u := wrapPosMod((m0*px0+m1*py+m2-tile.Min.X)*patUScale, wf)
+			v := wrapPosMod((m3*px0+m4*py+m5-tile.Min.Y)*patVScale, hf)
+			rem := x1 - x0
+			dx := x0
+			for rem > 0 {
+				run, uFix, vFix, duFix, dvFix := affineBilinearSafeRun(u-0.5, v-0.5, du, dv, patW, patH, rem)
+				if run >= 4 {
+					if clipMask == nil && patSurf.Opaque && cov == 255 {
+						simdSampleAffineBilinearRGBA8(dstRow[(dx-origin.X)*4:], patSurf.Data, patSurf.Stride, uFix, vFix, duFix, dvFix, run, true)
+					} else {
+						curU, curV := uFix, vFix
+						for done := 0; done < run; done += tileSize {
+							chunk := min(tileSize, run-done)
+							simdSampleAffineBilinearRGBA8(patTmp[:chunk*4], patSurf.Data, patSurf.Stride, curU, curV, duFix, dvFix, chunk, patSurf.Opaque)
+							var segMask []byte
+							if clipMask != nil {
+								mo := mRow + (dx + done - tileRect.Min.X)
+								segMask = clipMask[mo : mo+chunk]
+							}
+							blitRGBA8RowNormalClipped(dstRow[(dx+done-origin.X)*4:], patTmp[:chunk*4], segMask, chunk, uint32(cov), patSurf.Opaque)
+							curU += int64(chunk) * duFix
+							curV += int64(chunk) * dvFix
+						}
+					}
+					u = wrapPosMod(u+float64(run)*du, wf)
+					v = wrapPosMod(v+float64(run)*dv, hf)
+					dx += run
+					rem -= run
+					continue
+				}
+				c := cov
+				if clipMask != nil {
+					mc := clipMask[mRow+(dx-tileRect.Min.X)]
+					if mc == 0 {
+						u = wrapPosMod(u+du, wf)
+						v = wrapPosMod(v+dv, hf)
+						dx++
+						rem--
+						continue
+					}
+					c = uint8(div255(uint32(cov) * uint32(mc)))
+				}
+				if c != 0 {
+					px := sampleRGBA8BilinearSpreadPx(patSurf, u, v, SpreadRepeat)
+					a := uint8(px >> 24)
+					if a != 0 {
+						off := (dx - origin.X) * 4
+						if c == 255 && a == 255 {
+							binary.LittleEndian.PutUint32(dstRow[off:], px)
+						} else {
+							blendPixelRGBA8(dstRow[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, BlendNormal)
+						}
+					}
+				}
+				u = wrapPosMod(u+du, wf)
+				v = wrapPosMod(v+dv, hf)
+				dx++
+				rem--
+			}
+		}
+	})
+	return true
+}
+
+// fillImagePaintSpansRGBA8 为路径PaintImage sRGB RGBA8着色器提供轴对齐切片与仿射双线性安全分段SIMD快速渲染通路
+// 入参: ras 解析光栅器, rule 填充规则, img 图像着色器规格, paintInv 仿射逆矩阵, blend 混合模式, target 目标RGBA8表面, origin 目标原点, tileRect 瓦片矩形, clipMask 可选裁剪掩码
+// 返回: bool 是否已由快速通路完成渲染
+func fillImagePaintSpansRGBA8(ras *analyticRasterizer, rule FillRule, img *ImagePaintSpec, paintInv Matrix, blend BlendMode, target *Surface, origin image.Point, tileRect image.Rectangle, clipMask []byte) bool {
+	s := img.Surface
+	if blend != BlendNormal || s.Format != PixelRGBA8Premul || !s.Space.IsSRGB() || s.Width <= 0 || s.Height <= 0 || img.Opacity < 0 || img.Opacity > 1 {
+		return false
+	}
+	if img.Opacity == 0 {
+		return true
+	}
+	m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
+	scaleX := math.Hypot(m0, m3)
+	scaleY := math.Hypot(m1, m4)
+	filter := img.Filter
+	if filter == FilterAuto {
+		if scaleX > 1.0+1e-6 || scaleY > 1.0+1e-6 {
+			return false
+		}
+		filter = FilterBilinear
+	}
+	if filter != FilterBilinear && filter != FilterNearest {
+		return false
+	}
+	w, h := s.Width, s.Height
+	tw := tileRect.Dx()
+	opacity := float64(img.Opacity)
+	fullOpaque := img.Opacity >= 1
+	if math.Abs(m1) <= 1e-9 && math.Abs(m3) <= 1e-9 && math.Abs(m0-1) <= 1e-9 && math.Abs(m4-1) <= 1e-9 {
+		u0 := m0*(float64(tileRect.Min.X)+0.5) + m2 - 0.5
+		v0 := m4*(float64(tileRect.Min.Y)+0.5) + m5 - 0.5
+		offX := int(math.Round(u0)) - tileRect.Min.X
+		offY := int(math.Round(v0)) - tileRect.Min.Y
+		uLast := m0*(float64(tileRect.Max.X-1)+0.5) + m2 - 0.5
+		vLast := m4*(float64(tileRect.Max.Y-1)+0.5) + m5 - 0.5
+		if math.Abs(u0-float64(tileRect.Min.X+offX)) <= 1e-6 && math.Abs(v0-float64(tileRect.Min.Y+offY)) <= 1e-6 &&
+			math.Abs(uLast-float64(tileRect.Max.X-1+offX)) <= 1e-5 && math.Abs(vLast-float64(tileRect.Max.Y-1+offY)) <= 1e-5 {
+			ras.sweepBatch(rule, func(spans []aaSpan) {
+				for _, sp := range spans {
+					y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
+					effCov := uint32(cov)
+					if !fullOpaque {
+						effCov = uint32(fastRoundInt64(float64(cov) * opacity))
+						if effCov == 0 {
+							continue
+						}
+					}
+					sy, okY := mapCoord1DSpread(y+offY, h, img.Spread)
+					if !okY {
+						continue
+					}
+					srcRow := s.Data[sy*s.Stride:]
+					dstRow := target.Data[(y-origin.Y)*target.Stride:]
+					mRow := (y - tileRect.Min.Y) * tw
+					switch img.Spread {
+					case SpreadNone:
+						vx0 := max(x0, -offX)
+						vx1 := min(x1, w-offX)
+						if vx0 >= vx1 {
+							continue
+						}
+						seg := vx1 - vx0
+						var segMask []byte
+						if clipMask != nil {
+							mo := mRow + (vx0 - tileRect.Min.X)
+							segMask = clipMask[mo : mo+seg]
+						}
+						blitRGBA8RowNormalClipped(dstRow[(vx0-origin.X)*4:], srcRow[(vx0+offX)*4:], segMask, seg, effCov, s.Opaque)
+					case SpreadPad:
+						leftEnd := min(x1, -offX)
+						if leftEnd > x0 {
+							lpx := color.RGBA{R: srcRow[0], G: srcRow[1], B: srcRow[2], A: srcRow[3]}
+							blendSolidClippedSpanRGBA8(dstRow, lpx, BlendNormal, origin, tileRect, tw, clipMask, y, x0, leftEnd, uint8(effCov))
+						}
+						vx0 := max(x0, -offX)
+						vx1 := min(x1, w-offX)
+						if vx0 < vx1 {
+							seg := vx1 - vx0
+							var segMask []byte
+							if clipMask != nil {
+								mo := mRow + (vx0 - tileRect.Min.X)
+								segMask = clipMask[mo : mo+seg]
+							}
+							blitRGBA8RowNormalClipped(dstRow[(vx0-origin.X)*4:], srcRow[(vx0+offX)*4:], segMask, seg, effCov, s.Opaque)
+						}
+						rightStart := max(x0, w-offX)
+						if rightStart < x1 {
+							ro := (w - 1) * 4
+							rpx := color.RGBA{R: srcRow[ro], G: srcRow[ro+1], B: srcRow[ro+2], A: srcRow[ro+3]}
+							blendSolidClippedSpanRGBA8(dstRow, rpx, BlendNormal, origin, tileRect, tw, clipMask, y, rightStart, x1, uint8(effCov))
+						}
+					case SpreadRepeat:
+						sx := (x0 + offX) % w
+						if sx < 0 {
+							sx += w
+						}
+						rem := x1 - x0
+						dx := x0
+						for rem > 0 {
+							seg := min(rem, w-sx)
+							var segMask []byte
+							if clipMask != nil {
+								mo := mRow + (dx - tileRect.Min.X)
+								segMask = clipMask[mo : mo+seg]
+							}
+							blitRGBA8RowNormalClipped(dstRow[(dx-origin.X)*4:], srcRow[sx*4:], segMask, seg, effCov, s.Opaque)
+							dx += seg
+							rem -= seg
+							sx = 0
+						}
+					default:
+						for x := x0; x < x1; x++ {
+							c := uint8(effCov)
+							if clipMask != nil {
+								mc := clipMask[mRow+(x-tileRect.Min.X)]
+								if mc == 0 {
+									continue
+								}
+								c = uint8(div255(effCov * uint32(mc)))
+								if c == 0 {
+									continue
+								}
+							}
+							sx, _ := mapCoord1DSpread(x+offX, w, img.Spread)
+							so := sx * 4
+							a := srcRow[so+3]
+							if a == 0 {
+								continue
+							}
+							do := (x - origin.X) * 4
+							if c == 255 && a == 255 {
+								copy(dstRow[do:do+4], srcRow[so:so+4])
+							} else {
+								blendPixelRGBA8(dstRow[do:], srcRow[so], srcRow[so+1], srcRow[so+2], a, c, BlendNormal)
+							}
+						}
+					}
+				}
+			})
+			return true
+		}
+	}
+	if filter != FilterBilinear || w < 2 || h < 2 {
+		return false
+	}
+	var imgTmp [tileSize * 4]byte
+	ras.sweepBatch(rule, func(spans []aaSpan) {
+		for _, sp := range spans {
+			y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
+			effCov := uint32(cov)
+			if !fullOpaque {
+				effCov = uint32(fastRoundInt64(float64(cov) * opacity))
+				if effCov == 0 {
+					continue
+				}
+			}
+			dstRow := target.Data[(y-origin.Y)*target.Stride:]
+			mRow := (y - tileRect.Min.Y) * tw
+			py := float64(y) + 0.5
+			px0 := float64(x0) + 0.5
+			u := m0*px0 + m1*py + m2
+			v := m3*px0 + m4*py + m5
+			rem := x1 - x0
+			dx := x0
+			for rem > 0 {
+				run, uFix, vFix, duFix, dvFix := affineBilinearSafeRun(u-0.5, v-0.5, m0, m3, w, h, rem)
+				if run >= 4 {
+					if clipMask == nil && s.Opaque && effCov == 255 {
+						simdSampleAffineBilinearRGBA8(dstRow[(dx-origin.X)*4:], s.Data, s.Stride, uFix, vFix, duFix, dvFix, run, true)
+					} else {
+						curU, curV := uFix, vFix
+						for done := 0; done < run; done += tileSize {
+							chunk := min(tileSize, run-done)
+							simdSampleAffineBilinearRGBA8(imgTmp[:chunk*4], s.Data, s.Stride, curU, curV, duFix, dvFix, chunk, s.Opaque)
+							var segMask []byte
+							if clipMask != nil {
+								mo := mRow + (dx + done - tileRect.Min.X)
+								segMask = clipMask[mo : mo+chunk]
+							}
+							blitRGBA8RowNormalClipped(dstRow[(dx+done-origin.X)*4:], imgTmp[:chunk*4], segMask, chunk, effCov, s.Opaque)
+							curU += int64(chunk) * duFix
+							curV += int64(chunk) * dvFix
+						}
+					}
+					u += float64(run) * m0
+					v += float64(run) * m3
+					dx += run
+					rem -= run
+					continue
+				}
+				c := uint8(effCov)
+				if clipMask != nil {
+					mc := clipMask[mRow+(dx-tileRect.Min.X)]
+					if mc == 0 {
+						u += m0
+						v += m3
+						dx++
+						rem--
+						continue
+					}
+					c = uint8(div255(effCov * uint32(mc)))
+				}
+				if c != 0 {
+					px := sampleRGBA8BilinearSpreadPx(s, u, v, img.Spread)
+					a := uint8(px >> 24)
+					if a != 0 {
+						off := (dx - origin.X) * 4
+						if c == 255 && a == 255 {
+							binary.LittleEndian.PutUint32(dstRow[off:], px)
+						} else {
+							blendPixelRGBA8(dstRow[off:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, BlendNormal)
+						}
+					}
+				}
+				u += m0
+				v += m3
+				dx++
+				rem--
+			}
+		}
+	})
+	return true
 }
 
 // preparePaintMatrix 预计算着色器局部逆矩阵
@@ -5425,6 +6230,16 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 			}
 		}
 		fastPad := affine && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
+		fastSpread := affine && g.ExtendStart && g.ExtendEnd && (g.Spread == SpreadRepeat || g.Spread == SpreadReflect)
+		reflectSpread := g.Spread == SpreadReflect
+		spreadScale := g.Period
+		if spreadScale <= 0 {
+			spreadScale = 1
+		}
+		if reflectSpread {
+			spreadScale *= 2
+		}
+		invSpreadScale := 1.0 / spreadScale
 		var gradTmp [tileSize * 4]byte
 		ras.sweepBatch(rule, func(spans []aaSpan) {
 			for _, sp := range spans {
@@ -5433,6 +6248,93 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 				row := target.Data[dy*target.Stride:]
 				mRow := (y - tileRect.Min.Y) * tw
 				py := float64(y) + 0.5
+				if fastSpread && normalBlend {
+					count := x1 - x0
+					tStart := t00 + (float64(x0)+0.5)*tdx + py*tdy
+					u0 := tStart * invSpreadScale
+					du := tdx * invSpreadScale
+					if math.Abs(u0) < 1e9 && math.Abs(du) < 1e7 {
+						f0 := u0 - math.Floor(u0)
+						df := du - math.Floor(du)
+						phase := uint32(fastRoundInt64(f0 * 4294967296.0))
+						dphase := uint32(fastRoundInt64(df * 4294967296.0))
+						if clipMask == nil {
+							off := (x0 - origin.X) * 4
+							if opaque && cov == 255 {
+								simdFillLinearGradSpanSpread(row[off:], lut, phase, dphase, reflectSpread, count)
+								continue
+							}
+							if count >= 4 {
+								curPhase := phase
+								for done := 0; done < count; done += tileSize {
+									chunk := min(tileSize, count-done)
+									simdFillLinearGradSpanSpread(gradTmp[:chunk*4], lut, curPhase, dphase, reflectSpread, chunk)
+									simdBlendPremulRow(row[off+done*4:], gradTmp[:chunk*4], chunk, uint32(cov))
+									curPhase += uint32(chunk) * dphase
+								}
+								continue
+							}
+						} else if count >= 4 {
+							mask := clipMask[mRow+(x0-tileRect.Min.X) : mRow+(x1-tileRect.Min.X)]
+							baseOff := x0 - origin.X
+							i := 0
+							for i < count {
+								for i+8 <= count && binary.LittleEndian.Uint64(mask[i:]) == 0 {
+									i += 8
+								}
+								for i < count && mask[i] == 0 {
+									i++
+								}
+								if i >= count {
+									break
+								}
+								if mask[i] == 255 {
+									runStart := i
+									i++
+									for i+8 <= count && binary.LittleEndian.Uint64(mask[i:]) == ^uint64(0) {
+										i += 8
+									}
+									for i < count && mask[i] == 255 {
+										i++
+									}
+									runLen := i - runStart
+									runPhase := phase + uint32(runStart)*dphase
+									runOff := (baseOff + runStart) * 4
+									if opaque && cov == 255 {
+										simdFillLinearGradSpanSpread(row[runOff:], lut, runPhase, dphase, reflectSpread, runLen)
+									} else {
+										for done := 0; done < runLen; done += tileSize {
+											chunk := min(tileSize, runLen-done)
+											simdFillLinearGradSpanSpread(gradTmp[:chunk*4], lut, runPhase, dphase, reflectSpread, chunk)
+											simdBlendPremulRow(row[runOff+done*4:], gradTmp[:chunk*4], chunk, uint32(cov))
+											runPhase += uint32(chunk) * dphase
+										}
+									}
+									continue
+								}
+								c := uint8(div255(uint32(cov) * uint32(mask[i])))
+								if c != 0 {
+									p := phase + uint32(i)*dphase
+									var idx uint64
+									if !reflectSpread {
+										idx = (uint64(p)*1023 + (uint64(1) << 31)) >> 32
+									} else {
+										pm := uint32(int32(p) >> 31)
+										mir := (p ^ pm) & 0x7FFFFFFF
+										idx = (uint64(mir)*1023 + (uint64(1) << 30)) >> 31
+									}
+									px := lut[idx]
+									a := uint8(px >> 24)
+									if a != 0 {
+										blendPixelRGBA8(row[(baseOff+i)*4:], uint8(px), uint8(px>>8), uint8(px>>16), a, c, BlendNormal)
+									}
+								}
+								i++
+							}
+							continue
+						}
+					}
+				}
 				if fastPad {
 					count := x1 - x0
 					tStart := (t00 + (float64(x0)+0.5)*tdx + py*tdy) * float64(lutMax)
@@ -5737,6 +6639,43 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 		if startAng < 0 {
 			startAng += twoPi
 		}
+		fastSweepSIMD := affine && normalBlend && (g.Spread == SpreadPad || g.Spread == SpreadRepeat || g.Spread == SpreadReflect)
+		var swParams sweepGradSpanParams
+		var swDirectOpaque bool
+		if fastSweepSIMD {
+			spPer := g.Period
+			if spPer <= 0 {
+				spPer = 1
+			}
+			swParams = sweepGradSpanParams{
+				m0:       m0,
+				m3:       m3,
+				startAng: startAng,
+				invSpan:  invSpan,
+				invPer:   1.0 / spPer,
+				bgPx:     bgPx,
+			}
+			if reverse {
+				swParams.reverse = 1
+			}
+			switch g.Spread {
+			case SpreadRepeat:
+				swParams.spread = 1
+			case SpreadReflect:
+				swParams.spread = 2
+			}
+			if g.ExtendStart {
+				swParams.extStart = 1
+			}
+			if g.ExtendEnd {
+				swParams.extEnd = 1
+			}
+			if hasBg {
+				swParams.hasBg = 1
+			}
+			swDirectOpaque = opaque && ((g.ExtendStart && g.ExtendEnd) || (hasBg && bgPx>>24 == 255))
+		}
+		var sweepTmp [tileSize * 4]byte
 		ras.sweepBatch(rule, func(spans []aaSpan) {
 			for _, sp := range spans {
 				y, x0, x1, cov := int(sp.y), int(sp.x0), int(sp.x1), sp.cov
@@ -5747,6 +6686,23 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 				px0 := float64(x0) + 0.5
 				lx := m0*px0 + m1*py + m2 - g.Start.X
 				ly := m3*px0 + m4*py + m5 - g.Start.Y
+				if fastSweepSIMD && clipMask == nil && x1-x0 >= 4 {
+					count := x1 - x0
+					off := (x0 - origin.X) * 4
+					if swDirectOpaque && cov == 255 {
+						simdFillSweepGradSpan(row[off:], lut, &swParams, lx, ly, count)
+						continue
+					}
+					curLX, curLY := lx, ly
+					for done := 0; done < count; done += tileSize {
+						chunk := min(tileSize, count-done)
+						simdFillSweepGradSpan(sweepTmp[:chunk*4], lut, &swParams, curLX, curLY, chunk)
+						simdBlendPremulRow(row[off+done*4:], sweepTmp[:chunk*4], chunk, uint32(cov))
+						curLX += float64(chunk) * m0
+						curLY += float64(chunk) * m3
+					}
+					continue
+				}
 				if normalBlend && fastPad && opaque && clipMask == nil && cov == 255 {
 					off := (x0 - origin.X) * 4
 					for range x1 - x0 {
@@ -5839,12 +6795,19 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 	m0, m1, m2, m3, m4, m5 := paintInv[0], paintInv[1], paintInv[2], paintInv[3], paintInv[4], paintInv[5]
 	concentric := affine && g.Start == g.End && g.R0 == 0 && g.R1 > 1e-12
 	fastConcentricPad := concentric && g.Spread == SpreadPad && g.ExtendStart && g.ExtendEnd
-	var invR1, scaleRadialLUT float64
+	fastConcentricSpread := concentric && g.ExtendStart && g.ExtendEnd && (g.Spread == SpreadRepeat || g.Spread == SpreadReflect)
+	radialReflect := g.Spread == SpreadReflect
+	var invR1, scaleRadialLUT, invRadialPeriod float64
 	var r1Sq float64
 	if concentric {
 		invR1 = 1.0 / g.R1
 		scaleRadialLUT = float64(lutMax) * invR1
 		r1Sq = g.R1 * g.R1
+		rPer := g.Period
+		if rPer <= 0 {
+			rPer = 1
+		}
+		invRadialPeriod = invR1 / rPer
 	}
 	var tcParams twoCircleRadialSpanParams
 	fastTwoCirclePad := false
@@ -5903,6 +6866,26 @@ func fillGradientSpansRGBA8(ras *analyticRasterizer, rule FillRule, kind PaintKi
 					for done := 0; done < count; done += tileSize {
 						chunk := min(tileSize, count-done)
 						simdFillRadialGradSpanOpaque(radialTmp[:chunk*4], lut, rx, ry, m0, m3, scaleRadialLUT, r1Sq, chunk)
+						simdBlendPremulRow(row[off+done*4:], radialTmp[:chunk*4], chunk, uint32(cov))
+						rx += float64(chunk) * m0
+						ry += float64(chunk) * m3
+					}
+					continue
+				}
+			}
+			if normalBlend && fastConcentricSpread && clipMask == nil {
+				count := x1 - x0
+				rx := lx - g.Start.X
+				ry := ly - g.Start.Y
+				off := (x0 - origin.X) * 4
+				if opaque && cov == 255 {
+					simdFillRadialGradSpanSpread(row[off:], lut, rx, ry, m0, m3, invRadialPeriod, radialReflect, count)
+					continue
+				}
+				if count >= 4 {
+					for done := 0; done < count; done += tileSize {
+						chunk := min(tileSize, count-done)
+						simdFillRadialGradSpanSpread(radialTmp[:chunk*4], lut, rx, ry, m0, m3, invRadialPeriod, radialReflect, chunk)
 						simdBlendPremulRow(row[off+done*4:], radialTmp[:chunk*4], chunk, uint32(cov))
 						rx += float64(chunk) * m0
 						ry += float64(chunk) * m3
@@ -6471,7 +7454,6 @@ func drawTransformedImage(cmd *compiledOp, img *compiledImageData, target *Surfa
 			uInHi := float64(wMax) + 0.498
 			vInHi := float64(hMax) + 0.498
 			fastOpaqueInner := opacity == 1 && blend == BlendNormal && clipMask == nil && src.Opaque
-			fastNormalInner := opacity == 1 && blend == BlendNormal && clipMask == nil && !src.Opaque
 			var sampleTmp [tileSize * 4]byte
 			sampleEdge := func(dRow []byte, mRow int, uRow, vRow float64, x0, x1 int) {
 				for x := x0; x < x1; x++ {
@@ -6566,16 +7548,24 @@ func drawTransformedImage(cmd *compiledOp, img *compiledImageData, target *Surfa
 					if fastOpaqueInner {
 						do := (inStart - origin.X) * 4
 						simdSampleAffineBilinearRGBA8(dRow[do:], sData, sStride, uFix, vFix, duFix, dvFix, inEnd-inStart, true)
-					} else if fastNormalInner && inEnd-inStart >= 4 {
-						count := inEnd - inStart
-						do := (inStart - origin.X) * 4
-						curU, curV := uFix, vFix
-						for done := 0; done < count; done += tileSize {
-							chunk := min(tileSize, count-done)
-							simdSampleAffineBilinearRGBA8(sampleTmp[:chunk*4], sData, sStride, curU, curV, duFix, dvFix, chunk, false)
-							simdBlendPremulRow(dRow[do+done*4:], sampleTmp[:chunk*4], chunk, 255)
-							curU += int64(chunk) * duFix
-							curV += int64(chunk) * dvFix
+					} else if blend == BlendNormal && inEnd-inStart >= 4 {
+						opByte := uint32(fastRoundInt64(float64(opacity) * 255.0))
+						if opByte > 0 {
+							count := inEnd - inStart
+							do := (inStart - origin.X) * 4
+							curU, curV := uFix, vFix
+							for done := 0; done < count; done += tileSize {
+								chunk := min(tileSize, count-done)
+								simdSampleAffineBilinearRGBA8(sampleTmp[:chunk*4], sData, sStride, curU, curV, duFix, dvFix, chunk, src.Opaque)
+								var segMask []byte
+								if clipMask != nil {
+									mo := mRow + (inStart + done - tileRect.Min.X)
+									segMask = clipMask[mo : mo+chunk]
+								}
+								blitRGBA8RowNormalClipped(dRow[do+done*4:], sampleTmp[:chunk*4], segMask, chunk, opByte, src.Opaque)
+								curU += int64(chunk) * duFix
+								curV += int64(chunk) * dvFix
+							}
 						}
 					} else {
 						for x := inStart; x < inEnd; x++ {
@@ -7204,7 +8194,7 @@ func releaseTileWorkspace(ws *tileWorkspace) {
 			ws.ras.clearDenseActive()
 			ws.ras.minY = ws.ras.maxY
 		}
-		if cap(ws.ras.cells) > 8192 || cap(ws.ras.rowHead) > 2048 || cap(ws.ras.rowMinX) > 1024 {
+		if cap(ws.ras.denseCells) > denseMaxPixels || cap(ws.ras.cells) > 8192 || cap(ws.ras.rowHead) > 2048 || cap(ws.ras.rowMinX) > 1024 {
 			releaseRasterizer(ws.ras)
 			ws.ras = nil
 		}
@@ -7765,13 +8755,13 @@ func (f *preparedRenderFrame) release() {
 	} else if f.coldByKey != nil {
 		clear(f.coldByKey)
 	}
-	if cap(f.ops) > 8192 {
+	if cap(f.ops) > 4096 {
 		f.ops = nil
 	} else {
 		f.ops = f.ops[:0]
 	}
 	clear(f.arena.paths)
-	if cap(f.arena.paths) > 4096 {
+	if cap(f.arena.paths) > 2048 {
 		f.arena.paths = nil
 	} else {
 		f.arena.paths = f.arena.paths[:0]
@@ -7800,7 +8790,7 @@ func (f *preparedRenderFrame) release() {
 		f.arena.glyphs = f.arena.glyphs[:0]
 	}
 	clear(f.arena.glyphPool)
-	if cap(f.arena.glyphPool) > 16384 {
+	if cap(f.arena.glyphPool) > 4096 {
 		f.arena.glyphPool = nil
 	} else {
 		f.arena.glyphPool = f.arena.glyphPool[:0]
@@ -7826,7 +8816,7 @@ func (f *preparedRenderFrame) release() {
 	} else {
 		f.bins = f.bins[:0]
 	}
-	if cap(f.flatBins) > 16384 {
+	if cap(f.flatBins) > 8192 {
 		f.flatBins = nil
 	} else {
 		f.flatBins = f.flatBins[:0]
@@ -7841,13 +8831,13 @@ func (f *preparedRenderFrame) release() {
 	} else {
 		f.binCounts = f.binCounts[:0]
 	}
-	if cap(f.binItems) > 8192 {
+	if cap(f.binItems) > 4096 {
 		f.binItems = nil
 	} else {
 		f.binItems = f.binItems[:0]
 	}
 	clear(f.strokeJobs)
-	if cap(f.strokeJobs) > 2048 {
+	if cap(f.strokeJobs) > 1024 {
 		f.strokeJobs = nil
 	} else {
 		f.strokeJobs = f.strokeJobs[:0]

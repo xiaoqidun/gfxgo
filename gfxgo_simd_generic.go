@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -65,6 +65,13 @@ func simdFlateFastScan(_ *flateFastScanState) bool {
 // 入参: st 扫描状态
 // 返回: bool 恒为false
 func simdFlateBucket4Scan(_ *flateBucket4ScanState) bool {
+	return false
+}
+
+// simdFlateChainScan 在非amd64/arm64平台返回false回退纯Go主链LZ77扫描
+// 入参: st 扫描状态
+// 返回: bool 恒为false
+func simdFlateChainScan(_ *flateChainScanState) bool {
 	return false
 }
 
@@ -256,6 +263,30 @@ func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, 
 	simdFillLinearGradSpanOpaqueGeneric(dst, lut, tf, dtf, count)
 }
 
+// simdFillLinearColorSpanRGBA8 调度纯Go回退线性差分预乘RGBA8 Span写出
+// 入参: dst 目标RGBA8起始切片, r0/g0/b0/a0 255缩放起始预乘通道, dr/dg/db/da 单像素增量, count 像素数
+func simdFillLinearColorSpanRGBA8(dst []byte, r0, g0, b0, a0, dr, dg, db, da float32, count int) {
+	simdFillLinearColorSpanRGBA8Generic(dst, r0, g0, b0, a0, dr, dg, db, da, count)
+}
+
+// simdFillLinearGradSpanSpread 调度纯Go回退Repeat/Reflect线性渐变Span填充
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, phase 初始相位, dphase 步进增量, reflect 是否反射, count 像素数
+func simdFillLinearGradSpanSpread(dst []byte, lut *[1024]uint32, phase, dphase uint32, reflect bool, count int) {
+	simdFillLinearGradSpanSpreadGeneric(dst, lut, phase, dphase, reflect, count)
+}
+
+// simdFillRadialGradSpanSpread 调度纯Go回退同心圆Repeat/Reflect径向渐变Span填充
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对坐标, m0/m3 步进增量, invPeriod 周期倒数, reflect 是否反射, count 像素数
+func simdFillRadialGradSpanSpread(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, invPeriod float64, reflect bool, count int) {
+	simdFillRadialGradSpanSpreadGeneric(dst, lut, rx, ry, m0, m3, invPeriod, reflect, count)
+}
+
+// simdFillSweepGradSpan 调度纯Go回退扫描角渐变Span填充
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 扫描角参数, lx/ly 初始相对坐标, count 像素数
+func simdFillSweepGradSpan(dst []byte, lut *[1024]uint32, p *sweepGradSpanParams, lx, ly float64, count int) {
+	simdFillSweepGradSpanGeneric(dst, lut, p, lx, ly, count)
+}
+
 // simdPNGUnfilterUp 调度纯Go回退PNG Up行原地逆滤波
 // 入参: cur 当前行切片, prev 上一行切片
 func simdPNGUnfilterUp(cur, prev []byte) {
@@ -407,6 +438,12 @@ func simdExtractBilinearAlphaRGBA8(dst, r0, r1 []byte, count int, w00, w10, w01,
 // 入参: dst 目标行, src 源行, mask 模糊Alpha行, lut 预乘颜色查找表, count 像素数
 func simdComposeShadowOverRGBA8(dst, src, mask []byte, lut *[256]uint32, count int) {
 	simdComposeShadowOverRGBA8Generic(dst, src, mask, lut, count)
+}
+
+// simdComposeInnerShadowRGBA8 调度纯Go回退内阴影与原图SrcAtop合成
+// 入参: dst 目标行, src 源行, blurAlpha 模糊后源Alpha行, lut 预乘颜色查找表, count 像素数
+func simdComposeInnerShadowRGBA8(dst, src, blurAlpha []byte, lut *[256]uint32, count int) {
+	simdComposeInnerShadowRGBA8Generic(dst, src, blurAlpha, lut, count)
 }
 
 // simdColorMatrixRGBA8Row 调度纯Go回退双精度5x4色彩矩阵行变换

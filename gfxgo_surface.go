@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1289,7 +1289,14 @@ func (s *Surface) Clear(c Color) {
 		} else {
 			v = uint32(px.R) | uint32(px.G)<<8 | uint32(px.B)<<16 | uint32(px.A)<<24
 		}
-		binary.LittleEndian.PutUint32(s.Data[0:], v)
+		if s.Stride == rowBytes {
+			simdFillSolid32(s.Data, v, s.Width*s.Height)
+			return
+		}
+		for y := range s.Height {
+			simdFillSolid32(s.Data[y*s.Stride:], v, s.Width)
+		}
+		return
 	case PixelRGBA16Premul:
 		px := c.ToRGBA64()
 		s.Opaque = px.A == 65535
@@ -1608,7 +1615,7 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 	return pb.buf[:size], pb, pb.gen.Add(1)
 }
 
-// put 凭借出代际CAS原子幂等归还分档缓冲切片，4MiB及以下受低水位常驻热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
+// put 凭借出代际CAS原子幂等归还分档缓冲切片，2MiB及以下受低水位常驻热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
 // 入参: pb 池归还句柄, expected 借出时的奇数代际
 func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
 	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {

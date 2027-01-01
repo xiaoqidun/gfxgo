@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,7 +25,6 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
-	"maps"
 	"math"
 	"net/url"
 	"slices"
@@ -466,7 +465,7 @@ func strokeBeforeFill(order string) bool {
 // 返回: string 属性值, bool 是否存在
 func chainAttr(chain []*svgNode, key string) (string, bool) {
 	for _, n := range chain {
-		if v := strings.TrimSpace(n.attrs[key]); v != "" {
+		if v := strings.TrimSpace(n.attr(key)); v != "" {
 			return v, true
 		}
 	}
@@ -714,10 +713,8 @@ func (e *evaluator) matchCSSRules(node *svgNode, chain []*svgNode) []matchedRule
 // 返回: computedStyle 最终计算样式
 func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*svgNode) computedStyle {
 	st := inheritStyle(parent)
-	if len(node.attrs) > 0 {
-		for k, v := range node.attrs {
-			applyStyleProp(&st, k, v, parent, e.dpi)
-		}
+	for i := range node.attrs {
+		applyStyleProp(&st, node.attrs[i].name, node.attrs[i].value, parent, e.dpi)
 	}
 	var matched []matchedRule
 	hasImportantRule := false
@@ -901,7 +898,7 @@ func (e *evaluator) buildNodeLayerSpec(st computedStyle, elemBBox gfxgo.Rect, vp
 	}
 	if st.filter != "" && e.opts.ResolveFilter != nil {
 		if fNode := e.doc.defs[st.filter]; fNode != nil && fNode.tag == "filter" {
-			flt, err := e.opts.ResolveFilter(e.ctx, FilterDef{ID: fNode.id, Attrs: maps.Clone(fNode.attrs), RawXML: bytes.Clone(fNode.rawXML)})
+			flt, err := e.opts.ResolveFilter(e.ctx, FilterDef{ID: fNode.id, Attrs: fNode.attrsMap(), RawXML: bytes.Clone(fNode.rawXML)})
 			if err != nil {
 				return gfxgo.LayerSpec{}, false, false, err
 			}
@@ -953,10 +950,10 @@ func (e *evaluator) evalNodeBody(rec *gfxgo.Recorder, node *svgNode, st computed
 // 入参: rec 场景录制器, node 嵌套svg节点, st 当前样式, vpW 父视口宽, vpH 父视口高
 // 返回: error 求值或取消错误
 func (e *evaluator) evalNestedSVG(rec *gfxgo.Recorder, node *svgNode, st computedStyle, vpW, vpH float64) error {
-	x, _ := parseLength(node.attrs["x"], vpW, st.fontSize, e.dpi)
-	y, _ := parseLength(node.attrs["y"], vpH, st.fontSize, e.dpi)
-	w, okW := parseLength(node.attrs["width"], vpW, st.fontSize, e.dpi)
-	h, okH := parseLength(node.attrs["height"], vpH, st.fontSize, e.dpi)
+	x, _ := parseLength(node.attr("x"), vpW, st.fontSize, e.dpi)
+	y, _ := parseLength(node.attr("y"), vpH, st.fontSize, e.dpi)
+	w, okW := parseLength(node.attr("width"), vpW, st.fontSize, e.dpi)
+	h, okH := parseLength(node.attr("height"), vpH, st.fontSize, e.dpi)
 	if !okW {
 		w = vpW
 	}
@@ -974,8 +971,8 @@ func (e *evaluator) evalNestedSVG(rec *gfxgo.Recorder, node *svgNode, st compute
 	}
 	rec.Save()
 	childW, childH := w, h
-	if vb, ok := parseViewBox(node.attrs["viewbox"]); ok {
-		rec.Concat(computeViewBoxMatrix(vb, gfxgo.RectXYWH(x, y, w, h), node.attrs["preserveaspectratio"]))
+	if vb, ok := parseViewBox(node.attr("viewbox")); ok {
+		rec.Concat(computeViewBoxMatrix(vb, gfxgo.RectXYWH(x, y, w, h), node.attr("preserveaspectratio")))
 		childW, childH = vb.Width(), vb.Height()
 	} else if x != 0 || y != 0 {
 		rec.Concat(gfxgo.Translate(x, y))
@@ -1004,7 +1001,7 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 	if e.opts.Limits.MaxLayers > 0 && e.depth >= e.opts.Limits.MaxLayers {
 		return gfxgo.ErrLimit
 	}
-	ref := strings.TrimPrefix(strings.TrimSpace(node.attrs["href"]), "#")
+	ref := strings.TrimPrefix(strings.TrimSpace(node.attr("href")), "#")
 	if ref == "" || e.activeIDs[ref] {
 		return nil
 	}
@@ -1018,8 +1015,8 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 	defer func() {
 		e.depth--
 	}()
-	x, _ := parseLength(node.attrs["x"], vpW, st.fontSize, e.dpi)
-	y, _ := parseLength(node.attrs["y"], vpH, st.fontSize, e.dpi)
+	x, _ := parseLength(node.attr("x"), vpW, st.fontSize, e.dpi)
+	y, _ := parseLength(node.attr("y"), vpH, st.fontSize, e.dpi)
 	rec.Save()
 	if x != 0 || y != 0 {
 		rec.Concat(gfxgo.Translate(x, y))
@@ -1036,15 +1033,15 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 			rec.Restore()
 			return nil
 		}
-		w, okW := parseLength(node.attrs["width"], vpW, st.fontSize, e.dpi)
-		h, okH := parseLength(node.attrs["height"], vpH, st.fontSize, e.dpi)
+		w, okW := parseLength(node.attr("width"), vpW, st.fontSize, e.dpi)
+		h, okH := parseLength(node.attr("height"), vpH, st.fontSize, e.dpi)
 		if !okW {
-			w, okW = parseLength(target.attrs["width"], vpW, targetStyle.fontSize, e.dpi)
+			w, okW = parseLength(target.attr("width"), vpW, targetStyle.fontSize, e.dpi)
 		}
 		if !okH {
-			h, okH = parseLength(target.attrs["height"], vpH, targetStyle.fontSize, e.dpi)
+			h, okH = parseLength(target.attr("height"), vpH, targetStyle.fontSize, e.dpi)
 		}
-		vb, hasVB := parseViewBox(target.attrs["viewbox"])
+		vb, hasVB := parseViewBox(target.attr("viewbox"))
 		if !okW {
 			if hasVB {
 				w = vb.Width()
@@ -1088,7 +1085,7 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 		}
 		childW, childH := w, h
 		if hasVB {
-			rec.Concat(computeViewBoxMatrix(vb, gfxgo.RectXYWH(0, 0, w, h), target.attrs["preserveaspectratio"]))
+			rec.Concat(computeViewBoxMatrix(vb, gfxgo.RectXYWH(0, 0, w, h), target.attr("preserveaspectratio")))
 			childW, childH = vb.Width(), vb.Height()
 		}
 		for _, child := range target.children {
@@ -1113,7 +1110,7 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 // 入参: rec 场景录制器, node image节点, st 当前样式, vpW 视口宽, vpH 视口高
 // 返回: error 加载或取消错误
 func (e *evaluator) evalImage(rec *gfxgo.Recorder, node *svgNode, st computedStyle, vpW, vpH float64) error {
-	href := strings.TrimSpace(node.attrs["href"])
+	href := strings.TrimSpace(node.attr("href"))
 	if href == "" {
 		return nil
 	}
@@ -1129,7 +1126,7 @@ func (e *evaluator) evalImage(rec *gfxgo.Recorder, node *svgNode, st computedSty
 	if strings.Contains(st.imageRendering, "pixelated") || strings.Contains(st.imageRendering, "crisp-edges") {
 		filter = gfxgo.FilterNearest
 	}
-	par := strings.TrimSpace(node.attrs["preserveaspectratio"])
+	par := strings.TrimSpace(node.attr("preserveaspectratio"))
 	if par == "" {
 		par = "xMidYMid meet"
 	}
@@ -1300,8 +1297,8 @@ func (e *evaluator) evalText(rec *gfxgo.Recorder, node *svgNode, st computedStyl
 	if e.opts.ResolveText == nil {
 		return nil
 	}
-	x, _ := parseLength(node.attrs["x"], vpW, st.fontSize, e.dpi)
-	y, _ := parseLength(node.attrs["y"], vpH, st.fontSize, e.dpi)
+	x, _ := parseLength(node.attr("x"), vpW, st.fontSize, e.dpi)
+	y, _ := parseLength(node.attr("y"), vpH, st.fontSize, e.dpi)
 	var sb strings.Builder
 	collectNodeText(&sb, node)
 	if sb.Len() == 0 {
@@ -1337,7 +1334,7 @@ func (e *evaluator) evalForeignObject(rec *gfxgo.Recorder, node *svgNode, fontSi
 	}
 	sub, err := e.opts.ResolveForeignObject(e.ctx, ForeignObject{
 		Bounds: box,
-		Attrs:  maps.Clone(node.attrs),
+		Attrs:  node.attrsMap(),
 		RawXML: bytes.Clone(node.rawXML),
 	})
 	if err != nil || sub == nil || sub.Empty() {
@@ -1355,10 +1352,10 @@ func (e *evaluator) evalForeignObject(rec *gfxgo.Recorder, node *svgNode, fontSi
 // 入参: node 目标节点, fontSize 当前字号, vpW 视口宽, vpH 视口高
 // 返回: gfxgo.Rect 元素边界矩形
 func (e *evaluator) nodeBoxRect(node *svgNode, fontSize, vpW, vpH float64) gfxgo.Rect {
-	x, _ := parseLength(node.attrs["x"], vpW, fontSize, e.dpi)
-	y, _ := parseLength(node.attrs["y"], vpH, fontSize, e.dpi)
-	w, _ := parseLength(node.attrs["width"], vpW, fontSize, e.dpi)
-	h, _ := parseLength(node.attrs["height"], vpH, fontSize, e.dpi)
+	x, _ := parseLength(node.attr("x"), vpW, fontSize, e.dpi)
+	y, _ := parseLength(node.attr("y"), vpH, fontSize, e.dpi)
+	w, _ := parseLength(node.attr("width"), vpW, fontSize, e.dpi)
+	h, _ := parseLength(node.attr("height"), vpH, fontSize, e.dpi)
 	if w <= 0 || h <= 0 {
 		return gfxgo.Rect{}
 	}
@@ -1371,21 +1368,21 @@ func (e *evaluator) nodeBoxRect(node *svgNode, fontSize, vpW, vpH float64) gfxgo
 func (e *evaluator) buildShapePath(node *svgNode, fontSize, vpW, vpH float64) (gfxgo.Path, bool) {
 	switch node.tag {
 	case "path":
-		p, err := gfxgo.ParseSVGPath(node.attrs["d"])
+		p, err := gfxgo.ParseSVGPath(node.attr("d"))
 		if err != nil {
 			return gfxgo.Path{}, true
 		}
 		return p, true
 	case "rect":
-		x, _ := parseLength(node.attrs["x"], vpW, fontSize, e.dpi)
-		y, _ := parseLength(node.attrs["y"], vpH, fontSize, e.dpi)
-		w, _ := parseLength(node.attrs["width"], vpW, fontSize, e.dpi)
-		h, _ := parseLength(node.attrs["height"], vpH, fontSize, e.dpi)
+		x, _ := parseLength(node.attr("x"), vpW, fontSize, e.dpi)
+		y, _ := parseLength(node.attr("y"), vpH, fontSize, e.dpi)
+		w, _ := parseLength(node.attr("width"), vpW, fontSize, e.dpi)
+		h, _ := parseLength(node.attr("height"), vpH, fontSize, e.dpi)
 		if w <= 0 || h <= 0 {
 			return gfxgo.Path{}, true
 		}
-		rx, hasRX := parseLength(node.attrs["rx"], vpW, fontSize, e.dpi)
-		ry, hasRY := parseLength(node.attrs["ry"], vpH, fontSize, e.dpi)
+		rx, hasRX := parseLength(node.attr("rx"), vpW, fontSize, e.dpi)
+		ry, hasRY := parseLength(node.attr("ry"), vpH, fontSize, e.dpi)
 		hasRX = hasRX && rx >= 0
 		hasRY = hasRY && ry >= 0
 		if !hasRX {
@@ -1407,9 +1404,9 @@ func (e *evaluator) buildShapePath(node *svgNode, fontSize, vpW, vpH float64) (g
 		}
 		return b.Build(), true
 	case "circle":
-		cx, _ := parseLength(node.attrs["cx"], vpW, fontSize, e.dpi)
-		cy, _ := parseLength(node.attrs["cy"], vpH, fontSize, e.dpi)
-		r, _ := parseLength(node.attrs["r"], math.Hypot(vpW, vpH)/math.Sqrt2, fontSize, e.dpi)
+		cx, _ := parseLength(node.attr("cx"), vpW, fontSize, e.dpi)
+		cy, _ := parseLength(node.attr("cy"), vpH, fontSize, e.dpi)
+		r, _ := parseLength(node.attr("r"), math.Hypot(vpW, vpH)/math.Sqrt2, fontSize, e.dpi)
 		if r <= 0 {
 			return gfxgo.Path{}, true
 		}
@@ -1417,10 +1414,10 @@ func (e *evaluator) buildShapePath(node *svgNode, fontSize, vpW, vpH float64) (g
 		b.AddCircle(gfxgo.Pt(cx, cy), r)
 		return b.Build(), true
 	case "ellipse":
-		cx, _ := parseLength(node.attrs["cx"], vpW, fontSize, e.dpi)
-		cy, _ := parseLength(node.attrs["cy"], vpH, fontSize, e.dpi)
-		rx, _ := parseLength(node.attrs["rx"], vpW, fontSize, e.dpi)
-		ry, _ := parseLength(node.attrs["ry"], vpH, fontSize, e.dpi)
+		cx, _ := parseLength(node.attr("cx"), vpW, fontSize, e.dpi)
+		cy, _ := parseLength(node.attr("cy"), vpH, fontSize, e.dpi)
+		rx, _ := parseLength(node.attr("rx"), vpW, fontSize, e.dpi)
+		ry, _ := parseLength(node.attr("ry"), vpH, fontSize, e.dpi)
 		if rx <= 0 || ry <= 0 {
 			return gfxgo.Path{}, true
 		}
@@ -1428,16 +1425,16 @@ func (e *evaluator) buildShapePath(node *svgNode, fontSize, vpW, vpH float64) (g
 		b.AddEllipse(gfxgo.Pt(cx, cy), rx, ry)
 		return b.Build(), true
 	case "line":
-		x1, _ := parseLength(node.attrs["x1"], vpW, fontSize, e.dpi)
-		y1, _ := parseLength(node.attrs["y1"], vpH, fontSize, e.dpi)
-		x2, _ := parseLength(node.attrs["x2"], vpW, fontSize, e.dpi)
-		y2, _ := parseLength(node.attrs["y2"], vpH, fontSize, e.dpi)
+		x1, _ := parseLength(node.attr("x1"), vpW, fontSize, e.dpi)
+		y1, _ := parseLength(node.attr("y1"), vpH, fontSize, e.dpi)
+		x2, _ := parseLength(node.attr("x2"), vpW, fontSize, e.dpi)
+		y2, _ := parseLength(node.attr("y2"), vpH, fontSize, e.dpi)
 		var b gfxgo.PathBuilder
 		b.MoveTo(gfxgo.Pt(x1, y1))
 		b.LineTo(gfxgo.Pt(x2, y2))
 		return b.Build(), true
 	case "polyline", "polygon":
-		nums := parseNumberList(node.attrs["points"])
+		nums := parseNumberList(node.attr("points"))
 		if len(nums) < 4 {
 			return gfxgo.Path{}, true
 		}
@@ -1561,7 +1558,7 @@ func (e *evaluator) collectGradientChain(node *svgNode) []*svgNode {
 	for cur != nil && !visited[cur] {
 		visited[cur] = true
 		chain = append(chain, cur)
-		ref := strings.TrimPrefix(strings.TrimSpace(cur.attrs["href"]), "#")
+		ref := strings.TrimPrefix(strings.TrimSpace(cur.attr("href")), "#")
 		if ref == "" {
 			break
 		}
@@ -1580,7 +1577,7 @@ func (e *evaluator) collectGradientChain(node *svgNode) []*svgNode {
 func (e *evaluator) parseColorInterpolation(chain []*svgNode) gfxgo.GradientInterpolation {
 	var chainBuf [16]*svgNode
 	for _, n := range chain {
-		val := n.attrs["color-interpolation"]
+		val := n.attr("color-interpolation")
 		var matched []matchedRule
 		hasImportantRule := false
 		if len(e.doc.rules) > 0 {
@@ -1637,14 +1634,14 @@ func (e *evaluator) resolveGradientStops(chain []*svgNode, opacity float32, curC
 	var chainBuf [16]*svgNode
 	for _, sn := range stopNodes {
 		off := lastOff
-		if rawOff := strings.TrimSpace(sn.attrs["offset"]); rawOff != "" {
+		if rawOff := strings.TrimSpace(sn.attr("offset")); rawOff != "" {
 			if v, ok := parsePercentUnit(rawOff); ok {
 				off = max(v, lastOff)
 			}
 		}
 		lastOff = off
-		colStr := sn.attrs["stop-color"]
-		opStr := sn.attrs["stop-opacity"]
+		colStr := sn.attr("stop-color")
+		opStr := sn.attr("stop-opacity")
 		var matched []matchedRule
 		hasImportantRule := false
 		if len(e.doc.rules) > 0 {
@@ -1839,7 +1836,7 @@ func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxg
 	for cur := node; cur != nil && !visited[cur]; {
 		visited[cur] = true
 		chain = append(chain, cur)
-		ref := strings.TrimPrefix(strings.TrimSpace(cur.attrs["href"]), "#")
+		ref := strings.TrimPrefix(strings.TrimSpace(cur.attr("href")), "#")
 		if ref == "" {
 			break
 		}
@@ -1970,7 +1967,7 @@ func (e *evaluator) resolveClipPath(id string, bbox gfxgo.Rect, vpW, vpH float64
 	if cpStyle.display == "none" {
 		return gfxgo.Path{}, gfxgo.FillNonZero, clipStatusEmpty, nil
 	}
-	objBox := strings.EqualFold(strings.TrimSpace(node.attrs["clippathunits"]), "objectBoundingBox")
+	objBox := strings.EqualFold(strings.TrimSpace(node.attr("clippathunits")), "objectBoundingBox")
 	if objBox && bbox.Empty() {
 		return gfxgo.Path{}, gfxgo.FillNonZero, clipStatusEmpty, nil
 	}
@@ -2110,13 +2107,13 @@ func (e *evaluator) collectClipShapes(items *[]clipShapeItem, parent *svgNode, p
 			m = m.Mul(parseTransform(tr))
 		}
 		if ch.tag == "use" {
-			ref := strings.TrimPrefix(strings.TrimSpace(ch.attrs["href"]), "#")
+			ref := strings.TrimPrefix(strings.TrimSpace(ch.attr("href")), "#")
 			if ref != "" && !e.activeIDs[ref] {
 				if target := e.doc.defs[ref]; target != nil {
 					e.activeIDs[ref] = true
 					um := m
-					ux, _ := parseLength(ch.attrs["x"], vpW, chStyle.fontSize, e.dpi)
-					uy, _ := parseLength(ch.attrs["y"], vpH, chStyle.fontSize, e.dpi)
+					ux, _ := parseLength(ch.attr("x"), vpW, chStyle.fontSize, e.dpi)
+					uy, _ := parseLength(ch.attr("y"), vpH, chStyle.fontSize, e.dpi)
 					if ux != 0 || uy != 0 {
 						um = um.Mul(gfxgo.Translate(ux, uy))
 					}
@@ -2175,24 +2172,24 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 	if st.maskType == "alpha" {
 		mode = gfxgo.MaskAlpha
 	}
-	maskUserSpace := strings.EqualFold(strings.TrimSpace(node.attrs["maskunits"]), "userSpaceOnUse")
+	maskUserSpace := strings.EqualFold(strings.TrimSpace(node.attr("maskunits")), "userSpaceOnUse")
 	var clipRect gfxgo.Rect
 	hasClipRect := false
 	emptyMask := false
 	if maskUserSpace {
-		mx, hasX := parseLength(node.attrs["x"], vpW, st.fontSize, e.dpi)
+		mx, hasX := parseLength(node.attr("x"), vpW, st.fontSize, e.dpi)
 		if !hasX {
 			mx = -0.1 * vpW
 		}
-		my, hasY := parseLength(node.attrs["y"], vpH, st.fontSize, e.dpi)
+		my, hasY := parseLength(node.attr("y"), vpH, st.fontSize, e.dpi)
 		if !hasY {
 			my = -0.1 * vpH
 		}
-		mw, hasW := parseLength(node.attrs["width"], vpW, st.fontSize, e.dpi)
+		mw, hasW := parseLength(node.attr("width"), vpW, st.fontSize, e.dpi)
 		if !hasW {
 			mw = 1.2 * vpW
 		}
-		mh, hasH := parseLength(node.attrs["height"], vpH, st.fontSize, e.dpi)
+		mh, hasH := parseLength(node.attr("height"), vpH, st.fontSize, e.dpi)
 		if !hasH {
 			mh = 1.2 * vpH
 		}
@@ -2205,19 +2202,19 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 	} else if bbox.Empty() {
 		emptyMask = true
 	} else {
-		mx, hasX := parseLength(node.attrs["x"], 1, st.fontSize, e.dpi)
+		mx, hasX := parseLength(node.attr("x"), 1, st.fontSize, e.dpi)
 		if !hasX {
 			mx = -0.1
 		}
-		my, hasY := parseLength(node.attrs["y"], 1, st.fontSize, e.dpi)
+		my, hasY := parseLength(node.attr("y"), 1, st.fontSize, e.dpi)
 		if !hasY {
 			my = -0.1
 		}
-		mw, hasW := parseLength(node.attrs["width"], 1, st.fontSize, e.dpi)
+		mw, hasW := parseLength(node.attr("width"), 1, st.fontSize, e.dpi)
 		if !hasW {
 			mw = 1.2
 		}
-		mh, hasH := parseLength(node.attrs["height"], 1, st.fontSize, e.dpi)
+		mh, hasH := parseLength(node.attr("height"), 1, st.fontSize, e.dpi)
 		if !hasH {
 			mh = 1.2
 		}
@@ -2243,7 +2240,7 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 		subRec.PushLayer(gfxgo.LayerSpec{Clip: cb.Build(), ClipRule: gfxgo.FillNonZero})
 	}
 	cW, cH := vpW, vpH
-	if strings.EqualFold(strings.TrimSpace(node.attrs["maskcontentunits"]), "objectBoundingBox") && !bbox.Empty() {
+	if strings.EqualFold(strings.TrimSpace(node.attr("maskcontentunits")), "objectBoundingBox") && !bbox.Empty() {
 		subRec.Concat(gfxgo.Translate(bbox.Min.X, bbox.Min.Y).Mul(gfxgo.Scale(bbox.Width(), bbox.Height())))
 		cW, cH = 1, 1
 	}

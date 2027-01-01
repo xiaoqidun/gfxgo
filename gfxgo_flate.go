@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -111,6 +111,8 @@ func ReleaseFlateWriter(fw *FlateWriter) {
 	}
 	if cap(fw.seqs) > 32768 {
 		fw.seqs = make([]pngFlateLZSeq, 0, pngFlateInitSeqCap)
+	} else {
+		fw.seqs = fw.seqs[:0]
 	}
 	if cap(fw.lits) > 98304 {
 		fw.lits = make([]byte, 0, pngFlateInitLitCap)

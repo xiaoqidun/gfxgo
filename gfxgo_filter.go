@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -91,11 +91,12 @@ type blurBoxPass struct {
 	right int
 }
 
-// filterScratch 封装滤镜执行期间可复用的2块字节临时缓冲与行累加器、距离场工作切片
+// filterScratch 封装滤镜执行期间可复用的2块字节临时缓冲与行累加器、uint16距离场工作切片
 type filterScratch struct {
 	buf0   []byte
 	buf1   []byte
 	acc    []uint32
+	dist16 []uint16
 	distSq []int64
 	edtV   []int
 	edtZ   []float64
@@ -118,7 +119,7 @@ func acquireFilterScratch() *filterScratch {
 // releaseFilterScratch 归还滤镜临时工作缓冲并释放超过预算上限的超大底层切片
 // 入参: sc 临时工作缓冲
 func releaseFilterScratch(sc *filterScratch) {
-	total := int64(cap(sc.buf0)) + int64(cap(sc.buf1)) + int64(cap(sc.acc))*4 + int64(cap(sc.distSq))*8 + int64(cap(sc.edtV))*8 + int64(cap(sc.edtZ))*8 + int64(cap(sc.edtF))*8
+	total := int64(cap(sc.buf0)) + int64(cap(sc.buf1)) + int64(cap(sc.acc))*4 + int64(cap(sc.dist16))*2 + int64(cap(sc.distSq))*8 + int64(cap(sc.edtV))*8 + int64(cap(sc.edtZ))*8 + int64(cap(sc.edtF))*8
 	if total > filterScratchMaxBytes {
 		*sc = filterScratch{}
 	}
@@ -1221,7 +1222,7 @@ func composeShadowOverRGBA8(ctx context.Context, src []byte, srcStride int, mask
 	return runRows(0, h)
 }
 
-// composeInnerShadowRGBA8 将反相模糊后的内阴影按SrcAtop精确合成到源预乘RGBA8像素内部
+// composeInnerShadowRGBA8 将反相模糊后的内阴影按SrcAtop经SIMD内核精确合成到源预乘RGBA8像素内部
 // 入参: ctx 取消Context, src 源RGBA8字节切片, srcStride 源行跨度, blurAlpha 偏移模糊后的源Alpha切片, dst 目标RGBA8字节切片, dstStride 目标行跨度, w 宽度, h 高度, lut 256级打包预乘查找表
 // 返回: error 取消错误
 func composeInnerShadowRGBA8(ctx context.Context, src []byte, srcStride int, blurAlpha, dst []byte, dstStride, w, h int, lut *[256]uint32) error {
@@ -1235,33 +1236,7 @@ func composeInnerShadowRGBA8(ctx context.Context, src []byte, srcStride int, blu
 			sRow := src[y*srcStride : y*srcStride+w*4]
 			bRow := blurAlpha[y*w : y*w+w]
 			dRow := dst[y*dstStride : y*dstStride+w*4]
-			for x := range w {
-				o := x * 4
-				sPx := binary.LittleEndian.Uint32(sRow[o:])
-				sa := sPx >> 24
-				if sa == 0 {
-					binary.LittleEndian.PutUint32(dRow[o:], 0)
-					continue
-				}
-				shMask := 255 - bRow[x]
-				if shMask == 0 {
-					binary.LittleEndian.PutUint32(dRow[o:], sPx)
-					continue
-				}
-				shPx := lut[shMask]
-				ha := shPx >> 24
-				if ha == 0 {
-					binary.LittleEndian.PutUint32(dRow[o:], sPx)
-					continue
-				}
-				invH := 255 - ha
-				sr, sg, sb := sPx&0xFF, (sPx>>8)&0xFF, (sPx>>16)&0xFF
-				hr, hg, hb := shPx&0xFF, (shPx>>8)&0xFF, (shPx>>16)&0xFF
-				outR := min(sa, div255(hr*sa+sr*invH))
-				outG := min(sa, div255(hg*sa+sg*invH))
-				outB := min(sa, div255(hb*sa+sb*invH))
-				binary.LittleEndian.PutUint32(dRow[o:], outR|outG<<8|outB<<16|sa<<24)
-			}
+			simdComposeInnerShadowRGBA8(dRow, sRow, bRow, lut, w)
 		}
 		return nil
 	}
@@ -1271,7 +1246,7 @@ func composeInnerShadowRGBA8(ctx context.Context, src []byte, srcStride int, blu
 	return runRows(0, h)
 }
 
-// applySoftEdgeRGBA8 通过全行主序Felzenszwalb-Huttenlocher精确二维欧氏距离变换对预乘RGBA8执行Alpha边缘腐蚀羽化
+// applySoftEdgeRGBA8 通过uint16垂直距离缓冲与多核并行Felzenszwalb-Huttenlocher精确二维欧氏抛物线包络对预乘RGBA8执行Alpha边缘腐蚀羽化
 // 入参: ctx 取消Context, src 源RGBA8字节切片, srcStride 源行跨度, dst 目标RGBA8字节切片, dstStride 目标行跨度, w 宽度, h 高度, radius 柔边羽化半径, sc 临时工作缓冲
 // 返回: error 取消错误
 func applySoftEdgeRGBA8(ctx context.Context, src []byte, srcStride int, dst []byte, dstStride, w, h int, radius float64, sc *filterScratch) error {
@@ -1279,6 +1254,172 @@ func applySoftEdgeRGBA8(ctx context.Context, src []byte, srcStride int, dst []by
 	limit := maxDim
 	if c := math.Ceil(radius) + 2; c < float64(maxDim) {
 		limit = int(c)
+	}
+	invRad := 1.0 / radius
+	maxD := radius + 0.5
+	maxDSq := maxD * maxD
+	var scaleLUT [4097]uint8
+	useLUT := maxDSq <= 4096
+	lutLim := 0
+	if useLUT {
+		lutLim = min(4096, int(math.Ceil(maxDSq)))
+		for d2 := 1; d2 <= lutLim; d2++ {
+			scaleLUT[d2] = clampByte((math.Sqrt(float64(d2)) - 0.5) * invRad * 255.0)
+		}
+	}
+	if limit <= math.MaxUint16 {
+		lim16 := uint16(limit)
+		dist16 := ensureSlice(&sc.dist16, w*h)
+		sRow0 := src[:w*4]
+		dRow0 := dist16[:w]
+		for x := range w {
+			if sRow0[x*4+3] == 0 {
+				dRow0[x] = 0
+			} else {
+				dRow0[x] = 1
+			}
+		}
+		for y := 1; y < h; y++ {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sRow := src[y*srcStride : y*srcStride+w*4]
+			prevRow := dist16[(y-1)*w : y*w]
+			dRow := dist16[y*w : y*w+w]
+			for x := range w {
+				if sRow[x*4+3] == 0 {
+					dRow[x] = 0
+					continue
+				}
+				d := prevRow[x]
+				if d < lim16 {
+					d++
+				}
+				dRow[x] = d
+			}
+		}
+		colDist := ensureSlice(&sc.edtV, w)
+		clear(colDist)
+		for y := h - 1; y >= 0; y-- {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sRow := src[y*srcStride : y*srcStride+w*4]
+			dRow := dist16[y*w : y*w+w]
+			for x := range w {
+				if sRow[x*4+3] == 0 {
+					colDist[x] = 0
+					dRow[x] = 0
+					continue
+				}
+				d := colDist[x]
+				if d < limit {
+					d++
+				}
+				colDist[x] = d
+				if uint16(d) < dRow[x] {
+					dRow[x] = uint16(d)
+				}
+			}
+		}
+		n := w + 2
+		runRows := func(y0, y1 int) error {
+			var v []int
+			var z, f []float64
+			if y0 == 0 && y1 == h {
+				v = ensureSlice(&sc.edtV, n)
+				z = ensureSlice(&sc.edtZ, n+1)
+				f = ensureSlice(&sc.edtF, n)
+			} else {
+				v = make([]int, n)
+				z = make([]float64, n+1)
+				f = make([]float64, n)
+			}
+			for y := y0; y < y1; y++ {
+				if (y-y0)&31 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				dRow := dist16[y*w : y*w+w]
+				f[0] = 0
+				for x := range w {
+					dv := uint32(dRow[x])
+					f[x+1] = float64(dv * dv)
+				}
+				f[w+1] = 0
+				k := 0
+				v[0] = 0
+				z[0] = math.Inf(-1)
+				z[1] = math.Inf(1)
+				for q := 1; q < n; q++ {
+					fq := f[q] + float64(q)*float64(q)
+					var s float64
+					for {
+						vk := v[k]
+						s = (fq - (f[vk] + float64(vk)*float64(vk))) / float64(2*(q-vk))
+						if s > z[k] {
+							break
+						}
+						k--
+					}
+					k++
+					v[k] = q
+					z[k] = s
+					z[k+1] = math.Inf(1)
+				}
+				k = 0
+				sRow := src[y*srcStride : y*srcStride+w*4]
+				outRow := dst[y*dstStride : y*dstStride+w*4]
+				for x := range w {
+					q := x + 1
+					for z[k+1] < float64(q) {
+						k++
+					}
+					vk := v[k]
+					dq := float64(q - vk)
+					d2 := dq*dq + f[vk]
+					o := x * 4
+					if d2 >= maxDSq {
+						binary.LittleEndian.PutUint32(outRow[o:], binary.LittleEndian.Uint32(sRow[o:]))
+						continue
+					}
+					if d2 <= 0 {
+						binary.LittleEndian.PutUint32(outRow[o:], 0)
+						continue
+					}
+					var scale uint32
+					if useLUT {
+						scale = uint32(scaleLUT[int(d2)])
+					} else {
+						scale = uint32(clampByte((math.Sqrt(d2) - 0.5) * invRad * 255.0))
+					}
+					if scale == 0 {
+						binary.LittleEndian.PutUint32(outRow[o:], 0)
+						continue
+					}
+					if scale == 255 {
+						binary.LittleEndian.PutUint32(outRow[o:], binary.LittleEndian.Uint32(sRow[o:]))
+						continue
+					}
+					sPx := binary.LittleEndian.Uint32(sRow[o:])
+					outR := div255((sPx & 0xFF) * scale)
+					outG := div255(((sPx >> 8) & 0xFF) * scale)
+					outB := div255(((sPx >> 16) & 0xFF) * scale)
+					outA := div255((sPx >> 24) * scale)
+					binary.LittleEndian.PutUint32(outRow[o:], outR|outG<<8|outB<<16|outA<<24)
+				}
+			}
+			return nil
+		}
+		if w*h >= filterParallelMinPixels && h >= 32 && dstStride >= w*4 {
+			return filterParallelStripes(ctx, h, 1, 16, runRows)
+		}
+		return runRows(0, h)
 	}
 	limit64 := int64(limit)
 	limitSq := int64(math.MaxInt64 / 2)
@@ -1353,83 +1494,94 @@ func applySoftEdgeRGBA8(ctx context.Context, src []byte, srcStride int, dst []by
 		}
 	}
 	n := w + 2
-	v := ensureSlice(&sc.edtV, n)
-	z := ensureSlice(&sc.edtZ, n+1)
-	f := ensureSlice(&sc.edtF, n)
-	invRad := 1.0 / radius
-	maxD := radius + 0.5
-	maxDSq := maxD * maxD
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+	runRows64 := func(y0, y1 int) error {
+		var v []int
+		var z, f []float64
+		if y0 == 0 && y1 == h {
+			v = ensureSlice(&sc.edtV, n)
+			z = ensureSlice(&sc.edtZ, n+1)
+			f = ensureSlice(&sc.edtF, n)
+		} else {
+			v = make([]int, n)
+			z = make([]float64, n+1)
+			f = make([]float64, n)
 		}
-		dRow := distSq[y*w : y*w+w]
-		f[0] = 0
-		for x := range w {
-			f[x+1] = float64(dRow[x])
-		}
-		f[w+1] = 0
-		k := 0
-		v[0] = 0
-		z[0] = math.Inf(-1)
-		z[1] = math.Inf(1)
-		for q := 1; q < n; q++ {
-			fq := f[q] + float64(q)*float64(q)
-			var s float64
-			for {
-				vk := v[k]
-				s = (fq - (f[vk] + float64(vk)*float64(vk))) / float64(2*(q-vk))
-				if s > z[k] {
-					break
+		for y := y0; y < y1; y++ {
+			if (y-y0)&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				k--
 			}
-			k++
-			v[k] = q
-			z[k] = s
-			z[k+1] = math.Inf(1)
-		}
-		k = 0
-		sRow := src[y*srcStride : y*srcStride+w*4]
-		outRow := dst[y*dstStride : y*dstStride+w*4]
-		for x := range w {
-			q := x + 1
-			for z[k+1] < float64(q) {
+			dRow := distSq[y*w : y*w+w]
+			f[0] = 0
+			for x := range w {
+				f[x+1] = float64(dRow[x])
+			}
+			f[w+1] = 0
+			k := 0
+			v[0] = 0
+			z[0] = math.Inf(-1)
+			z[1] = math.Inf(1)
+			for q := 1; q < n; q++ {
+				fq := f[q] + float64(q)*float64(q)
+				var s float64
+				for {
+					vk := v[k]
+					s = (fq - (f[vk] + float64(vk)*float64(vk))) / float64(2*(q-vk))
+					if s > z[k] {
+						break
+					}
+					k--
+				}
 				k++
+				v[k] = q
+				z[k] = s
+				z[k+1] = math.Inf(1)
 			}
-			vk := v[k]
-			dq := float64(q - vk)
-			d2 := dq*dq + f[vk]
-			o := x * 4
-			if d2 >= maxDSq {
-				binary.LittleEndian.PutUint32(outRow[o:], binary.LittleEndian.Uint32(sRow[o:]))
-				continue
+			k = 0
+			sRow := src[y*srcStride : y*srcStride+w*4]
+			outRow := dst[y*dstStride : y*dstStride+w*4]
+			for x := range w {
+				q := x + 1
+				for z[k+1] < float64(q) {
+					k++
+				}
+				vk := v[k]
+				dq := float64(q - vk)
+				d2 := dq*dq + f[vk]
+				o := x * 4
+				if d2 >= maxDSq {
+					binary.LittleEndian.PutUint32(outRow[o:], binary.LittleEndian.Uint32(sRow[o:]))
+					continue
+				}
+				if d2 <= 0 {
+					binary.LittleEndian.PutUint32(outRow[o:], 0)
+					continue
+				}
+				factor := (math.Sqrt(d2) - 0.5) * invRad
+				scale := uint32(clampByte(factor * 255.0))
+				if scale == 0 {
+					binary.LittleEndian.PutUint32(outRow[o:], 0)
+					continue
+				}
+				if scale == 255 {
+					binary.LittleEndian.PutUint32(outRow[o:], binary.LittleEndian.Uint32(sRow[o:]))
+					continue
+				}
+				sPx := binary.LittleEndian.Uint32(sRow[o:])
+				outR := div255((sPx & 0xFF) * scale)
+				outG := div255(((sPx >> 8) & 0xFF) * scale)
+				outB := div255(((sPx >> 16) & 0xFF) * scale)
+				outA := div255((sPx >> 24) * scale)
+				binary.LittleEndian.PutUint32(outRow[o:], outR|outG<<8|outB<<16|outA<<24)
 			}
-			if d2 <= 0 {
-				binary.LittleEndian.PutUint32(outRow[o:], 0)
-				continue
-			}
-			factor := (math.Sqrt(d2) - 0.5) * invRad
-			scale := uint32(clampByte(factor * 255.0))
-			if scale == 0 {
-				binary.LittleEndian.PutUint32(outRow[o:], 0)
-				continue
-			}
-			if scale == 255 {
-				binary.LittleEndian.PutUint32(outRow[o:], binary.LittleEndian.Uint32(sRow[o:]))
-				continue
-			}
-			sPx := binary.LittleEndian.Uint32(sRow[o:])
-			outR := div255((sPx & 0xFF) * scale)
-			outG := div255(((sPx >> 8) & 0xFF) * scale)
-			outB := div255(((sPx >> 16) & 0xFF) * scale)
-			outA := div255((sPx >> 24) * scale)
-			binary.LittleEndian.PutUint32(outRow[o:], outR|outG<<8|outB<<16|outA<<24)
 		}
+		return nil
 	}
-	return nil
+	if w*h >= filterParallelMinPixels && h >= 32 && dstStride >= w*4 {
+		return filterParallelStripes(ctx, h, 1, 16, runRows64)
+	}
+	return runRows64(0, h)
 }
 
 // applyRGBA8FilterBridge 统一包装RGBA8快路径与任意非RGBA8像素格式的通用滤镜桥接

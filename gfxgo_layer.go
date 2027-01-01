@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -590,41 +590,94 @@ func compositeOffscreen(src *Surface, srcOrigin image.Point, dst *Surface, dstOr
 			return
 		}
 		if softMask != nil && maskSpec != nil && softMask.Format == PixelRGBA8Premul {
+			count := clipRect.Dx()
+			if count <= 0 {
+				return
+			}
 			maskMode := maskSpec.Mode
+			srcXOff := (clipRect.Min.X - srcOrigin.X) * 4
+			dstXOff := (clipRect.Min.X - dstOrigin.X) * 4
+			smXOff := (clipRect.Min.X - maskOrigin.X) * 4
+			mXOff := clipRect.Min.X - tileRect.Min.X
+			var effMask [tileSize]byte
 			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
-				sRow := src.Data[(y-srcOrigin.Y)*src.Stride:]
-				dRow := dst.Data[(y-dstOrigin.Y)*dst.Stride:]
-				smRow := softMask.Data[(y-maskOrigin.Y)*softMask.Stride:]
-				mRow := (y - tileRect.Min.Y) * tw
-				for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
-					s := binary.LittleEndian.Uint32(sRow[(x-srcOrigin.X)*4:])
-					if s>>24 == 0 {
-						continue
-					}
-					mv := sampleSoftMaskRGBA8(smRow, (x-maskOrigin.X)*4, maskMode, maskLUT)
-					if mv == 0 {
-						continue
-					}
-					scale := mv
-					if opByte < 255 {
-						scale = div255(scale * opByte)
-						if scale == 0 {
-							continue
+				sPix := src.Data[(y-srcOrigin.Y)*src.Stride+srcXOff:]
+				dPix := dst.Data[(y-dstOrigin.Y)*dst.Stride+dstXOff:]
+				smPix := softMask.Data[(y-maskOrigin.Y)*softMask.Stride+smXOff:]
+				var mSlice []byte
+				if clipMask != nil {
+					mSlice = clipMask[(y-tileRect.Min.Y)*tw+mXOff : (y-tileRect.Min.Y)*tw+mXOff+count]
+				}
+				for base := 0; base < count; base += tileSize {
+					chunk := min(tileSize, count-base)
+					if maskMode == MaskAlpha && maskLUT == nil {
+						for j := range chunk {
+							mv := uint32(smPix[(base+j)*4+3])
+							if mSlice != nil && mv != 0 {
+								cov := uint32(mSlice[base+j])
+								if cov == 0 {
+									mv = 0
+								} else if cov < 255 {
+									mv = div255(mv * cov)
+								}
+							}
+							effMask[j] = byte(mv)
+						}
+					} else {
+						for j := range chunk {
+							mv := sampleSoftMaskRGBA8(smPix, (base+j)*4, maskMode, maskLUT)
+							if mSlice != nil && mv != 0 {
+								cov := uint32(mSlice[base+j])
+								if cov == 0 {
+									mv = 0
+								} else if cov < 255 {
+									mv = div255(mv * cov)
+								}
+							}
+							effMask[j] = byte(mv)
 						}
 					}
-					if clipMask != nil {
-						cov := uint32(clipMask[mRow+(x-tileRect.Min.X)])
-						if cov == 0 {
-							continue
-						}
-						if cov < 255 {
-							scale = div255(scale * cov)
-							if scale == 0 {
+					i := 0
+					for i < chunk {
+						if i+8 <= chunk {
+							v64 := binary.LittleEndian.Uint64(effMask[i:])
+							if v64 == 0 {
+								i += 8
+								continue
+							}
+							if v64 == ^uint64(0) {
+								runStart := i
+								i += 8
+								for i+8 <= chunk && binary.LittleEndian.Uint64(effMask[i:]) == ^uint64(0) {
+									i += 8
+								}
+								off := (base + runStart) * 4
+								simdBlendPremulRow(dPix[off:], sPix[off:], i-runStart, opByte)
 								continue
 							}
 						}
+						mv := uint32(effMask[i])
+						if mv == 0 {
+							i++
+							continue
+						}
+						off := (base + i) * 4
+						s := binary.LittleEndian.Uint32(sPix[off:])
+						if s>>24 == 0 {
+							i++
+							continue
+						}
+						scale := mv
+						if opByte < 255 {
+							scale = div255(scale * opByte)
+							if scale == 0 {
+								i++
+								continue
+							}
+						}
+						blendPackedPremulRGBA8(dPix[off:], s, scale)
+						i++
 					}
-					blendPackedPremulRGBA8(dRow[(x-dstOrigin.X)*4:], s, scale)
 				}
 			}
 			return
@@ -1162,6 +1215,101 @@ func compositeIntoKnockout(src *Surface, offRect image.Rectangle, childShape []f
 	tw := tileRect.Dx()
 	ow := offRect.Dx()
 	const inv255 = float32(1.0 / 255.0)
+	if src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && src.Space.IsSRGB() && dst.Space.IsSRGB() && mode == BlendNormal &&
+		(childBackdrop == nil || childBackdrop.Format == PixelRGBA8Premul) &&
+		(parentKS.isolated || parentKS.backdrop == nil || parentKS.backdrop.Format == PixelRGBA8Premul) &&
+		(softMask == nil || maskSpec == nil || softMask.Format == PixelRGBA8Premul) {
+		hasSoft := softMask != nil && maskSpec != nil
+		hasParentBg := !parentKS.isolated && parentKS.backdrop != nil
+		for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+			sy := y - offRect.Min.Y
+			dy := y - parentKS.origin.Y
+			sRow := src.Data[sy*src.Stride:]
+			dRow := dst.Data[dy*dst.Stride:]
+			var cbRow, pbRow, smRow []byte
+			if childBackdrop != nil {
+				cbRow = childBackdrop.Data[sy*childBackdrop.Stride:]
+			}
+			if hasParentBg {
+				pbRow = parentKS.backdrop.Data[dy*parentKS.backdrop.Stride:]
+			}
+			if hasSoft {
+				smRow = softMask.Data[(y-maskOrigin.Y)*softMask.Stride:]
+			}
+			mRow := (y - tileRect.Min.Y) * tw
+			shapeRow := childShape[sy*ow:]
+			dstShapeRow := parentKS.shape[dy*parentKS.width:]
+			for x := clipRect.Min.X; x < clipRect.Max.X; x++ {
+				sx := x - offRect.Min.X
+				rawShape := shapeRow[sx]
+				if rawShape <= 1e-6 {
+					continue
+				}
+				clipFactor := float32(1)
+				if clipMask != nil {
+					cov := clipMask[mRow+(x-tileRect.Min.X)]
+					if cov == 0 {
+						continue
+					}
+					if cov < 255 {
+						clipFactor = float32(cov) * inv255
+					}
+				}
+				effShape := rawShape * clipFactor
+				if hasSoft {
+					mv := sampleSoftMaskRGBA8(smRow, (x-maskOrigin.X)*4, maskSpec.Mode, maskLUT)
+					if mv == 0 {
+						continue
+					}
+					if mv < 255 {
+						effShape *= float32(mv) * inv255
+					}
+				}
+				if effShape <= 1e-6 {
+					continue
+				}
+				if effShape > 1 {
+					effShape = 1
+				}
+				so := sx * 4
+				sr, sg, sb, sa := float32(sRow[so]), float32(sRow[so+1]), float32(sRow[so+2]), float32(sRow[so+3])
+				if cbRow != nil {
+					inv := 1 - rawShape
+					sr = max(sr-float32(cbRow[so])*inv, 0)
+					sg = max(sg-float32(cbRow[so+1])*inv, 0)
+					sb = max(sb-float32(cbRow[so+2])*inv, 0)
+					sa = min(max(sa-float32(cbRow[so+3])*inv, 0), 255)
+				}
+				scale := opacity / rawShape
+				pr := uint32(min(sr*scale, 255) + 0.5)
+				pg := uint32(min(sg*scale, 255) + 0.5)
+				pb := uint32(min(sb*scale, 255) + 0.5)
+				pa := uint32(min(sa*scale, 255) + 0.5)
+				dx := x - parentKS.origin.X
+				do := dx * 4
+				rr, rg, rb, ra := pr, pg, pb, pa
+				if pbRow != nil {
+					invA := 255 - pa
+					rr = min(255, pr+div255(uint32(pbRow[do])*invA))
+					rg = min(255, pg+div255(uint32(pbRow[do+1])*invA))
+					rb = min(255, pb+div255(uint32(pbRow[do+2])*invA))
+					ra = min(255, pa+div255(uint32(pbRow[do+3])*invA))
+				}
+				shByte := uint32(effShape*255 + 0.5)
+				if shByte >= 255 {
+					dRow[do], dRow[do+1], dRow[do+2], dRow[do+3] = uint8(rr), uint8(rg), uint8(rb), uint8(ra)
+				} else if shByte > 0 {
+					invS := 255 - shByte
+					dRow[do] = uint8(div255(uint32(dRow[do])*invS + rr*shByte))
+					dRow[do+1] = uint8(div255(uint32(dRow[do+1])*invS + rg*shByte))
+					dRow[do+2] = uint8(div255(uint32(dRow[do+2])*invS + rb*shByte))
+					dRow[do+3] = uint8(div255(uint32(dRow[do+3])*invS + ra*shByte))
+				}
+				dstShapeRow[dx] = dstShapeRow[dx] + effShape - dstShapeRow[dx]*effShape
+			}
+		}
+		return
+	}
 	for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
 		sy := y - offRect.Min.Y
 		dy := y - parentKS.origin.Y
@@ -1217,6 +1365,97 @@ func compositeNonIsolatedKnockout(src *Surface, offRect image.Rectangle, ks *kno
 	}
 	tw := tileRect.Dx()
 	ow := offRect.Dx()
+	if mode == BlendNormal && src.Format == PixelRGBA8Premul && dst.Format == PixelRGBA8Premul && ks.backdrop.Format == PixelRGBA8Premul && src.Space.IsSRGB() && dst.Space.IsSRGB() {
+		opByte := uint32(clampByte(float64(opacity) * 255.0))
+		if opByte == 0 {
+			return
+		}
+		hasSoft := softMask != nil && maskSpec != nil && softMask.Format == PixelRGBA8Premul
+		if softMask == nil || maskSpec == nil || hasSoft {
+			count := clipRect.Dx()
+			if count <= 0 {
+				return
+			}
+			sXOff := clipRect.Min.X - offRect.Min.X
+			dXOff := clipRect.Min.X - dstOrigin.X
+			mXOff := clipRect.Min.X - tileRect.Min.X
+			smXOff := clipRect.Min.X - maskOrigin.X
+			for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {
+				sy := y - offRect.Min.Y
+				dy := y - dstOrigin.Y
+				sRow := src.Data[sy*src.Stride+sXOff*4:]
+				bRow := ks.backdrop.Data[sy*ks.backdrop.Stride+sXOff*4:]
+				dRow := dst.Data[dy*dst.Stride+dXOff*4:]
+				fgRow := ks.shape[sy*ow+sXOff:]
+				var smRow []byte
+				if hasSoft {
+					smRow = softMask.Data[(y-maskOrigin.Y)*softMask.Stride+smXOff*4:]
+				}
+				var mSlice []byte
+				if clipMask != nil {
+					mSlice = clipMask[(y-tileRect.Min.Y)*tw+mXOff : (y-tileRect.Min.Y)*tw+mXOff+count]
+				}
+				if opByte == 255 && mSlice == nil && !hasSoft {
+					i := 0
+					for i < count {
+						for i < count && fgRow[i] <= 1e-6 {
+							i++
+						}
+						if i >= count {
+							break
+						}
+						runStart := i
+						for i < count && fgRow[i] > 1e-6 {
+							i++
+						}
+						copy(dRow[runStart*4:i*4], sRow[runStart*4:i*4])
+					}
+					continue
+				}
+				for i := range count {
+					if fgRow[i] <= 1e-6 {
+						continue
+					}
+					m := opByte
+					if mSlice != nil {
+						cov := uint32(mSlice[i])
+						if cov == 0 {
+							continue
+						}
+						if cov < 255 {
+							m = div255(m * cov)
+							if m == 0 {
+								continue
+							}
+						}
+					}
+					if hasSoft {
+						mv := sampleSoftMaskRGBA8(smRow, i*4, maskSpec.Mode, maskLUT)
+						if mv == 0 {
+							continue
+						}
+						if mv < 255 {
+							m = div255(m * mv)
+							if m == 0 {
+								continue
+							}
+						}
+					}
+					o := i * 4
+					if m == 255 {
+						copy(dRow[o:o+4], sRow[o:o+4])
+						continue
+					}
+					inv := 255 - m
+					dRow[o] = uint8(div255(uint32(bRow[o])*inv + uint32(sRow[o])*m))
+					dRow[o+1] = uint8(div255(uint32(bRow[o+1])*inv + uint32(sRow[o+1])*m))
+					dRow[o+2] = uint8(div255(uint32(bRow[o+2])*inv + uint32(sRow[o+2])*m))
+					dRow[o+3] = uint8(div255(uint32(bRow[o+3])*inv + uint32(sRow[o+3])*m))
+				}
+			}
+			return
+		}
+	}
 	const inv255 = float32(1.0 / 255.0)
 	preserveZero := blendPreservesZeroSrc(mode)
 	for y := clipRect.Min.Y; y < clipRect.Max.Y; y++ {

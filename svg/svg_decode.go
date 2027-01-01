@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,12 +40,18 @@ type Document struct {
 	defaultH            float64
 }
 
-// svgNode 保存解析后的单个SVG元素及其父指针、属性、内联样式、文本与子节点
+// svgAttr 以紧凑键值结构存储单个SVG元素属性，避免每节点分配哈希表
+type svgAttr struct {
+	name  string
+	value string
+}
+
+// svgNode 保存解析后的单个SVG元素及其父指针、紧凑属性切片、内联样式、文本与子节点
 type svgNode struct {
 	tag             string
 	id              string
 	classes         []string
-	attrs           map[string]string
+	attrs           []svgAttr
 	inline          map[string]string
 	inlineImportant map[string]string
 	text            string
@@ -127,31 +133,31 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 			tag := strings.ToLower(t.Name.Local)
 			node := &svgNode{tag: tag}
 			if len(t.Attr) > 0 {
-				node.attrs = make(map[string]string, len(t.Attr))
+				node.attrs = make([]svgAttr, 0, len(t.Attr))
 			}
 			for _, a := range t.Attr {
 				name := strings.ToLower(a.Name.Local)
 				if a.Name.Space != "" {
 					if isXLinkNamespace(a.Name.Space) && name == "href" {
-						if _, exists := node.attrs["href"]; !exists {
-							node.attrs["href"] = a.Value
+						if !node.hasAttr("href") {
+							node.attrs = append(node.attrs, svgAttr{name: "href", value: a.Value})
 						}
 						continue
 					}
 					if isXMLNamespace(a.Name.Space) {
 						if name == "id" {
-							if _, exists := node.attrs["id"]; !exists {
-								node.attrs["id"] = a.Value
+							if !node.hasAttr("id") {
+								node.attrs = append(node.attrs, svgAttr{name: "id", value: a.Value})
 							}
 						} else if name == "space" || name == "lang" {
-							node.attrs["xml:"+name] = a.Value
+							node.setAttr("xml:"+name, a.Value)
 						}
 					}
 					continue
 				}
-				node.attrs[name] = a.Value
+				node.setAttr(name, a.Value)
 			}
-			if id := strings.TrimSpace(node.attrs["id"]); id != "" {
+			if id := strings.TrimSpace(node.attr("id")); id != "" {
 				node.id = id
 				if foreignDepth == 0 {
 					if _, exists := doc.defs[id]; !exists {
@@ -159,10 +165,10 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 					}
 				}
 			}
-			if cls := strings.TrimSpace(node.attrs["class"]); cls != "" {
+			if cls := strings.TrimSpace(node.attr("class")); cls != "" {
 				node.classes = strings.Fields(cls)
 			}
-			if st := node.attrs["style"]; st != "" {
+			if st := node.attr("style"); st != "" {
 				node.inline, node.inlineImportant = parseStyleDecls(st)
 			}
 			if len(rawBufs) > 0 {
@@ -322,6 +328,83 @@ func writeXMLEndTag(buf *bytes.Buffer, end xml.EndElement) {
 	buf.WriteByte('>')
 }
 
+// resolveViewportDims 按W3C SVG规范依据指定DPI与默认尺寸计算根<svg>逻辑宽高
+// 入参: root 根元素节点, viewBox 视图框, hasViewBox 是否声明视图框, dpi 分辨率, defaultW 默认宽, defaultH 默认高
+// 返回: float64 逻辑宽度, float64 逻辑高度
+func resolveViewportDims(root *svgNode, viewBox gfxgo.Rect, hasViewBox bool, dpi, defaultW, defaultH float64) (float64, float64) {
+	wRaw := strings.TrimSpace(root.attr("width"))
+	hRaw := strings.TrimSpace(root.attr("height"))
+	w, hasW := parseViewportLength(wRaw, defaultW, dpi)
+	h, hasH := parseViewportLength(hRaw, defaultH, dpi)
+	switch {
+	case hasW && hasH:
+		return w, h
+	case hasW && hasViewBox:
+		return w, w * viewBox.Height() / viewBox.Width()
+	case hasH && hasViewBox:
+		return h * viewBox.Width() / viewBox.Height(), h
+	case hasViewBox:
+		return viewBox.Width(), viewBox.Height()
+	default:
+		if !hasW {
+			w = defaultW
+		}
+		if !hasH {
+			h = defaultH
+		}
+		return w, h
+	}
+}
+
+// attr 按小写属性名线性查询紧凑属性切片，未命中返回空字符串
+// 入参: name 小写属性名
+// 返回: string 属性值
+func (n *svgNode) attr(name string) string {
+	for i := range n.attrs {
+		if n.attrs[i].name == name {
+			return n.attrs[i].value
+		}
+	}
+	return ""
+}
+
+// hasAttr 判断紧凑属性切片中是否已存在指定小写属性名
+// 入参: name 小写属性名
+// 返回: bool 是否存在
+func (n *svgNode) hasAttr(name string) bool {
+	for i := range n.attrs {
+		if n.attrs[i].name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// setAttr 在紧凑属性切片中写入或覆盖指定小写属性
+// 入参: name 小写属性名, value 属性值
+func (n *svgNode) setAttr(name, value string) {
+	for i := range n.attrs {
+		if n.attrs[i].name == name {
+			n.attrs[i].value = value
+			return
+		}
+	}
+	n.attrs = append(n.attrs, svgAttr{name: name, value: value})
+}
+
+// attrsMap 按需将紧凑属性切片转换为独立哈希表副本，供外部回调安全读取
+// 返回: map[string]string 属性字典副本
+func (n *svgNode) attrsMap() map[string]string {
+	if len(n.attrs) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(n.attrs))
+	for i := range n.attrs {
+		m[n.attrs[i].name] = n.attrs[i].value
+	}
+	return m
+}
+
 // Width 返回文档解析后的逻辑视口宽度（单位为逻辑像素）
 // 返回: float64 逻辑视口宽度
 func (d *Document) Width() float64 {
@@ -358,41 +441,13 @@ func (d *Document) PreserveAspectRatio() string {
 	return d.preserveAspectRatio
 }
 
-// resolveViewportDims 按W3C SVG规范依据指定DPI与默认尺寸计算根<svg>逻辑宽高
-// 入参: root 根元素节点, viewBox 视图框, hasViewBox 是否声明视图框, dpi 分辨率, defaultW 默认宽, defaultH 默认高
-// 返回: float64 逻辑宽度, float64 逻辑高度
-func resolveViewportDims(root *svgNode, viewBox gfxgo.Rect, hasViewBox bool, dpi, defaultW, defaultH float64) (float64, float64) {
-	wRaw := strings.TrimSpace(root.attrs["width"])
-	hRaw := strings.TrimSpace(root.attrs["height"])
-	w, hasW := parseViewportLength(wRaw, defaultW, dpi)
-	h, hasH := parseViewportLength(hRaw, defaultH, dpi)
-	switch {
-	case hasW && hasH:
-		return w, h
-	case hasW && hasViewBox:
-		return w, w * viewBox.Height() / viewBox.Width()
-	case hasH && hasViewBox:
-		return h * viewBox.Width() / viewBox.Height(), h
-	case hasViewBox:
-		return viewBox.Width(), viewBox.Height()
-	default:
-		if !hasW {
-			w = defaultW
-		}
-		if !hasH {
-			h = defaultH
-		}
-		return w, h
-	}
-}
-
 // resolveRootViewport 按W3C SVG规范计算根<svg>逻辑宽高、viewBox与纵横比模式
 func (d *Document) resolveRootViewport() {
 	root := d.root
-	if vb, ok := parseViewBox(root.attrs["viewbox"]); ok {
+	if vb, ok := parseViewBox(root.attr("viewbox")); ok {
 		d.viewBox = vb
 		d.hasViewBox = true
 	}
-	d.preserveAspectRatio = strings.TrimSpace(root.attrs["preserveaspectratio"])
+	d.preserveAspectRatio = strings.TrimSpace(root.attr("preserveaspectratio"))
 	d.width, d.height = resolveViewportDims(root, d.viewBox, d.hasViewBox, d.dpi, d.defaultW, d.defaultH)
 }

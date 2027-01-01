@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -782,13 +782,12 @@ func emitLineCap(out *PathBuilder, pivot, dir, from, to Point, halfW float64, ca
 // emitArcToBuilder 沿圆心从法线n0向n1以复数旋转递推向PathBuilder写入中间圆弧点
 // 入参: out 输出路径构造器, center 圆心, n0 起始单位法线, n1 终止单位法线, radius 半径, cw 是否按正角度方向旋转, tol 容差
 func emitArcToBuilder(out *PathBuilder, center, n0, n1 Point, radius float64, cw bool, tol float64) {
-	a0, da, steps := computeArcSweep(n0, n1, radius, cw, tol)
+	da, steps := computeArcSweep(n0, n1, radius, cw, tol)
 	if steps <= 1 {
 		return
 	}
-	sin0, cos0 := math.Sincos(a0)
 	sinD, cosD := math.Sincos(da / float64(steps))
-	vx, vy := radius*cos0, radius*sin0
+	vx, vy := radius*n0.X, radius*n0.Y
 	for i := 1; i < steps; i++ {
 		vx, vy = vx*cosD-vy*sinD, vx*sinD+vy*cosD
 		out.LineTo(Point{X: center.X + vx, Y: center.Y + vy})
@@ -798,42 +797,41 @@ func emitArcToBuilder(out *PathBuilder, center, n0, n1 Point, radius float64, cw
 // appendArcPoints 沿圆心从法线n0向n1以复数旋转递推插入中间圆弧点
 // 入参: dst 目标链指针, center 圆心, n0 起始单位法线, n1 终止单位法线, radius 半径, cw 是否按正角度方向旋转, tol 容差
 func appendArcPoints(dst *[]Point, center, n0, n1 Point, radius float64, cw bool, tol float64) {
-	a0, da, steps := computeArcSweep(n0, n1, radius, cw, tol)
+	da, steps := computeArcSweep(n0, n1, radius, cw, tol)
 	if steps <= 1 {
 		return
 	}
-	sin0, cos0 := math.Sincos(a0)
 	sinD, cosD := math.Sincos(da / float64(steps))
-	vx, vy := radius*cos0, radius*sin0
+	vx, vy := radius*n0.X, radius*n0.Y
 	for i := 1; i < steps; i++ {
 		vx, vy = vx*cosD-vy*sinD, vx*sinD+vy*cosD
 		*dst = append(*dst, Point{X: center.X + vx, Y: center.Y + vy})
 	}
 }
 
-// computeArcSweep 计算从法线n0到n1的起始角、扫掠角与分段步数
+// computeArcSweep 通过点积与叉积单次Atan2计算从法线n0到n1的扫掠角与分段步数
 // 入参: n0 起始单位法线, n1 终止单位法线, radius 半径, cw 是否按正角度方向旋转, tol 容差
-// 返回: float64 起始角, float64 扫掠角, int 分段步数
-func computeArcSweep(n0, n1 Point, radius float64, cw bool, tol float64) (float64, float64, int) {
-	a0 := math.Atan2(n0.Y, n0.X)
-	a1 := math.Atan2(n1.Y, n1.X)
-	da := a1 - a0
+// 返回: float64 扫掠角, int 分段步数
+func computeArcSweep(n0, n1 Point, radius float64, cw bool, tol float64) (float64, int) {
+	dot := n0.X*n1.X + n0.Y*n1.Y
+	cross := n0.X*n1.Y - n0.Y*n1.X
+	da := math.Atan2(cross, dot)
 	if cw {
-		for da <= 0 {
+		if da <= 0 {
 			da += 2 * math.Pi
 		}
 		if da > 2*math.Pi-1e-9 {
 			da = 0
 		}
 	} else {
-		for da >= 0 {
+		if da >= 0 {
 			da -= 2 * math.Pi
 		}
 		if da < -2*math.Pi+1e-9 {
 			da = 0
 		}
 	}
-	return a0, da, arcSteps(math.Abs(da), radius, tol)
+	return da, arcSteps(math.Abs(da), radius, tol)
 }
 
 // arcSteps 根据圆弧扫掠角、半径与弦高容差计算圆弧离散步数

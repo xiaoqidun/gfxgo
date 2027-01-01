@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -109,6 +109,41 @@ type flateBucket4ScanState struct {
 	_           uint32
 }
 
+// flateChainScanState 封装Level 6..9主链LZ77汇编扫描热循环的窗口、哈希链、输出缓冲与调优参数
+type flateChainScanState struct {
+	win               *byte
+	head              *uint16
+	head3             *uint16
+	prev              *uint16
+	seqs              *pngFlateLZSeq
+	lits              *byte
+	litFreq           *uint32
+	distFreq          *uint32
+	lenSym            *uint8
+	distLo            *uint8
+	distHi            *uint8
+	pos               int
+	limit             int
+	bufEnd            int
+	minCand           int
+	nextEmit          int
+	nSeq              int
+	nLit              int
+	pendingLit        int
+	rowStride         int
+	lastDist          int
+	winBase           uint32
+	miss              uint32
+	maxChain          uint32
+	lazyChain         uint32
+	goodLen           uint32
+	maxLazy           uint32
+	niceLen           uint32
+	insertLimit       uint32
+	highEntropyThresh uint32
+	_                 uint32
+}
+
 // flateDecodeFastState 封装DEFLATE Huffman汇编快路径解码热循环的输入、输出、位缓冲与查表状态
 type flateDecodeFastState struct {
 	in      *byte
@@ -165,6 +200,21 @@ type twoCircleRadialSpanParams struct {
 	extEnd   uint32
 	hasBg    uint32
 	bgPx     uint32
+}
+
+// sweepGradSpanParams 封装扫描角渐变有理逼近atan2 SIMD内核的预计算常量、延展模式与步进参数
+type sweepGradSpanParams struct {
+	m0       float64
+	m3       float64
+	startAng float64
+	invSpan  float64
+	invPer   float64
+	bgPx     uint32
+	reverse  uint32
+	spread   uint32
+	extStart uint32
+	extEnd   uint32
+	hasBg    uint32
 }
 
 // glyphBlitItem 描述单个已裁剪待贴图字形的目标像素指针、掩码指针、掩码跨度与裁剪尺寸，供批贴图SIMD内核单次调用复用常量
@@ -1379,6 +1429,161 @@ func simdFillLinearGradSpanOpaqueGeneric(dst []byte, lut *[1024]uint32, tf, dtf 
 	}
 }
 
+// clampByte32 将[0..255]范围单精度浮点舍入钳位至uint8
+// 入参: v 缩放后通道值
+// 返回: uint8 量化字节
+func clampByte32(v float32) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return uint8(v + 0.5)
+}
+
+// simdFillLinearColorSpanRGBA8Generic 使用纯Go回退按线性差分步进写出预乘RGBA8颜色Span
+// 入参: dst 目标RGBA8起始切片, r0/g0/b0/a0 255缩放起始预乘通道, dr/dg/db/da 单像素步进增量, count 像素数
+func simdFillLinearColorSpanRGBA8Generic(dst []byte, r0, g0, b0, a0, dr, dg, db, da float32, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	r, g, b, a := r0, g0, b0, a0
+	off := 0
+	for range count {
+		dst[off] = clampByte32(r)
+		dst[off+1] = clampByte32(g)
+		dst[off+2] = clampByte32(b)
+		dst[off+3] = clampByte32(a)
+		r += dr
+		g += dg
+		b += db
+		a += da
+		off += 4
+	}
+}
+
+// simdFillLinearGradSpanSpreadGeneric 以纯Go按32位定点周期掩码/镜像查表填充Repeat/Reflect线性渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, phase 初始相位, dphase 单像素相位增量, reflect 是否镜像反射, count 像素数
+func simdFillLinearGradSpanSpreadGeneric(dst []byte, lut *[1024]uint32, phase, dphase uint32, reflect bool, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	off := 0
+	p := phase
+	if !reflect {
+		for range count {
+			idx := (uint64(p)*1023 + (uint64(1) << 31)) >> 32
+			binary.LittleEndian.PutUint32(dst[off:], lut[idx])
+			p += dphase
+			off += 4
+		}
+		return
+	}
+	for range count {
+		mask := uint32(int32(p) >> 31)
+		mir := (p ^ mask) & 0x7FFFFFFF
+		idx := (uint64(mir)*1023 + (uint64(1) << 30)) >> 31
+		binary.LittleEndian.PutUint32(dst[off:], lut[idx])
+		p += dphase
+		off += 4
+	}
+}
+
+// simdFillRadialGradSpanSpreadGeneric 以纯Go计算同心圆Repeat/Reflect径向渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对中心坐标, m0/m3 步进增量, invPeriod 半径与周期联合倒数, reflect 是否镜像反射, count 像素数
+func simdFillRadialGradSpanSpreadGeneric(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, invPeriod float64, reflect bool, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	off := 0
+	for range count {
+		d := math.Sqrt(rx*rx+ry*ry) * invPeriod
+		rx += m0
+		ry += m3
+		var m float64
+		if !reflect {
+			m = d - math.Floor(d)
+		} else {
+			h := d * 0.5
+			t2 := (h - math.Floor(h)) * 2.0
+			if t2 > 1 {
+				m = 2 - t2
+			} else {
+				m = t2
+			}
+		}
+		idx := min(max(int(m*1023.0+0.5), 0), 1023)
+		binary.LittleEndian.PutUint32(dst[off:], lut[idx])
+		off += 4
+	}
+}
+
+// simdFillSweepGradSpanGeneric 以纯Go使用math.Atan2精确填充扫描角渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 扫描角渐变参数, lx/ly 初始相对圆心坐标, count 像素数
+func simdFillSweepGradSpanGeneric(dst []byte, lut *[1024]uint32, p *sweepGradSpanParams, lx, ly float64, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	const twoPi = 2 * math.Pi
+	off := 0
+	for range count {
+		ang := math.Atan2(ly, lx) - p.startAng
+		lx += p.m0
+		ly += p.m3
+		if p.reverse != 0 {
+			ang = -ang
+		}
+		if ang < 0 {
+			ang += twoPi
+			if ang < 0 {
+				ang += twoPi
+			}
+		}
+		if ang >= twoPi {
+			ang -= twoPi
+		}
+		t := ang * p.invSpan
+		var px uint32
+		if (t < 0 && p.extStart == 0) || (t > 1 && p.extEnd == 0) {
+			if p.hasBg != 0 {
+				px = p.bgPx
+			}
+		} else {
+			var m float64
+			switch p.spread {
+			case 1:
+				v := t * p.invPer
+				m = v - math.Floor(v)
+			case 2:
+				h := t * p.invPer * 0.5
+				t2 := (h - math.Floor(h)) * 2.0
+				if t2 > 1 {
+					m = 2 - t2
+				} else {
+					m = t2
+				}
+			default:
+				if t < 0 {
+					m = 0
+				} else if t > 1 {
+					m = 1
+				} else {
+					m = t
+				}
+			}
+			idx := min(max(int(m*1023.0+0.5), 0), 1023)
+			px = lut[idx]
+		}
+		binary.LittleEndian.PutUint32(dst[off:], px)
+		off += 4
+	}
+}
+
 // simdResampleHorizGray8BilinearU16Generic 以纯Go执行Gray8双线性14位定点水平卷积并输出16位定点RGBA行
 // 入参: sRow 8位灰度源行, taps 12B紧凑采样权重数组, hRow 输出uint16行, outN 输出像素数
 func simdResampleHorizGray8BilinearU16Generic(sRow []byte, taps []horizBilinearTap, hRow [][4]uint16, outN int) {
@@ -1831,6 +2036,44 @@ func simdComposeShadowOverRGBA8Generic(dst, src, mask []byte, lut *[256]uint32, 
 		outB := min(255, sb+div255(hb*inv))
 		outA := min(255, sa+div255(ha*inv))
 		binary.LittleEndian.PutUint32(dst[o:], outR|outG<<8|outB<<16|outA<<24)
+	}
+}
+
+// simdComposeInnerShadowRGBA8Generic 以纯Go将反相模糊后的内阴影LUT与源RGBA8行按SrcAtop精确合成
+// 入参: dst 目标RGBA8行, src 源RGBA8行, blurAlpha 模糊后源Alpha8行, lut 256级打包预乘查找表, count 像素数
+func simdComposeInnerShadowRGBA8Generic(dst, src, blurAlpha []byte, lut *[256]uint32, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	_ = blurAlpha[count-1]
+	for x := range count {
+		o := x * 4
+		sPx := binary.LittleEndian.Uint32(src[o:])
+		sa := sPx >> 24
+		if sa == 0 {
+			binary.LittleEndian.PutUint32(dst[o:], 0)
+			continue
+		}
+		shMask := 255 - blurAlpha[x]
+		if shMask == 0 {
+			binary.LittleEndian.PutUint32(dst[o:], sPx)
+			continue
+		}
+		shPx := lut[shMask]
+		ha := shPx >> 24
+		if ha == 0 {
+			binary.LittleEndian.PutUint32(dst[o:], sPx)
+			continue
+		}
+		invH := 255 - ha
+		sr, sg, sb := sPx&0xFF, (sPx>>8)&0xFF, (sPx>>16)&0xFF
+		hr, hg, hb := shPx&0xFF, (shPx>>8)&0xFF, (shPx>>16)&0xFF
+		outR := min(sa, div255(hr*sa+sr*invH))
+		outG := min(sa, div255(hg*sa+sg*invH))
+		outB := min(sa, div255(hb*sa+sb*invH))
+		binary.LittleEndian.PutUint32(dst[o:], outR|outG<<8|outB<<16|sa<<24)
 	}
 }
 

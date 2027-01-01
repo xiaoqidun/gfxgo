@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -582,7 +582,7 @@ func blendNRGBAPixelWithBg(r, g, b, a byte, bg jpegBgSpec) (byte, byte, byte) {
 		byte(div255(uint32(b)*a32 + bg.b*inv))
 }
 
-// jpegImageIsGray 高速判定RGBA或NRGBA图像融合背景后是否全为纯灰度（遇首个彩色像素即刻退出）
+// jpegImageIsGray 使用64-bit SWAR高速判定RGBA或NRGBA图像融合背景后是否全为纯灰度（遇首个彩色像素即刻退出）
 // 入参: pix 像素切片, width 宽度, height 高度, stride 行跨度, premul 是否预乘, bg 背景色参数
 // 返回: bool 是否全图纯灰
 func jpegImageIsGray(pix []byte, width, height, stride int, premul bool, bg jpegBgSpec) bool {
@@ -590,9 +590,24 @@ func jpegImageIsGray(pix []byte, width, height, stride int, premul bool, bg jpeg
 		return false
 	}
 	rowBytes := width * 4
+	vecEnd := rowBytes &^ 7
 	for y := range height {
 		row := pix[y*stride : y*stride+rowBytes]
-		for i := 0; i < rowBytes; i += 4 {
+		i := 0
+		for ; i < vecEnd; i += 8 {
+			v := binary.LittleEndian.Uint64(row[i:])
+			diff := (v ^ (v >> 8)) & 0x0000FFFF0000FFFF
+			if diff == 0 {
+				continue
+			}
+			if premul {
+				return false
+			}
+			if (diff&0xFFFF != 0 && (v>>24)&0xFF != 0) || (diff>>32 != 0 && v>>56 != 0) {
+				return false
+			}
+		}
+		if i < rowBytes {
 			if row[i] != row[i+1] || row[i+1] != row[i+2] {
 				if premul || row[i+3] != 0 {
 					return false
@@ -1179,70 +1194,77 @@ func buildOptimalJPEGHuffSpec(freq []uint32) jpegHuffSpec {
 // 返回: error 写入错误
 func writeJPEGHeaders(w io.Writer, width, height int, isGray bool, extraSegments [][]byte, lumQ, chromQ *jpegQuantTable, ri int,
 	dcLum, acLum, dcChrom, acChrom jpegHuffSpec) error {
-	var hdr bytes.Buffer
-	hdr.Grow(768)
-	hdr.Write([]byte{0xFF, 0xD8})
+	extraLen := 0
+	for _, seg := range extraSegments {
+		extraLen += len(seg)
+	}
+	var stackBuf [1024]byte
+	var hdr []byte
+	if extraLen <= 320 {
+		hdr = stackBuf[:0]
+	} else {
+		hdr = make([]byte, 0, 768+extraLen)
+	}
+	hdr = append(hdr, 0xFF, 0xD8)
 	for _, seg := range extraSegments {
 		if len(seg) > 0 {
-			hdr.Write(seg)
+			hdr = append(hdr, seg...)
 		}
 	}
 	if isGray {
-		hdr.Write([]byte{0xFF, 0xDB, 0x00, 67, 0x00})
-		hdr.Write(lumQ.zz[:])
-		hdr.Write([]byte{
+		hdr = append(hdr, 0xFF, 0xDB, 0x00, 67, 0x00)
+		hdr = append(hdr, lumQ.zz[:]...)
+		hdr = append(hdr,
 			0xFF, 0xC0, 0x00, 11, 8,
-			byte(height >> 8), byte(height),
-			byte(width >> 8), byte(width),
+			byte(height>>8), byte(height),
+			byte(width>>8), byte(width),
 			1, 1, 0x11, 0,
-		})
+		)
 	} else {
-		hdr.Write([]byte{0xFF, 0xDB, 0x00, 132, 0x00})
-		hdr.Write(lumQ.zz[:])
-		hdr.WriteByte(0x01)
-		hdr.Write(chromQ.zz[:])
-		hdr.Write([]byte{
+		hdr = append(hdr, 0xFF, 0xDB, 0x00, 132, 0x00)
+		hdr = append(hdr, lumQ.zz[:]...)
+		hdr = append(hdr, 0x01)
+		hdr = append(hdr, chromQ.zz[:]...)
+		hdr = append(hdr,
 			0xFF, 0xC0, 0x00, 17, 8,
-			byte(height >> 8), byte(height),
-			byte(width >> 8), byte(width),
+			byte(height>>8), byte(height),
+			byte(width>>8), byte(width),
 			3,
 			1, 0x22, 0,
 			2, 0x11, 1,
 			3, 0x11, 1,
-		})
+		)
 	}
 	if ri > 0 {
-		hdr.Write([]byte{0xFF, 0xDD, 0x00, 0x04, byte(ri >> 8), byte(ri)})
+		hdr = append(hdr, 0xFF, 0xDD, 0x00, 0x04, byte(ri>>8), byte(ri))
 	}
 	if isGray {
 		dhtLen := 2 + (1 + 16 + len(dcLum.vals)) + (1 + 16 + len(acLum.vals))
-		hdr.Write([]byte{0xFF, 0xC4, byte(dhtLen >> 8), byte(dhtLen)})
-		hdr.WriteByte(0x00)
-		hdr.Write(dcLum.bits[:])
-		hdr.Write(dcLum.vals)
-		hdr.WriteByte(0x10)
-		hdr.Write(acLum.bits[:])
-		hdr.Write(acLum.vals)
-		hdr.Write([]byte{0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0x00, 0x3F, 0x00})
+		hdr = append(hdr, 0xFF, 0xC4, byte(dhtLen>>8), byte(dhtLen), 0x00)
+		hdr = append(hdr, dcLum.bits[:]...)
+		hdr = append(hdr, dcLum.vals...)
+		hdr = append(hdr, 0x10)
+		hdr = append(hdr, acLum.bits[:]...)
+		hdr = append(hdr, acLum.vals...)
+		hdr = append(hdr, 0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0x00, 0x3F, 0x00)
 	} else {
 		dhtLen := 2 + (1 + 16 + len(dcLum.vals)) + (1 + 16 + len(acLum.vals)) +
 			(1 + 16 + len(dcChrom.vals)) + (1 + 16 + len(acChrom.vals))
-		hdr.Write([]byte{0xFF, 0xC4, byte(dhtLen >> 8), byte(dhtLen)})
-		hdr.WriteByte(0x00)
-		hdr.Write(dcLum.bits[:])
-		hdr.Write(dcLum.vals)
-		hdr.WriteByte(0x10)
-		hdr.Write(acLum.bits[:])
-		hdr.Write(acLum.vals)
-		hdr.WriteByte(0x01)
-		hdr.Write(dcChrom.bits[:])
-		hdr.Write(dcChrom.vals)
-		hdr.WriteByte(0x11)
-		hdr.Write(acChrom.bits[:])
-		hdr.Write(acChrom.vals)
-		hdr.Write([]byte{0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00})
+		hdr = append(hdr, 0xFF, 0xC4, byte(dhtLen>>8), byte(dhtLen), 0x00)
+		hdr = append(hdr, dcLum.bits[:]...)
+		hdr = append(hdr, dcLum.vals...)
+		hdr = append(hdr, 0x10)
+		hdr = append(hdr, acLum.bits[:]...)
+		hdr = append(hdr, acLum.vals...)
+		hdr = append(hdr, 0x01)
+		hdr = append(hdr, dcChrom.bits[:]...)
+		hdr = append(hdr, dcChrom.vals...)
+		hdr = append(hdr, 0x11)
+		hdr = append(hdr, acChrom.bits[:]...)
+		hdr = append(hdr, acChrom.vals...)
+		hdr = append(hdr, 0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00)
 	}
-	_, err := w.Write(hdr.Bytes())
+	_, err := w.Write(hdr)
 	return err
 }
 
@@ -2010,20 +2032,24 @@ func extractYCbCrMCU420(src *image.YCbCr, bounds image.Rectangle, w, h, mx, my i
 			yRow := src.Y[yBase+row*src.YStride : yBase+row*src.YStride+16]
 			bi0 := (row >> 3) * 2
 			lo := (row & 7) * 8
-			for col := range 8 {
-				yBlocks[bi0][lo+col] = int32(yRow[col]) - 128
-				yBlocks[bi0+1][lo+col] = int32(yRow[col+8]) - 128
-			}
+			yl := yBlocks[bi0][lo : lo+8]
+			yr := yBlocks[bi0+1][lo : lo+8]
+			yl[0], yl[1], yl[2], yl[3] = int32(yRow[0])-128, int32(yRow[1])-128, int32(yRow[2])-128, int32(yRow[3])-128
+			yl[4], yl[5], yl[6], yl[7] = int32(yRow[4])-128, int32(yRow[5])-128, int32(yRow[6])-128, int32(yRow[7])-128
+			yr[0], yr[1], yr[2], yr[3] = int32(yRow[8])-128, int32(yRow[9])-128, int32(yRow[10])-128, int32(yRow[11])-128
+			yr[4], yr[5], yr[6], yr[7] = int32(yRow[12])-128, int32(yRow[13])-128, int32(yRow[14])-128, int32(yRow[15])-128
 		}
 		cBase := src.COffset(bounds.Min.X+mx, bounds.Min.Y+my)
 		for row := range 8 {
 			cbRow := src.Cb[cBase+row*src.CStride : cBase+row*src.CStride+8]
 			crRow := src.Cr[cBase+row*src.CStride : cBase+row*src.CStride+8]
 			co := row * 8
-			for col := range 8 {
-				cb[co+col] = int32(cbRow[col]) - 128
-				cr[co+col] = int32(crRow[col]) - 128
-			}
+			cbD := cb[co : co+8]
+			crD := cr[co : co+8]
+			cbD[0], cbD[1], cbD[2], cbD[3] = int32(cbRow[0])-128, int32(cbRow[1])-128, int32(cbRow[2])-128, int32(cbRow[3])-128
+			cbD[4], cbD[5], cbD[6], cbD[7] = int32(cbRow[4])-128, int32(cbRow[5])-128, int32(cbRow[6])-128, int32(cbRow[7])-128
+			crD[0], crD[1], crD[2], crD[3] = int32(crRow[0])-128, int32(crRow[1])-128, int32(crRow[2])-128, int32(crRow[3])-128
+			crD[4], crD[5], crD[6], crD[7] = int32(crRow[4])-128, int32(crRow[5])-128, int32(crRow[6])-128, int32(crRow[7])-128
 		}
 		return
 	}
@@ -2873,6 +2899,8 @@ func (e *JPEGStreamEncoder) Close() error {
 			e.coeffBuf = nil
 			e.tokens = nil
 		}
+		e.parBufs = nil
+		e.remPix = nil
 	}()
 	if e.err != nil {
 		return e.err

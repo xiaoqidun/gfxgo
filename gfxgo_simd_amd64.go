@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -65,6 +65,11 @@ func flateFastScanAsm(st *flateFastScanState)
 //
 //go:noescape
 func flateBucket4ScanAsm(st *flateBucket4ScanState)
+
+// flateChainScanAsm 使用amd64全寄存器热循环执行Level 6..9主链LZ77扫描、多步Lazy Match与序列发射
+//
+//go:noescape
+func flateChainScanAsm(st *flateChainScanState)
 
 // pngRowNoneSADAVX2 使用AVX2内核按64字节步进计算None滤波行带提前剪枝SAD
 //
@@ -216,6 +221,26 @@ func blendRowModeAVX2(dst, src *byte, count int, opByte, mode uint32) int
 //go:noescape
 func fillLinearGradSpanOpaqueAVX2(dst *byte, lut *uint32, tf, dtf int32, count int)
 
+// fillLinearColorSpanRGBA8AVX2 使用AVX2 8像素内核按线性差分步进写出预乘RGBA8颜色Span
+//
+//go:noescape
+func fillLinearColorSpanRGBA8AVX2(dst *byte, r0, g0, b0, a0, dr, dg, db, da float32, count int)
+
+// fillLinearGradSpanSpreadAVX2 使用AVX2 8像素定点掩码/镜像内核填充Repeat/Reflect线性渐变Span
+//
+//go:noescape
+func fillLinearGradSpanSpreadAVX2(dst *byte, lut *uint32, phase, dphase, reflect uint32, count int)
+
+// fillRadialGradSpanSpreadAVX2 使用AVX2 4路双精度内核填充同心圆Repeat/Reflect径向渐变Span
+//
+//go:noescape
+func fillRadialGradSpanSpreadAVX2(dst *byte, lut *uint32, rx, ry, m0, m3, invPeriod float64, reflect uint32, count int)
+
+// fillSweepGradSpanAVX2 使用AVX2 4路有理逼近atan2内核填充扫描角渐变Span，遇±1e-8边界提前返回已完成像素数
+//
+//go:noescape
+func fillSweepGradSpanAVX2(dst *byte, lut *uint32, p *sweepGradSpanParams, lx, ly float64, count int) int
+
 // pngUnfilterUpAVX2 使用AVX2 32B VPADDB内核执行PNG Up行原地逆滤波
 //
 //go:noescape
@@ -355,6 +380,11 @@ func extractBilinearAlphaRGBA8AVX2(dst, r0, r1 *byte, count int, w00, w10, w01, 
 //
 //go:noescape
 func composeShadowOverRGBA8AVX2(dst, src, mask *byte, lut *uint32, count int)
+
+// composeInnerShadowRGBA8AVX2 使用AVX2 8像素VPGATHERDD与精确div255内核执行内阴影SrcAtop合成
+//
+//go:noescape
+func composeInnerShadowRGBA8AVX2(dst, src, blurAlpha *byte, lut *uint32, count int)
 
 // colorMatrixRGBA8RowAVX2 使用AVX2 4路双精度VMULPD/VADDPD内核逐像素执行无损5x4色彩矩阵变换
 //
@@ -508,6 +538,14 @@ func simdFlateFastScan(st *flateFastScanState) bool {
 // 返回: bool 恒为true
 func simdFlateBucket4Scan(st *flateBucket4ScanState) bool {
 	flateBucket4ScanAsm(st)
+	return true
+}
+
+// simdFlateChainScan 调用amd64全寄存器汇编内核执行Level 6..9主链LZ77扫描与序列发射
+// 入参: st 扫描状态
+// 返回: bool 恒为true
+func simdFlateChainScan(st *flateChainScanState) bool {
+	flateChainScanAsm(st)
 	return true
 }
 
@@ -1093,6 +1131,99 @@ func simdFillLinearGradSpanOpaque(dst []byte, lut *[1024]uint32, tf, dtf int32, 
 	}
 }
 
+// simdFillLinearColorSpanRGBA8 优先通过AVX2 8/4像素内核按线性差分步进写出预乘RGBA8颜色Span
+// 入参: dst 目标RGBA8起始切片, r0/g0/b0/a0 255缩放起始预乘通道, dr/dg/db/da 单像素增量, count 像素数
+func simdFillLinearColorSpanRGBA8(dst []byte, r0, g0, b0, a0, dr, dg, db, da float32, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 4 {
+		simdFillLinearColorSpanRGBA8Generic(dst, r0, g0, b0, a0, dr, dg, db, da, count)
+		return
+	}
+	_ = dst[count*4-1]
+	vec := count &^ 3
+	fillLinearColorSpanRGBA8AVX2(&dst[0], r0, g0, b0, a0, dr, dg, db, da, vec)
+	if vec < count {
+		fv := float32(vec)
+		simdFillLinearColorSpanRGBA8Generic(dst[vec*4:], r0+fv*dr, g0+fv*dg, b0+fv*db, a0+fv*da, dr, dg, db, da, count-vec)
+	}
+}
+
+// simdFillLinearGradSpanSpread 优先通过AVX2 8像素定点掩码/镜像内核填充Repeat/Reflect线性渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, phase 初始相位, dphase 步进增量, reflect 是否镜像反射, count 像素数
+func simdFillLinearGradSpanSpread(dst []byte, lut *[1024]uint32, phase, dphase uint32, reflect bool, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdFillLinearGradSpanSpreadGeneric(dst, lut, phase, dphase, reflect, count)
+		return
+	}
+	_ = dst[count*4-1]
+	var rFlag uint32
+	if reflect {
+		rFlag = 1
+	}
+	vec := count &^ 7
+	fillLinearGradSpanSpreadAVX2(&dst[0], &lut[0], phase, dphase, rFlag, vec)
+	if vec < count {
+		simdFillLinearGradSpanSpreadGeneric(dst[vec*4:], lut, phase+uint32(vec)*dphase, dphase, reflect, count-vec)
+	}
+}
+
+// simdFillRadialGradSpanSpread 优先通过AVX2 4路双精度内核填充同心圆Repeat/Reflect径向渐变Span
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, rx/ry 初始相对中心坐标, m0/m3 步进增量, invPeriod 周期倒数, reflect 是否镜像反射, count 像素数
+func simdFillRadialGradSpanSpread(dst []byte, lut *[1024]uint32, rx, ry, m0, m3, invPeriod float64, reflect bool, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 4 {
+		simdFillRadialGradSpanSpreadGeneric(dst, lut, rx, ry, m0, m3, invPeriod, reflect, count)
+		return
+	}
+	_ = dst[count*4-1]
+	var rFlag uint32
+	if reflect {
+		rFlag = 1
+	}
+	vec := count &^ 3
+	fillRadialGradSpanSpreadAVX2(&dst[0], &lut[0], rx, ry, m0, m3, invPeriod, rFlag, vec)
+	if vec < count {
+		fv := float64(vec)
+		simdFillRadialGradSpanSpreadGeneric(dst[vec*4:], lut, rx+fv*m0, ry+fv*m3, m0, m3, invPeriod, reflect, count-vec)
+	}
+}
+
+// simdFillSweepGradSpan 优先通过AVX2 4路有理逼近atan2内核填充扫描角渐变Span，边界±1e-8像素精确回退标量保0像素差异
+// 入参: dst 目标RGBA8起始切片, lut 1024级预乘RGBA8查找表, p 扫描角渐变参数, lx/ly 初始相对圆心坐标, count 像素数
+func simdFillSweepGradSpan(dst []byte, lut *[1024]uint32, p *sweepGradSpanParams, lx, ly float64, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 4 {
+		simdFillSweepGradSpanGeneric(dst, lut, p, lx, ly, count)
+		return
+	}
+	_ = dst[count*4-1]
+	i := 0
+	for i+4 <= count {
+		remVec := (count - i) &^ 3
+		fi := float64(i)
+		done := fillSweepGradSpanAVX2(&dst[i*4], &lut[0], p, lx+fi*p.m0, ly+fi*p.m3, remVec)
+		i += done
+		if done < remVec {
+			fj := float64(i)
+			simdFillSweepGradSpanGeneric(dst[i*4:], lut, p, lx+fj*p.m0, ly+fj*p.m3, 4)
+			i += 4
+		}
+	}
+	if i < count {
+		fi := float64(i)
+		simdFillSweepGradSpanGeneric(dst[i*4:], lut, p, lx+fi*p.m0, ly+fi*p.m3, count-i)
+	}
+}
+
 // simdPNGUnfilterUp 优先通过AVX2 32B VPADDB内核执行PNG Up行原地逆滤波
 // 入参: cur 当前行切片, prev 上一行切片
 func simdPNGUnfilterUp(cur, prev []byte) {
@@ -1607,6 +1738,26 @@ func simdComposeShadowOverRGBA8(dst, src, mask []byte, lut *[256]uint32, count i
 	composeShadowOverRGBA8AVX2(&dst[0], &src[0], &mask[0], &lut[0], vec)
 	if vec < count {
 		simdComposeShadowOverRGBA8Generic(dst[vec*4:], src[vec*4:], mask[vec:], lut, count-vec)
+	}
+}
+
+// simdComposeInnerShadowRGBA8 优先通过AVX2 8像素内核将反相模糊后的内阴影LUT与源RGBA8行按SrcAtop合成
+// 入参: dst 目标行, src 源行, blurAlpha 模糊后源Alpha行, lut 预乘查找表, count 像素数
+func simdComposeInnerShadowRGBA8(dst, src, blurAlpha []byte, lut *[256]uint32, count int) {
+	if count <= 0 {
+		return
+	}
+	if !simdHasAVX2 || count < 8 {
+		simdComposeInnerShadowRGBA8Generic(dst, src, blurAlpha, lut, count)
+		return
+	}
+	_ = dst[count*4-1]
+	_ = src[count*4-1]
+	_ = blurAlpha[count-1]
+	vec := count &^ 7
+	composeInnerShadowRGBA8AVX2(&dst[0], &src[0], &blurAlpha[0], &lut[0], vec)
+	if vec < count {
+		simdComposeInnerShadowRGBA8Generic(dst[vec*4:], src[vec*4:], blurAlpha[vec:], lut, count-vec)
 	}
 }
 

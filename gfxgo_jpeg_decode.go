@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,9 +52,10 @@ const (
 	jpegMarkerAPP14 = 0xEE
 	jpegMarkerCOM   = 0xFE
 	jpegMarkerTEM   = 0x01
-	jpegDecLutBits  = 10
-	jpegDecLutSize  = 1 << jpegDecLutBits
-	idctFix0298     = 9786
+	jpegDecLutBits       = 10
+	jpegDecLutSize       = 1 << jpegDecLutBits
+	jpegDecPipeBatchMCUs = 128
+	idctFix0298          = 9786
 	idctFix0390     = 12785
 	idctFix0541     = 17734
 	idctFix0765     = 25080
@@ -78,6 +79,11 @@ var (
 	jpegDecWorkPool = sync.Pool{
 		New: func() any {
 			return &jpegDecMCUWork{}
+		},
+	}
+	jpegDecPipeSlotPool = sync.Pool{
+		New: func() any {
+			return &jpegDecPipeSlot{coeffs: make([][64]int32, 0, jpegDecPipeBatchMCUs*6)}
 		},
 	}
 )
@@ -162,6 +168,22 @@ type jpegBitReader struct {
 type jpegRSTSpan struct {
 	start int
 	end   int
+}
+
+// jpegDecPipeMCU 保存无DRI流水线单个MCU的坐标与各块系数索引或纯DC值
+type jpegDecPipeMCU struct {
+	mx       int32
+	my       int32
+	coeffIdx [10]int32
+	dcVal    [10]uint8
+	rowNZ    [10]uint8
+}
+
+// jpegDecPipeSlot 封装无DRI多核流水线的固定上限可复用环形槽缓冲
+type jpegDecPipeSlot struct {
+	nMCU   int
+	mcus   [jpegDecPipeBatchMCUs]jpegDecPipeMCU
+	coeffs [][64]int32
 }
 
 // DecodeJPEG 高速解码JPEG字节流为*image.RGBA、*image.Gray、*image.CMYK或标准库image.Image
@@ -1627,7 +1649,7 @@ func scanJPEGRSTSpans(data []byte, start, expectedCount int) ([]jpegRSTSpan, boo
 	return spans, len(spans) == expectedCount
 }
 
-// decodeJPEGBaselinePixels 解码Baseline DCT全部MCU并直出Gray8或RGBA8目标缓冲，含DRI时自动多核并行
+// decodeJPEGBaselinePixels 解码Baseline DCT全部MCU并直出Gray8或RGBA8目标缓冲，含DRI按区间并发，无DRI大图启用环形条带流水线并发IDCT与色彩转换
 // 入参: ctx 取消Context, data JPEG原始字节, f 帧解码配置, dst 目标像素切片, stride 目标行跨度, outGray 是否输出单字节Gray8, workers 并行Worker数
 // 返回: bool 是否解码成功(false表示平滑回退标准库), error Context取消错误
 func decodeJPEGBaselinePixels(ctx context.Context, data []byte, f *jpegDecFrame, dst []byte, stride int, outGray bool, workers int) (bool, error) {
@@ -1645,12 +1667,17 @@ func decodeJPEGBaselinePixels(ctx context.Context, data []byte, f *jpegDecFrame,
 			return decodeJPEGRSTParallel(ctx, data, f, spans, mcuW, mcuH, mcuCols, totalMCUs, dst, stride, outGray, min(workers, numIntervals))
 		}
 	}
+	if f.ri == 0 && workers > 1 && totalMCUs >= 512 {
+		return decodeJPEGBaselinePipeline(ctx, data, f, mcuW, mcuH, mcuCols, totalMCUs, dst, stride, outGray, workers)
+	}
 	work := jpegDecWorkPool.Get().(*jpegDecMCUWork)
 	defer jpegDecWorkPool.Put(work)
 	br := jpegBitReader{data: data, pos: f.scanStart, end: len(data)}
 	var prevDC [4]int32
 	rstCount := 0
 	rstIdx := 0
+	mx, my := 0, 0
+	mcuRowW := mcuCols * mcuW
 	for mcuIdx := range totalMCUs {
 		if mcuIdx&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -1665,14 +1692,338 @@ func decodeJPEGBaselinePixels(ctx context.Context, data []byte, f *jpegDecFrame,
 			rstCount = 0
 			rstIdx++
 		}
-		mx := (mcuIdx % mcuCols) * mcuW
-		my := (mcuIdx / mcuCols) * mcuH
 		if !decodeAndWriteMCU(&br, f, work, &prevDC, dst, stride, mx, my, outGray) {
 			return false, nil
+		}
+		mx += mcuW
+		if mx == mcuRowW {
+			mx = 0
+			my += mcuH
 		}
 		rstCount++
 	}
 	return true, nil
+}
+
+// acquireJPEGDecPipeSlot 从对象池借用无DRI流水线环形槽并按块容量预留空间
+// 入参: maxCoeffs 单槽最大非纯DC块数
+// 返回: *jpegDecPipeSlot 环形槽指针
+func acquireJPEGDecPipeSlot(maxCoeffs int) *jpegDecPipeSlot {
+	slot := jpegDecPipeSlotPool.Get().(*jpegDecPipeSlot)
+	if cap(slot.coeffs) < maxCoeffs {
+		slot.coeffs = make([][64]int32, maxCoeffs)
+	} else {
+		slot.coeffs = slot.coeffs[:maxCoeffs]
+	}
+	slot.nMCU = 0
+	return slot
+}
+
+// releaseJPEGDecPipeSlot 将环形槽归还对象池并拒绝回收异常超大缓冲
+// 入参: slot 待归还环形槽
+func releaseJPEGDecPipeSlot(slot *jpegDecPipeSlot) {
+	if slot == nil || cap(slot.coeffs) > jpegDecPipeBatchMCUs*10 {
+		return
+	}
+	slot.nMCU = 0
+	slot.coeffs = slot.coeffs[:0]
+	jpegDecPipeSlotPool.Put(slot)
+}
+
+// decodeJPEGBaselinePipeline 在无DRI大图下采用有界环形条带流水线分离顺序熵解码与多核并发IDCT及色彩空间转换
+// 入参: ctx 取消Context, data JPEG原始字节, f 帧配置, mcuW/mcuH/mcuCols/totalMCUs MCU几何参数, dst 目标缓冲, stride 行跨度, outGray 是否输出Gray8, workers 并发Worker数
+// 返回: bool 是否解码成功, error Context取消错误
+func decodeJPEGBaselinePipeline(ctx context.Context, data []byte, f *jpegDecFrame, mcuW, mcuH, mcuCols, totalMCUs int, dst []byte, stride int, outGray bool, workers int) (bool, error) {
+	blocksPerMCU := 1
+	if f.nComp == 3 {
+		blocksPerMCU = f.comps[0].h*f.comps[0].v + 2
+	} else if f.nComp == 4 {
+		blocksPerMCU = f.comps[0].h*f.comps[0].v*2 + 2
+	}
+	numBatches := (totalMCUs + jpegDecPipeBatchMCUs - 1) / jpegDecPipeBatchMCUs
+	idctWorkers := min(max(1, workers-1), numBatches)
+	numSlots := min(max(idctWorkers*2, 4), min(8, numBatches))
+	maxCoeffs := jpegDecPipeBatchMCUs * blocksPerMCU
+	slots := make([]*jpegDecPipeSlot, numSlots)
+	freeCh := make(chan *jpegDecPipeSlot, numSlots)
+	workCh := make(chan *jpegDecPipeSlot, numSlots)
+	for i := range numSlots {
+		slots[i] = acquireJPEGDecPipeSlot(maxCoeffs)
+		freeCh <- slots[i]
+	}
+	defer func() {
+		for _, s := range slots {
+			releaseJPEGDecPipeSlot(s)
+		}
+	}()
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(idctWorkers)
+	for range idctWorkers {
+		go func() {
+			defer wg.Done()
+			work := jpegDecWorkPool.Get().(*jpegDecMCUWork)
+			defer jpegDecWorkPool.Put(work)
+			for slot := range workCh {
+				if !failed.Load() {
+					n := slot.nMCU
+					for i := range n {
+						idctAndWritePipeMCU(f, work, slot, &slot.mcus[i], dst, stride, outGray)
+					}
+				}
+				freeCh <- slot
+			}
+		}()
+	}
+	br := jpegBitReader{data: data, pos: f.scanStart, end: len(data)}
+	var prevDC [4]int32
+	mx, my := 0, 0
+	mcuRowW := mcuCols * mcuW
+	var ctxErr error
+	for mcuBase := 0; mcuBase < totalMCUs; mcuBase += jpegDecPipeBatchMCUs {
+		if err := ctx.Err(); err != nil {
+			ctxErr = err
+			failed.Store(true)
+			break
+		}
+		slot := <-freeCh
+		batchN := min(jpegDecPipeBatchMCUs, totalMCUs-mcuBase)
+		nCoeffs := 0
+		ok := true
+		for i := range batchN {
+			m := &slot.mcus[i]
+			m.mx = int32(mx)
+			m.my = int32(my)
+			if !decodeMCUToPipe(&br, f, &prevDC, slot, m, &nCoeffs) {
+				ok = false
+				break
+			}
+			mx += mcuW
+			if mx == mcuRowW {
+				mx = 0
+				my += mcuH
+			}
+		}
+		if !ok {
+			failed.Store(true)
+			break
+		}
+		slot.nMCU = batchN
+		workCh <- slot
+	}
+	close(workCh)
+	wg.Wait()
+	if ctxErr != nil {
+		return false, ctxErr
+	}
+	return !failed.Load(), nil
+}
+
+// decodeMCUToPipe 顺序执行单个MCU的熵解码与反量化并零拷贝写入流水线环形槽
+// 入参: br 位流读取器, f 帧配置, prevDC 分量DC预测状态, slot 目标环形槽, m 目标MCU元数据, nCoeffs 已用系数块计数指针
+// 返回: bool 是否解码成功
+func decodeMCUToPipe(br *jpegBitReader, f *jpegDecFrame, prevDC *[4]int32, slot *jpegDecPipeSlot, m *jpegDecPipeMCU, nCoeffs *int) bool {
+	if f.nComp == 1 {
+		c0 := &f.comps[0]
+		ci := *nCoeffs
+		dc, rowNZ, dcOnly, dcVal := decodeJPEGBlock(br, &f.dcHuff[c0.dcTab], &f.acHuff[c0.acTab], &f.qt[c0.qtIdx], prevDC[0], &slot.coeffs[ci])
+		if br.err {
+			return false
+		}
+		prevDC[0] = dc
+		if dcOnly {
+			m.coeffIdx[0] = -1
+			m.dcVal[0] = dcVal
+		} else {
+			m.coeffIdx[0] = int32(ci)
+			m.rowNZ[0] = rowNZ
+			*nCoeffs = ci + 1
+		}
+		return true
+	}
+	c0, c1, c2 := &f.comps[0], &f.comps[1], &f.comps[2]
+	nY := c0.h * c0.v
+	for bi := range nY {
+		ci := *nCoeffs
+		dc, rowNZ, dcOnly, dcVal := decodeJPEGBlock(br, &f.dcHuff[c0.dcTab], &f.acHuff[c0.acTab], &f.qt[c0.qtIdx], prevDC[0], &slot.coeffs[ci])
+		if br.err {
+			return false
+		}
+		prevDC[0] = dc
+		if dcOnly {
+			m.coeffIdx[bi] = -1
+			m.dcVal[bi] = dcVal
+		} else {
+			m.coeffIdx[bi] = int32(ci)
+			m.rowNZ[bi] = rowNZ
+			*nCoeffs = ci + 1
+		}
+	}
+	ci := *nCoeffs
+	dcCb, cbRowNZ, cbDCOnly, cbVal := decodeJPEGBlock(br, &f.dcHuff[c1.dcTab], &f.acHuff[c1.acTab], &f.qt[c1.qtIdx], prevDC[1], &slot.coeffs[ci])
+	if br.err {
+		return false
+	}
+	prevDC[1] = dcCb
+	if cbDCOnly {
+		m.coeffIdx[4] = -1
+		m.dcVal[4] = cbVal
+	} else {
+		m.coeffIdx[4] = int32(ci)
+		m.rowNZ[4] = cbRowNZ
+		*nCoeffs = ci + 1
+	}
+	ci = *nCoeffs
+	dcCr, crRowNZ, crDCOnly, crVal := decodeJPEGBlock(br, &f.dcHuff[c2.dcTab], &f.acHuff[c2.acTab], &f.qt[c2.qtIdx], prevDC[2], &slot.coeffs[ci])
+	if br.err {
+		return false
+	}
+	prevDC[2] = dcCr
+	if crDCOnly {
+		m.coeffIdx[5] = -1
+		m.dcVal[5] = crVal
+	} else {
+		m.coeffIdx[5] = int32(ci)
+		m.rowNZ[5] = crRowNZ
+		*nCoeffs = ci + 1
+	}
+	if f.nComp == 4 {
+		c3 := &f.comps[3]
+		for bi := range nY {
+			ci = *nCoeffs
+			dc, rowNZ, dcOnly, dcVal := decodeJPEGBlock(br, &f.dcHuff[c3.dcTab], &f.acHuff[c3.acTab], &f.qt[c3.qtIdx], prevDC[3], &slot.coeffs[ci])
+			if br.err {
+				return false
+			}
+			prevDC[3] = dc
+			if dcOnly {
+				m.coeffIdx[6+bi] = -1
+				m.dcVal[6+bi] = dcVal
+			} else {
+				m.coeffIdx[6+bi] = int32(ci)
+				m.rowNZ[6+bi] = rowNZ
+				*nCoeffs = ci + 1
+			}
+		}
+	}
+	return true
+}
+
+// idctAndWritePipeMCU 在并发消费Worker中对流水线槽内单个MCU执行IDCT、色彩转换并无锁直写目标缓冲
+// 入参: f 帧配置, work 复用工作区, slot 环形槽, m MCU元数据, dst 目标缓冲, stride 行跨度, outGray 是否输出Gray8
+func idctAndWritePipeMCU(f *jpegDecFrame, work *jpegDecMCUWork, slot *jpegDecPipeSlot, m *jpegDecPipeMCU, dst []byte, stride int, outGray bool) {
+	mx, my := int(m.mx), int(m.my)
+	if f.nComp == 1 {
+		if m.coeffIdx[0] < 0 {
+			writeUniformGrayMCU8x8(dst, stride, f.width, f.height, mx, my, m.dcVal[0], outGray)
+			return
+		}
+		jpegIDCTLLM(&slot.coeffs[m.coeffIdx[0]], &work.ws, m.rowNZ[0], &work.yBlk[0])
+		writeGrayMCU8x8(dst, stride, f.width, f.height, mx, my, &work.yBlk[0], outGray)
+		return
+	}
+	c0 := &f.comps[0]
+	nY := c0.h * c0.v
+	allYDC := true
+	for bi := range nY {
+		if idx := m.coeffIdx[bi]; idx < 0 {
+			fillBlockU8(&work.yBlk[bi], m.dcVal[bi])
+		} else {
+			allYDC = false
+			jpegIDCTLLM(&slot.coeffs[idx], &work.ws, m.rowNZ[bi], &work.yBlk[bi])
+		}
+	}
+	cbDCOnly := m.coeffIdx[4] < 0
+	if !cbDCOnly {
+		jpegIDCTLLM(&slot.coeffs[m.coeffIdx[4]], &work.ws, m.rowNZ[4], &work.cbBlk)
+	}
+	crDCOnly := m.coeffIdx[5] < 0
+	if !crDCOnly {
+		jpegIDCTLLM(&slot.coeffs[m.coeffIdx[5]], &work.ws, m.rowNZ[5], &work.crBlk)
+	}
+	if f.nComp == 4 {
+		allKDC := true
+		for bi := range nY {
+			if idx := m.coeffIdx[6+bi]; idx < 0 {
+				fillBlockU8(&work.kBlk[bi], m.dcVal[6+bi])
+			} else {
+				allKDC = false
+				jpegIDCTLLM(&slot.coeffs[idx], &work.ws, m.rowNZ[6+bi], &work.kBlk[bi])
+			}
+		}
+		if allYDC && cbDCOnly && crDCOnly && allKDC {
+			same := true
+			for bi := 1; bi < nY; bi++ {
+				if m.dcVal[bi] != m.dcVal[0] || m.dcVal[6+bi] != m.dcVal[6] {
+					same = false
+					break
+				}
+			}
+			if same {
+				cbVal, crVal := m.dcVal[4], m.dcVal[5]
+				var px uint32
+				if f.colorMode == jpegModeCMYK {
+					px = uint32(255-m.dcVal[0]) | uint32(255-cbVal)<<8 | uint32(255-crVal)<<16 | uint32(255-m.dcVal[6])<<24
+				} else {
+					px = (ycbcrPixelPack(m.dcVal[0], ycbcrCrToR[crVal], ycbcrCbToG[cbVal]+ycbcrCrToG[crVal], ycbcrCbToB[cbVal]) & 0x00FFFFFF) | uint32(255-m.dcVal[6])<<24
+				}
+				writeUniformColorMCU(dst, stride, f.width, f.height, mx, my, c0.h*8, c0.v*8, px)
+				return
+			}
+		}
+		if cbDCOnly {
+			fillBlockU8(&work.cbBlk, m.dcVal[4])
+		}
+		if crDCOnly {
+			fillBlockU8(&work.crBlk, m.dcVal[5])
+		}
+		if f.colorMode == jpegModeCMYK {
+			writeCMYKMCUToBytes(dst, stride, f.width, f.height, mx, my, c0.h, c0.v, &work.yBlk, &work.cbBlk, &work.crBlk, &work.kBlk)
+			return
+		}
+		writeYCCKMCUToCMYK(dst, stride, f.width, f.height, mx, my, c0.h, c0.v, &work.yBlk, &work.cbBlk, &work.crBlk, &work.kBlk)
+		return
+	}
+	if allYDC && cbDCOnly && crDCOnly {
+		sameY := true
+		for bi := 1; bi < nY; bi++ {
+			if m.dcVal[bi] != m.dcVal[0] {
+				sameY = false
+				break
+			}
+		}
+		if sameY {
+			cbVal, crVal := m.dcVal[4], m.dcVal[5]
+			var px uint32
+			if f.colorMode == jpegModeRGB {
+				px = uint32(m.dcVal[0]) | uint32(cbVal)<<8 | uint32(crVal)<<16 | 0xFF000000
+			} else {
+				px = ycbcrPixelPack(m.dcVal[0], ycbcrCrToR[crVal], ycbcrCbToG[cbVal]+ycbcrCrToG[crVal], ycbcrCbToB[cbVal])
+			}
+			writeUniformColorMCU(dst, stride, f.width, f.height, mx, my, c0.h*8, c0.v*8, px)
+			return
+		}
+	}
+	if cbDCOnly {
+		fillBlockU8(&work.cbBlk, m.dcVal[4])
+	}
+	if crDCOnly {
+		fillBlockU8(&work.crBlk, m.dcVal[5])
+	}
+	if f.colorMode == jpegModeRGB {
+		writeRGBMCUToRGBA8(dst, stride, f.width, f.height, mx, my, c0.h, c0.v, &work.yBlk, &work.cbBlk, &work.crBlk)
+		return
+	}
+	switch {
+	case c0.h == 2 && c0.v == 2:
+		writeMCU420ToRGBA8(dst, stride, f.width, f.height, mx, my, &work.yBlk, &work.cbBlk, &work.crBlk)
+	case c0.h == 2 && c0.v == 1:
+		writeMCU422ToRGBA8(dst, stride, f.width, f.height, mx, my, &work.yBlk, &work.cbBlk, &work.crBlk)
+	case c0.h == 1 && c0.v == 2:
+		writeMCU440ToRGBA8(dst, stride, f.width, f.height, mx, my, &work.yBlk, &work.cbBlk, &work.crBlk)
+	default:
+		writeMCU444ToRGBA8(dst, stride, f.width, f.height, mx, my, &work.yBlk[0], &work.cbBlk, &work.crBlk)
+	}
 }
 
 // decodeJPEGRSTParallel 多核并发解码带DRI复位标记的独立MCU区间并无锁直写目标像素缓冲
@@ -1712,12 +2063,18 @@ func decodeJPEGRSTParallel(ctx context.Context, data []byte, f *jpegDecFrame, sp
 				var prevDC [4]int32
 				mStart := iv * f.ri
 				mEnd := min(mStart+f.ri, totalMCUs)
+				mx := (mStart % mcuCols) * mcuW
+				my := (mStart / mcuCols) * mcuH
+				mcuRowW := mcuCols * mcuW
 				for mcuIdx := mStart; mcuIdx < mEnd; mcuIdx++ {
-					mx := (mcuIdx % mcuCols) * mcuW
-					my := (mcuIdx / mcuCols) * mcuH
 					if !decodeAndWriteMCU(&br, f, work, &prevDC, dst, stride, mx, my, outGray) {
 						failed.Store(true)
 						return
+					}
+					mx += mcuW
+					if mx == mcuRowW {
+						mx = 0
+						my += mcuH
 					}
 				}
 			}
@@ -2064,9 +2421,20 @@ func writeMCU420ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8
 	}
 }
 
-// writeMCU422ToRGBA8 将4:2:2的16x8 MCU按2x1色度共享查表高速直出不透明RGBA8
+// writeMCU422ToRGBA8 将4:2:2的16x8 MCU按2x1色度共享优先经AVX2/NEON行核或查表高速直出不透明RGBA8
 // 入参: dst 目标RGBA8缓冲, stride 行跨度, w/h 图像宽高, mx/my MCU坐标, yBlk 两个8x8亮度块, cbBlk/crBlk 8x8色度块
 func writeMCU422ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
+	maxY := min(8, h-my)
+	if mx+16 <= w && (simdHasAVX2 || simdHasNEON) {
+		var yRow [16]byte
+		for y := range maxY {
+			off := y * 8
+			binary.LittleEndian.PutUint64(yRow[0:], binary.LittleEndian.Uint64(yBlk[0][off:]))
+			binary.LittleEndian.PutUint64(yRow[8:], binary.LittleEndian.Uint64(yBlk[1][off:]))
+			simdYCbCr42xRowToRGBA(dst[(my+y)*stride+mx*4:], yRow[:], cbBlk[off:off+8], crBlk[off:off+8], 8)
+		}
+		return
+	}
 	crRTab := &ycbcrCrToR
 	cbGTab := &ycbcrCbToG
 	crGTab := &ycbcrCrToG
@@ -2097,7 +2465,6 @@ func writeMCU422ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8
 		}
 		return
 	}
-	maxY := min(8, h-my)
 	maxX := min(16, w-mx)
 	for y := range maxY {
 		dRow := dst[(my+y)*stride+mx*4:]
@@ -2110,9 +2477,29 @@ func writeMCU422ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8
 	}
 }
 
-// writeMCU440ToRGBA8 将4:4:0的8x16 MCU按1x2色度共享查表高速直出不透明RGBA8
+// writeMCU440ToRGBA8 将4:4:0的8x16 MCU按1x2色度共享优先经AVX2/NEON行核或查表高速直出不透明RGBA8
 // 入参: dst 目标RGBA8缓冲, stride 行跨度, w/h 图像宽高, mx/my MCU坐标, yBlk 两个8x8亮度块, cbBlk/crBlk 8x8色度块
 func writeMCU440ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8, cbBlk, crBlk *[64]uint8) {
+	maxY := min(16, h-my)
+	if mx+8 <= w && (simdHasAVX2 || simdHasNEON) {
+		y := 0
+		for ; y+2 <= maxY; y += 2 {
+			cy := y >> 1
+			bi := cy >> 2
+			rOff := (cy & 3) * 16
+			cbRow := cbBlk[cy*8 : cy*8+8]
+			crRow := crBlk[cy*8 : cy*8+8]
+			simdYCbCr444RowToRGBA(dst[(my+y)*stride+mx*4:], yBlk[bi][rOff:rOff+8], cbRow, crRow, 8)
+			simdYCbCr444RowToRGBA(dst[(my+y+1)*stride+mx*4:], yBlk[bi][rOff+8:rOff+16], cbRow, crRow, 8)
+		}
+		if y < maxY {
+			cy := y >> 1
+			bi := cy >> 2
+			rOff := (cy & 3) * 16
+			simdYCbCr444RowToRGBA(dst[(my+y)*stride+mx*4:], yBlk[bi][rOff:rOff+8], cbBlk[cy*8:cy*8+8], crBlk[cy*8:cy*8+8], 8)
+		}
+		return
+	}
 	crRTab := &ycbcrCrToR
 	cbGTab := &ycbcrCbToG
 	crGTab := &ycbcrCrToG
@@ -2142,7 +2529,6 @@ func writeMCU440ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8
 		}
 		return
 	}
-	maxY := min(16, h-my)
 	maxX := min(8, w-mx)
 	for y := range maxY {
 		bi := y >> 3
@@ -2157,9 +2543,17 @@ func writeMCU440ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk *[4][64]uint8
 	}
 }
 
-// writeMCU444ToRGBA8 将4:4:4的8x8 MCU按2像素批量打包高速直出不透明RGBA8
+// writeMCU444ToRGBA8 将4:4:4的8x8 MCU优先经AVX2/NEON行核或查表高速直出不透明RGBA8
 // 入参: dst 目标RGBA8缓冲, stride 行跨度, w/h 图像宽高, mx/my MCU坐标, yBlk/cbBlk/crBlk 8x8分量块
 func writeMCU444ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk, cbBlk, crBlk *[64]uint8) {
+	maxY := min(8, h-my)
+	if mx+8 <= w && (simdHasAVX2 || simdHasNEON) {
+		for y := range maxY {
+			off := y * 8
+			simdYCbCr444RowToRGBA(dst[(my+y)*stride+mx*4:], yBlk[off:off+8], cbBlk[off:off+8], crBlk[off:off+8], 8)
+		}
+		return
+	}
 	crRTab := &ycbcrCrToR
 	cbGTab := &ycbcrCbToG
 	crGTab := &ycbcrCrToG
@@ -2181,7 +2575,6 @@ func writeMCU444ToRGBA8(dst []byte, stride, w, h, mx, my int, yBlk, cbBlk, crBlk
 		}
 		return
 	}
-	maxY := min(8, h-my)
 	maxX := min(8, w-mx)
 	for y := range maxY {
 		off := y * 8
@@ -2304,6 +2697,50 @@ func writeYCCKMCUToCMYK(dst []byte, stride, w, h, mx, my, h0, v0 int, yBlk *[4][
 		simdJPEGMCU420YCCKToCMYK(dst[my*stride+mx*4:], stride, yBlk, cbBlk, crBlk, kBlk)
 		return
 	}
+	maxY := min(v0*8, h-my)
+	if simdHasAVX2 || simdHasNEON {
+		if h0 == 1 && v0 == 1 && mx+8 <= w {
+			for y := range maxY {
+				off := y * 8
+				dRow := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+8)*4]
+				simdYCbCr444RowToRGBA(dRow, yBlk[0][off:off+8], cbBlk[off:off+8], crBlk[off:off+8], 8)
+				kr := kBlk[0][off : off+8]
+				dRow[3], dRow[7], dRow[11], dRow[15] = ^kr[0], ^kr[1], ^kr[2], ^kr[3]
+				dRow[19], dRow[23], dRow[27], dRow[31] = ^kr[4], ^kr[5], ^kr[6], ^kr[7]
+			}
+			return
+		}
+		if h0 == 2 && v0 == 1 && mx+16 <= w {
+			var yRow [16]byte
+			for y := range maxY {
+				off := y * 8
+				binary.LittleEndian.PutUint64(yRow[0:], binary.LittleEndian.Uint64(yBlk[0][off:]))
+				binary.LittleEndian.PutUint64(yRow[8:], binary.LittleEndian.Uint64(yBlk[1][off:]))
+				dRow := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+16)*4]
+				simdYCbCr42xRowToRGBA(dRow, yRow[:], cbBlk[off:off+8], crBlk[off:off+8], 8)
+				kl := kBlk[0][off : off+8]
+				kr := kBlk[1][off : off+8]
+				dRow[3], dRow[7], dRow[11], dRow[15] = ^kl[0], ^kl[1], ^kl[2], ^kl[3]
+				dRow[19], dRow[23], dRow[27], dRow[31] = ^kl[4], ^kl[5], ^kl[6], ^kl[7]
+				dRow[35], dRow[39], dRow[43], dRow[47] = ^kr[0], ^kr[1], ^kr[2], ^kr[3]
+				dRow[51], dRow[55], dRow[59], dRow[63] = ^kr[4], ^kr[5], ^kr[6], ^kr[7]
+			}
+			return
+		}
+		if h0 == 1 && v0 == 2 && mx+8 <= w {
+			for y := range maxY {
+				bi := y >> 3
+				yOff := (y & 7) * 8
+				cOff := (y >> 1) * 8
+				dRow := dst[(my+y)*stride+mx*4 : (my+y)*stride+(mx+8)*4]
+				simdYCbCr444RowToRGBA(dRow, yBlk[bi][yOff:yOff+8], cbBlk[cOff:cOff+8], crBlk[cOff:cOff+8], 8)
+				kr := kBlk[bi][yOff : yOff+8]
+				dRow[3], dRow[7], dRow[11], dRow[15] = ^kr[0], ^kr[1], ^kr[2], ^kr[3]
+				dRow[19], dRow[23], dRow[27], dRow[31] = ^kr[4], ^kr[5], ^kr[6], ^kr[7]
+			}
+			return
+		}
+	}
 	crRTab := &ycbcrCrToR
 	cbGTab := &ycbcrCbToG
 	crGTab := &ycbcrCrToG
@@ -2323,7 +2760,6 @@ func writeYCCKMCUToCMYK(dst []byte, stride, w, h, mx, my, h0, v0 int, yBlk *[4][
 		}
 		return
 	}
-	maxY := min(v0*8, h-my)
 	maxX := min(h0*8, w-mx)
 	sxShift := uint(h0 - 1)
 	syShift := uint(v0 - 1)
