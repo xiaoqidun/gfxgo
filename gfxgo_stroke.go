@@ -55,6 +55,7 @@ var strokeScratchPool = sync.Pool{
 			right:    make([]Point, 0, 256),
 			dirs:     make([]Point, 0, 128),
 			norms:    make([]Point, 0, 128),
+			lens:     make([]float64, 0, 128),
 		}
 	},
 }
@@ -108,6 +109,7 @@ type strokeScratch struct {
 	right     []Point
 	dirs      []Point
 	norms     []Point
+	lens      []float64
 }
 
 // DashPath 按虚线序列与起始偏移将路径切分为离散实线段路径，奇数长度虚线自动重复一遍
@@ -266,6 +268,7 @@ func acquireStrokeScratch() *strokeScratch {
 	sc.right = sc.right[:0]
 	sc.dirs = sc.dirs[:0]
 	sc.norms = sc.norms[:0]
+	sc.lens = sc.lens[:0]
 	return sc
 }
 
@@ -301,6 +304,9 @@ func releaseStrokeScratch(sc *strokeScratch) {
 	}
 	if cap(sc.norms) > 1<<14 {
 		sc.norms = make([]Point, 0, 128)
+	}
+	if cap(sc.lens) > 1<<14 {
+		sc.lens = make([]float64, 0, 128)
 	}
 	strokeScratchPool.Put(sc)
 }
@@ -565,7 +571,25 @@ func compactPolylineInto(pts []Point, closed bool, dst []Point) []Point {
 	if len(pts) == 0 {
 		return dst[:0]
 	}
-	const epsSq = 1e-18
+	minX, maxX := pts[0].X, pts[0].X
+	minY, maxY := pts[0].Y, pts[0].Y
+	for _, p := range pts[1:] {
+		if p.X < minX {
+			minX = p.X
+		}
+		if p.X > maxX {
+			maxX = p.X
+		}
+		if p.Y < minY {
+			minY = p.Y
+		}
+		if p.Y > maxY {
+			maxY = p.Y
+		}
+	}
+	scale := max(max(math.Abs(minX), math.Abs(maxX)), max(math.Abs(minY), math.Abs(maxY)))
+	eps := max(scale*1e-12, max(maxX-minX, maxY-minY)*1e-11)
+	epsSq := eps * eps
 	out := dst[:0]
 	for _, p := range pts {
 		if len(out) == 0 {
@@ -578,10 +602,13 @@ func compactPolylineInto(pts []Point, closed bool, dst []Point) []Point {
 			out = append(out, p)
 		}
 	}
-	if closed && len(out) > 1 {
-		last, first := out[len(out)-1], out[0]
-		dx, dy := last.X-first.X, last.Y-first.Y
-		if dx*dx+dy*dy <= epsSq {
+	if closed {
+		for len(out) > 1 {
+			last, first := out[len(out)-1], out[0]
+			dx, dy := last.X-first.X, last.Y-first.Y
+			if dx*dx+dy*dy > epsSq {
+				break
+			}
 			out = out[:len(out)-1]
 		}
 	}
@@ -620,15 +647,22 @@ func strokeOpenPolyline(out *PathBuilder, pts []Point, halfW, miter float64, sta
 	right := sc.right[:0]
 	dirs := sc.dirs[:0]
 	norms := sc.norms[:0]
+	lens := sc.lens[:0]
 	for i := range n - 1 {
-		d := pts[i+1].Sub(pts[i]).Norm()
+		v := pts[i+1].Sub(pts[i])
+		segLen := v.Len()
+		d := Point{}
+		if segLen > 0 {
+			d = v.Scale(1 / segLen)
+		}
 		dirs = append(dirs, d)
 		norms = append(norms, Point{X: -d.Y, Y: d.X})
+		lens = append(lens, segLen)
 	}
 	left = append(left, pts[0].Add(norms[0].Scale(halfW)))
 	right = append(right, pts[0].Sub(norms[0].Scale(halfW)))
 	for i := 1; i < n-1; i++ {
-		appendStrokeJoin(&left, &right, pts[i], dirs[i-1], dirs[i], norms[i-1], norms[i], halfW, miter, join, tol)
+		appendStrokeJoin(&left, &right, pts[i], dirs[i-1], dirs[i], norms[i-1], norms[i], halfW, miter, lens[i-1], lens[i], join, tol)
 	}
 	lastNorm := norms[n-2]
 	left = append(left, pts[n-1].Add(lastNorm.Scale(halfW)))
@@ -643,7 +677,7 @@ func strokeOpenPolyline(out *PathBuilder, pts []Point, halfW, miter float64, sta
 	}
 	emitLineCap(out, pts[0], dirs[0].Scale(-1), right[0], left[0], halfW, startCap, tol)
 	out.Close()
-	sc.left, sc.right, sc.dirs, sc.norms = left, right, dirs, norms
+	sc.left, sc.right, sc.dirs, sc.norms, sc.lens = left, right, dirs, norms, lens
 }
 
 // strokeClosedPolyline 展开闭合折线子路径的外环与内环偏移边界
@@ -652,17 +686,24 @@ func strokeClosedPolyline(out *PathBuilder, pts []Point, halfW, miter float64, j
 	n := len(pts)
 	dirs := sc.dirs[:0]
 	norms := sc.norms[:0]
+	lens := sc.lens[:0]
 	for i := range n {
 		next := (i + 1) % n
-		d := pts[next].Sub(pts[i]).Norm()
+		v := pts[next].Sub(pts[i])
+		segLen := v.Len()
+		d := Point{}
+		if segLen > 0 {
+			d = v.Scale(1 / segLen)
+		}
 		dirs = append(dirs, d)
 		norms = append(norms, Point{X: -d.Y, Y: d.X})
+		lens = append(lens, segLen)
 	}
 	left := sc.left[:0]
 	right := sc.right[:0]
 	for i := range n {
 		prev := (i + n - 1) % n
-		appendStrokeJoin(&left, &right, pts[i], dirs[prev], dirs[i], norms[prev], norms[i], halfW, miter, join, tol)
+		appendStrokeJoin(&left, &right, pts[i], dirs[prev], dirs[i], norms[prev], norms[i], halfW, miter, lens[prev], lens[i], join, tol)
 	}
 	if len(left) >= 2 {
 		out.MoveTo(left[0])
@@ -678,12 +719,12 @@ func strokeClosedPolyline(out *PathBuilder, pts []Point, halfW, miter float64, j
 		}
 		out.Close()
 	}
-	sc.left, sc.right, sc.dirs, sc.norms = left, right, dirs, norms
+	sc.left, sc.right, sc.dirs, sc.norms, sc.lens = left, right, dirs, norms, lens
 }
 
 // appendStrokeJoin 在相邻两段折线拐点处分别生成外侧连接与内侧折点
-// 入参: left 左侧链指针, right 右侧链指针, pivot 拐点, d0 入段单位方向, d1 出段单位方向, n0 入段法线, n1 出段法线, halfW 半线宽, miter 斜接上限, join 连接样式, tol 容差
-func appendStrokeJoin(left, right *[]Point, pivot, d0, d1, n0, n1 Point, halfW, miter float64, join LineJoin, tol float64) {
+// 入参: left 左侧链指针, right 右侧链指针, pivot 拐点, d0 入段单位方向, d1 出段单位方向, n0 入段法线, n1 出段法线, halfW 半线宽, miter 斜接上限, len0 入段长, len1 出段长, join 连接样式, tol 容差
+func appendStrokeJoin(left, right *[]Point, pivot, d0, d1, n0, n1 Point, halfW, miter, len0, len1 float64, join LineJoin, tol float64) {
 	cross := d0.Cross(d1)
 	l0, l1 := pivot.Add(n0.Scale(halfW)), pivot.Add(n1.Scale(halfW))
 	r0, r1 := pivot.Sub(n0.Scale(halfW)), pivot.Sub(n1.Scale(halfW))
@@ -712,11 +753,26 @@ func appendStrokeJoin(left, right *[]Point, pivot, d0, d1, n0, n1 Point, halfW, 
 	}
 	if cross < 0 {
 		appendOuterJoin(left, pivot, d0, d1, n0, n1, l0, l1, halfW, miter, join, false, tol)
-		*right = append(*right, r0, pivot, r1)
+		appendInnerJoin(right, pivot, d0, d1, r0, r1, halfW, len0, len1)
 		return
 	}
-	*left = append(*left, l0, pivot, l1)
+	appendInnerJoin(left, pivot, d0, d1, l0, l1, halfW, len0, len1)
 	appendOuterJoin(right, pivot, d0, d1, n0.Scale(-1), n1.Scale(-1), r0, r1, halfW, miter, join, true, tol)
+}
+
+// appendInnerJoin 在安全段长范围内输出精确内斜接交点以消除曲线内侧自相交，超限时回退折返拐点防露白
+// 入参: dst 目标链指针, pivot 拐点, d0 入方向, d1 出方向, p0 入偏移点, p1 出偏移点, halfW 半线宽, len0 入段长, len1 出段长
+func appendInnerJoin(dst *[]Point, pivot, d0, d1, p0, p1 Point, halfW, len0, len1 float64) {
+	dot := d0.Dot(d1)
+	absCross := math.Abs(d0.Cross(d1))
+	if dot > -0.999 && absCross > 1e-12 {
+		back := halfW * (1 - dot) / absCross
+		if back > 0 && back <= 0.49*min(len0, len1) {
+			*dst = append(*dst, p0.Sub(d0.Scale(back)).Lerp(p1.Add(d1.Scale(back)), 0.5))
+			return
+		}
+	}
+	*dst = append(*dst, p0, pivot, p1)
 }
 
 // appendOuterJoin 生成拐角外侧的Miter/MiterClip/Round/Bevel/Arcs顶点序列
@@ -736,7 +792,7 @@ func appendOuterJoin(dst *[]Point, pivot, d0, d1, n0, n1, p0, p1 Point, halfW, m
 			inter := p0.Add(d0.Scale(t))
 			dist := inter.Dist(pivot)
 			limit := miter * halfW
-			if dist <= limit+1e-9 {
+			if dist <= limit*(1+1e-9) {
 				*dst = append(*dst, inter, p1)
 				return
 			}
