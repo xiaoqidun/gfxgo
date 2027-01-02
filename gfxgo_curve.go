@@ -16,6 +16,12 @@ package gfxgo
 
 import "math"
 
+// bezierFwdDiffMaxSteps 定义贝塞尔曲线前向差分快路径的误差等价步数阈值，超出后无缝回退精确自适应细分
+const (
+	bezierFwdDiffMaxSteps = 256
+	curveMaxSubdivDepth   = 48
+)
+
 // EvalQuad 计算二次贝塞尔曲线在参数t处的坐标
 // 入参: p0 起点, p1 控制点, p2 终点, t 参数[0,1]
 // 返回: Point 曲线点
@@ -109,7 +115,7 @@ func ConicBounds(p0, p1, p2 Point, w float64) Rect {
 	return r
 }
 
-// FlattenQuad 使用二阶差分弦高估算、零Sqrt精确阈值分段与分段重锚定前向差分零分配将二次贝塞尔细分为折线点流
+// FlattenQuad 在误差等价步数内走前向差分快路、超范围无缝回退自适应精确细分将二次贝塞尔细分为折线点流
 // 入参: p0 起点, p1 控制点, p2 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
 func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	if tol <= 0 {
@@ -120,6 +126,10 @@ func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	n := quadFlatSteps(ax*ax+ay*ay, tol)
 	if n <= 1 {
 		emit(p2)
+		return
+	}
+	if n > bezierFwdDiffMaxSteps {
+		subdivideQuadExact(p0, p1, p2, tol*tol*16, 0, emit)
 		return
 	}
 	dt := 1.0 / float64(n)
@@ -150,7 +160,7 @@ func FlattenQuad(p0, p1, p2 Point, tol float64, emit func(Point)) {
 	emit(p2)
 }
 
-// FlattenCubic 使用Wang估算公式、零Sqrt精确阈值分段与分段重锚定前向差分零分配将三次贝塞尔细分为折线点流
+// FlattenCubic 在误差等价步数内走前向差分快路、超范围无缝回退自适应精确细分将三次贝塞尔细分为折线点流
 // 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, tol 弦高容差, emit 顶点输出回调（不含起点）
 func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 	if tol <= 0 {
@@ -163,6 +173,11 @@ func FlattenCubic(p0, p1, p2, p3 Point, tol float64, emit func(Point)) {
 	n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 	if n <= 1 {
 		emit(p3)
+		return
+	}
+	if n > bezierFwdDiffMaxSteps {
+		thresh := tol * (4.0 / 3.0)
+		subdivideCubicExact(p0, p1, p2, p3, thresh*thresh, 0, emit)
 		return
 	}
 	dt := 1.0 / float64(n)
@@ -339,19 +354,19 @@ func quadFlatSteps(dSq, tol float64) int {
 		}
 		return 8
 	}
-	n := int(math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		return 2048
-	}
-	if n < 1 {
+	v := math.Ceil(math.Sqrt(0.25 * math.Sqrt(dSq) / tol))
+	if !(v >= 1) {
 		return 1
 	}
-	return n
+	if v >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	return int(v)
 }
 
-// cubicFlatSteps 以零Sqrt四次方精确阈值二分计算三次贝塞尔细分步数（与Ceil(Sqrt(0.75*Sqrt(dSq)/tol))恒等）
+// cubicFlatSteps 以零Sqrt四次方精确阈值二分计算三次贝塞尔细分步数（无人工硬步数上限）
 // 入参: dSq 最大二阶差分向量模平方, tol 弦高容差
-// 返回: int 细分步数[1..2048]
+// 返回: int 精确细分步数
 func cubicFlatSteps(dSq, tol float64) int {
 	thresh := tol * (4.0 / 3.0)
 	base := thresh * thresh
@@ -379,17 +394,62 @@ func cubicFlatSteps(dSq, tol float64) int {
 		}
 		return 8
 	}
-	n := int(math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol)))
-	if n > 2048 {
-		return 2048
-	}
-	if n < 1 {
+	v := math.Ceil(math.Sqrt(0.75 * math.Sqrt(dSq) / tol))
+	if !(v >= 1) {
 		return 1
 	}
-	return n
+	if v >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	return int(v)
 }
 
-// appendFlatQuad 无闭包将二次贝塞尔前向差分细分顶点追加至目标切片
+// subdivideQuadExact 对超过前向差分步数阈值的二次贝塞尔执行de Casteljau自适应精确细分直至满足容差或浮点不可再分
+// 入参: p0 起点, p1 控制点, p2 终点, dSqThresh (4*tol)^2容差阈值, depth 递归深度, emit 顶点回调
+func subdivideQuadExact(p0, p1, p2 Point, dSqThresh float64, depth int, emit func(Point)) {
+	ax := p0.X - 2*p1.X + p2.X
+	ay := p0.Y - 2*p1.Y + p2.Y
+	if ax*ax+ay*ay <= dSqThresh || depth >= curveMaxSubdivDepth {
+		emit(p2)
+		return
+	}
+	q0 := Point{X: 0.5 * (p0.X + p1.X), Y: 0.5 * (p0.Y + p1.Y)}
+	q1 := Point{X: 0.5 * (p1.X + p2.X), Y: 0.5 * (p1.Y + p2.Y)}
+	mid := Point{X: 0.5 * (q0.X + q1.X), Y: 0.5 * (q0.Y + q1.Y)}
+	if !mid.Finite() || mid == p0 || mid == p2 {
+		emit(p2)
+		return
+	}
+	subdivideQuadExact(p0, q0, mid, dSqThresh, depth+1, emit)
+	subdivideQuadExact(mid, q1, p2, dSqThresh, depth+1, emit)
+}
+
+// subdivideCubicExact 对超过前向差分步数阈值的三次贝塞尔执行de Casteljau自适应精确细分直至满足容差或浮点不可再分
+// 入参: p0 起点, p1 控制点1, p2 控制点2, p3 终点, dSqThresh (4/3*tol)^2容差阈值, depth 递归深度, emit 顶点回调
+func subdivideCubicExact(p0, p1, p2, p3 Point, dSqThresh float64, depth int, emit func(Point)) {
+	d1x := p0.X - 2*p1.X + p2.X
+	d1y := p0.Y - 2*p1.Y + p2.Y
+	d2x := p1.X - 2*p2.X + p3.X
+	d2y := p1.Y - 2*p2.Y + p3.Y
+	if max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y) <= dSqThresh || depth >= curveMaxSubdivDepth {
+		emit(p3)
+		return
+	}
+	p01 := Point{X: 0.5 * (p0.X + p1.X), Y: 0.5 * (p0.Y + p1.Y)}
+	p12 := Point{X: 0.5 * (p1.X + p2.X), Y: 0.5 * (p1.Y + p2.Y)}
+	p23 := Point{X: 0.5 * (p2.X + p3.X), Y: 0.5 * (p2.Y + p3.Y)}
+	p012 := Point{X: 0.5 * (p01.X + p12.X), Y: 0.5 * (p01.Y + p12.Y)}
+	p123 := Point{X: 0.5 * (p12.X + p23.X), Y: 0.5 * (p12.Y + p23.Y)}
+	mid := Point{X: 0.5 * (p012.X + p123.X), Y: 0.5 * (p012.Y + p123.Y)}
+	if !mid.Finite() || mid == p0 || mid == p3 {
+		emit(p3)
+		return
+	}
+	subdivideCubicExact(p0, p01, p012, mid, dSqThresh, depth+1, emit)
+	subdivideCubicExact(mid, p123, p23, p3, dSqThresh, depth+1, emit)
+}
+
+// appendFlatQuad 无闭包将二次贝塞尔前向差分或精确细分顶点追加至目标切片
 // 入参: out 目标顶点切片, p0 起点, p1 控制点, p2 终点, tol 弦高容差
 // 返回: []Point 追加后的顶点切片
 func appendFlatQuad(out []Point, p0, p1, p2 Point, tol float64) []Point {
@@ -398,6 +458,12 @@ func appendFlatQuad(out []Point, p0, p1, p2 Point, tol float64) []Point {
 	n := quadFlatSteps(ax*ax+ay*ay, tol)
 	if n <= 1 {
 		return append(out, p2)
+	}
+	if n > bezierFwdDiffMaxSteps {
+		subdivideQuadExact(p0, p1, p2, tol*tol*16, 0, func(pt Point) {
+			out = append(out, pt)
+		})
+		return out
 	}
 	dt := 1.0 / float64(n)
 	dt2 := dt * dt
@@ -438,6 +504,13 @@ func appendFlatCubic(out []Point, p0, p1, p2, p3 Point, tol float64) []Point {
 	n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 	if n <= 1 {
 		return append(out, p3)
+	}
+	if n > bezierFwdDiffMaxSteps {
+		thresh := tol * (4.0 / 3.0)
+		subdivideCubicExact(p0, p1, p2, p3, thresh*thresh, 0, func(pt Point) {
+			out = append(out, pt)
+		})
+		return out
 	}
 	dt := 1.0 / float64(n)
 	dt2 := dt * dt
@@ -486,7 +559,7 @@ func flattenConicRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Poin
 	dx := mid.X - 0.5*(p0.X+p2.X)
 	dy := mid.Y - 0.5*(p0.Y+p2.Y)
 	d2 := dx*dx + dy*dy
-	if depth >= 10 || d2 <= tol*tol {
+	if !mid.Finite() || mid == p0 || mid == p2 || d2 <= tol*tol || depth >= curveMaxSubdivDepth {
 		emit(p2)
 		return
 	}
@@ -538,7 +611,13 @@ func conicToCubicsRec(p0, p1, p2 Point, w, tol float64, depth int, emit func(Poi
 	c1 := p0.Lerp(p1, k)
 	c2 := p2.Lerp(p1, k)
 	mid := EvalConic(p0, p1, p2, w, 0.5)
-	if depth >= 6 || mid.Dist(EvalCubic(p0, c1, c2, p2, 0.5)) <= tol {
+	if !mid.Finite() || mid == p0 || mid == p2 || depth >= curveMaxSubdivDepth {
+		emit(c1, c2, p2)
+		return
+	}
+	err25 := EvalConic(p0, p1, p2, w, 0.25).Dist(EvalCubic(p0, c1, c2, p2, 0.25))
+	err75 := EvalConic(p0, p1, p2, w, 0.75).Dist(EvalCubic(p0, c1, c2, p2, 0.75))
+	if max(err25, err75) <= tol {
 		emit(c1, c2, p2)
 		return
 	}

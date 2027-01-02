@@ -32,41 +32,41 @@ const (
 	JPEGColorTransformAuto JPEGColorTransform = iota
 	JPEGColorTransformNone
 	JPEGColorTransformYCbCr
-	jpegModeGray    = 0
-	jpegModeYCbCr   = 1
-	jpegModeRGB     = 2
-	jpegModeCMYK    = 3
-	jpegModeYCCK    = 4
-	jpegMarkerSOI   = 0xD8
-	jpegMarkerEOI   = 0xD9
-	jpegMarkerSOF0  = 0xC0
-	jpegMarkerSOF1  = 0xC1
-	jpegMarkerSOF2  = 0xC2
-	jpegMarkerDHT   = 0xC4
-	jpegMarkerDQT   = 0xDB
-	jpegMarkerDRI   = 0xDD
-	jpegMarkerSOS   = 0xDA
-	jpegMarkerRST0  = 0xD0
-	jpegMarkerRST7  = 0xD7
-	jpegMarkerAPP0  = 0xE0
-	jpegMarkerAPP14 = 0xEE
-	jpegMarkerCOM   = 0xFE
-	jpegMarkerTEM   = 0x01
+	jpegModeGray         = 0
+	jpegModeYCbCr        = 1
+	jpegModeRGB          = 2
+	jpegModeCMYK         = 3
+	jpegModeYCCK         = 4
+	jpegMarkerSOI        = 0xD8
+	jpegMarkerEOI        = 0xD9
+	jpegMarkerSOF0       = 0xC0
+	jpegMarkerSOF1       = 0xC1
+	jpegMarkerSOF2       = 0xC2
+	jpegMarkerDHT        = 0xC4
+	jpegMarkerDQT        = 0xDB
+	jpegMarkerDRI        = 0xDD
+	jpegMarkerSOS        = 0xDA
+	jpegMarkerRST0       = 0xD0
+	jpegMarkerRST7       = 0xD7
+	jpegMarkerAPP0       = 0xE0
+	jpegMarkerAPP14      = 0xEE
+	jpegMarkerCOM        = 0xFE
+	jpegMarkerTEM        = 0x01
 	jpegDecLutBits       = 10
 	jpegDecLutSize       = 1 << jpegDecLutBits
 	jpegDecPipeBatchMCUs = 128
 	idctFix0298          = 9786
-	idctFix0390     = 12785
-	idctFix0541     = 17734
-	idctFix0765     = 25080
-	idctFix0899     = 29490
-	idctFix1175     = 38531
-	idctFix1501     = 49195
-	idctFix1847     = 60547
-	idctFix1961     = 64277
-	idctFix2053     = 67277
-	idctFix2562     = 83982
-	idctFix3072     = 100687
+	idctFix0390          = 12785
+	idctFix0541          = 17734
+	idctFix0765          = 25080
+	idctFix0899          = 29490
+	idctFix1175          = 38531
+	idctFix1501          = 49195
+	idctFix1847          = 60547
+	idctFix1961          = 64277
+	idctFix2053          = 67277
+	idctFix2562          = 83982
+	idctFix3072          = 100687
 )
 
 // jpegDecWorkPool与jpegDecFramePool复用MCU解块缓冲与帧级解码表以消除解码临时堆分配
@@ -1659,7 +1659,7 @@ func decodeJPEGBaselinePixels(ctx context.Context, data []byte, f *jpegDecFrame,
 	mcuRows := (f.height + mcuH - 1) / mcuH
 	totalMCUs := mcuCols * mcuRows
 	if workers <= 0 {
-		workers = min(8, runtime.GOMAXPROCS(0))
+		workers = runtime.GOMAXPROCS(0)
 	}
 	if f.ri > 0 && workers > 1 && totalMCUs >= f.ri*2 && totalMCUs >= 256 {
 		numIntervals := (totalMCUs + f.ri - 1) / f.ri
@@ -1742,7 +1742,7 @@ func decodeJPEGBaselinePipeline(ctx context.Context, data []byte, f *jpegDecFram
 	}
 	numBatches := (totalMCUs + jpegDecPipeBatchMCUs - 1) / jpegDecPipeBatchMCUs
 	idctWorkers := min(max(1, workers-1), numBatches)
-	numSlots := min(max(idctWorkers*2, 4), min(8, numBatches))
+	numSlots := min(max(idctWorkers*2, 4), numBatches)
 	maxCoeffs := jpegDecPipeBatchMCUs * blocksPerMCU
 	slots := make([]*jpegDecPipeSlot, numSlots)
 	freeCh := make(chan *jpegDecPipeSlot, numSlots)

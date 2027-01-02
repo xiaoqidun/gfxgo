@@ -1569,7 +1569,7 @@ func parsePNGICCColorSpace(icc []byte, isGray bool) (ColorSpace, bool) {
 		return ColorSpace{}, false
 	}
 	rawTagCount := binary.BigEndian.Uint32(icc[128:132])
-	if rawTagCount == 0 || rawTagCount > 256 || uint64(rawTagCount) > uint64(len(icc)-132)/12 {
+	if rawTagCount == 0 || uint64(rawTagCount) > uint64(len(icc)-132)/12 {
 		return ColorSpace{}, false
 	}
 	tagCount := int(rawTagCount)

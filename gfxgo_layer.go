@@ -154,15 +154,15 @@ func compileSoftMaskLUT(maskSpec *SoftMask) *[256]uint8 {
 }
 
 // renderSoftMask 将SoftMask配置的矢量Scene或位图Surface按图层矩阵与Bounds渲染至目标区域（位图蒙版走轴对齐/仿射扫描线特化）
-// 入参: b 预算跟踪器, ws 瓦片工作空间, mask 软蒙版配置, mat 图层矩阵, maskRect 目标设备像素矩形
-// 返回: *Surface 与maskRect同尺寸的蒙版表面, *tileRGBABuf 若来自复用池则返回缓冲指针, int64 记账内存字节数, error 预算或渲染错误
-func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, maskRect image.Rectangle) (*Surface, *tileRGBABuf, int64, error) {
+// 入参: ctx 取消Context, ws 瓦片工作空间, mask 软蒙版配置, mat 图层矩阵, maskRect 目标设备像素矩形
+// 返回: *Surface 与maskRect同尺寸的蒙版表面, *tileRGBABuf 若来自复用池则返回缓冲指针, error 渲染错误
+func renderSoftMask(ctx context.Context, ws *tileWorkspace, mask *SoftMask, mat Matrix, maskRect image.Rectangle) (*Surface, *tileRGBABuf, error) {
 	if mask == nil || (mask.Scene == nil && mask.Surface == nil) || maskRect.Empty() {
-		return nil, nil, 0, nil
+		return nil, nil, nil
 	}
-	surf, ownBuf, memBytes, err := allocTileOffscreen(b, ws, maskRect, PixelRGBA8Premul, SRGB())
+	surf, ownBuf, err := allocTileOffscreen(ws, maskRect, PixelRGBA8Premul, SRGB())
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, err
 	}
 	totalMat := mat.Mul(normalizeMatrix(mask.Matrix))
 	if mask.Scene != nil {
@@ -171,18 +171,17 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 			if rect, ok := pathAxisAlignedPixelRect(rectPath(mask.Bounds), totalMat); ok {
 				clipped := rect.Intersect(maskRect)
 				if clipped.Empty() {
-					return surf, ownBuf, memBytes, nil
+					return surf, ownBuf, nil
 				}
 				localClip := clipped.Sub(maskRect.Min)
 				if mask.Backdrop.A > 0 {
 					clearSurfaceRegion(surf, localClip, mask.Backdrop)
 				}
-				if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, Region: &localClip, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+				if err := Render(ctx, mask.Scene, surf, RenderOptions{Transform: m, Region: &localClip, ColorSpace: SRGB(), Workers: 1}); err != nil {
 					releaseTileOffscreen(ws, surf, ownBuf)
-					b.releaseMemory(memBytes)
-					return nil, nil, 0, err
+					return nil, nil, err
 				}
-				return surf, ownBuf, memBytes, nil
+				return surf, ownBuf, nil
 			}
 			rec := acquireRecorder()
 			rec.PushClip(rectPath(mask.Bounds), FillNonZero)
@@ -193,22 +192,20 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 			rec.PopClip()
 			subScene := rec.Finish()
 			releaseRecorder(rec)
-			if err := Render(b.ctx, subScene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+			if err := Render(ctx, subScene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1}); err != nil {
 				releaseTileOffscreen(ws, surf, ownBuf)
-				b.releaseMemory(memBytes)
-				return nil, nil, 0, err
+				return nil, nil, err
 			}
-			return surf, ownBuf, memBytes, nil
+			return surf, ownBuf, nil
 		}
 		if mask.Backdrop.A > 0 {
 			surf.Clear(mask.Backdrop)
 		}
-		if err := Render(b.ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+		if err := Render(ctx, mask.Scene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1}); err != nil {
 			releaseTileOffscreen(ws, surf, ownBuf)
-			b.releaseMemory(memBytes)
-			return nil, nil, 0, err
+			return nil, nil, err
 		}
-		return surf, ownBuf, memBytes, nil
+		return surf, ownBuf, nil
 	}
 	if mask.Backdrop.A > 0 {
 		if mask.Bounds.Empty() {
@@ -224,16 +221,15 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 			rec.Fill(rectPath(mask.Bounds), FillNonZero, Solid(mask.Backdrop))
 			subScene := rec.Finish()
 			releaseRecorder(rec)
-			if err := Render(b.ctx, subScene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1, Limits: b.limits}); err != nil {
+			if err := Render(ctx, subScene, surf, RenderOptions{Transform: m, ColorSpace: SRGB(), Workers: 1}); err != nil {
 				releaseTileOffscreen(ws, surf, ownBuf)
-				b.releaseMemory(memBytes)
-				return nil, nil, 0, err
+				return nil, nil, err
 			}
 		}
 	}
 	src := mask.Surface
 	if !src.valid() {
-		return surf, ownBuf, memBytes, nil
+		return surf, ownBuf, nil
 	}
 	bounds := mask.Bounds
 	if bounds.Empty() {
@@ -241,7 +237,7 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 	}
 	inv, ok := totalMat.Invert()
 	if !ok {
-		return surf, ownBuf, memBytes, nil
+		return surf, ownBuf, nil
 	}
 	if inv.IsAffine() {
 		axis0 := math.Abs(inv[1]) <= 1e-12 && math.Abs(inv[3]) <= 1e-12
@@ -255,13 +251,13 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 				filter:    FilterBilinear,
 				opacity:   1,
 			}
-			imgData.imgPlan = compileAxisAlignedImagePlan(b, &imgData, true, maskRect, maskRect)
+			imgData.imgPlan = compileAxisAlignedImagePlan(ctx, &imgData, true, maskRect, maskRect)
 			if imgData.imgPlan != nil {
 				ok := drawAxisAlignedImage(&imgData, BlendNormal, surf, maskRect.Min, maskRect, maskRect, nil, nil)
 				imgData.imgPlan.release()
 				imgData.imgPlan = nil
 				if ok {
-					return surf, ownBuf, memBytes, nil
+					return surf, ownBuf, nil
 				}
 			}
 		}
@@ -320,7 +316,7 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 					}
 				}
 			}
-			return surf, ownBuf, memBytes, nil
+			return surf, ownBuf, nil
 		}
 		if (src.Format == PixelAlpha8 || src.Format == PixelGray8) && src.Width > 1 && src.Height > 1 {
 			wMax, hMax := src.Width-1, src.Height-1
@@ -366,7 +362,7 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 					}
 				}
 			}
-			return surf, ownBuf, memBytes, nil
+			return surf, ownBuf, nil
 		}
 		for y := maskRect.Min.Y; y < maskRect.Max.Y; y++ {
 			dy := y - maskRect.Min.Y
@@ -387,7 +383,7 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 				writeBlendedPremulPixelInSpace(surf, x-maskRect.Min.X, dy, pm, src.Space, 255, BlendNormal)
 			}
 		}
-		return surf, ownBuf, memBytes, nil
+		return surf, ownBuf, nil
 	}
 	sxToPix := float64(src.Width) / bounds.Width()
 	syToPix := float64(src.Height) / bounds.Height()
@@ -407,13 +403,13 @@ func renderSoftMask(b *budget, ws *tileWorkspace, mask *SoftMask, mat Matrix, ma
 			writeBlendedPremulPixelInSpace(surf, x-maskRect.Min.X, dy, pm, src.Space, 255, BlendNormal)
 		}
 	}
-	return surf, ownBuf, memBytes, nil
+	return surf, ownBuf, nil
 }
 
 // applyBackdropFilter 截取父表面背景区域执行背景滤镜并按图层裁剪与蒙版写回父表面
-// 入参: b 预算跟踪器, filter 背景滤镜, dst 父表面, dstOrigin 父表面原点, offRect 背景区域, tileRect 瓦片矩形, clipRect 裁剪区域, softMask 可选软蒙版表面, maskOrigin 软蒙版原点, maskSpec 可选软蒙版参数, maskLUT 可选传递查找表, clipMask 可选裁剪掩码
-// 返回: error 内存限额或滤镜错误
-func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image.Point, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) error {
+// 入参: ctx 取消Context, filter 背景滤镜, dst 父表面, dstOrigin 父表面原点, offRect 背景区域, tileRect 瓦片矩形, clipRect 裁剪区域, softMask 可选软蒙版表面, maskOrigin 软蒙版原点, maskSpec 可选软蒙版参数, maskLUT 可选传递查找表, clipMask 可选裁剪掩码
+// 返回: error 溢出或滤镜错误
+func applyBackdropFilter(ctx context.Context, filter Filter, dst *Surface, dstOrigin image.Point, offRect, tileRect, clipRect image.Rectangle, softMask *Surface, maskOrigin image.Point, maskSpec *SoftMask, maskLUT *[256]uint8, clipMask []byte) error {
 	if dst == nil || !dst.valid() || offRect.Empty() || clipRect.Empty() {
 		return nil
 	}
@@ -424,14 +420,9 @@ func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image
 		return nil
 	}
 	w, h := offRect.Dx(), offRect.Dy()
-	memBytes, ok := checkedSurfaceMemBytes(w, h, dst.Format)
-	if !ok {
-		return ErrLimit
+	if _, ok := checkedSurfaceMemBytes(w, h, dst.Format); !ok {
+		return ErrInvalid
 	}
-	if err := b.addMemory(memBytes); err != nil {
-		return err
-	}
-	defer b.releaseMemory(memBytes)
 	backdrop, err := AcquireSurface(w, h, dst.Format, dst.Space)
 	if err != nil {
 		return err
@@ -440,12 +431,12 @@ func applyBackdropFilter(b *budget, filter Filter, dst *Surface, dstOrigin image
 	copySurfaceRegion(backdrop, dst, offRect, dstOrigin)
 	var filtered *Surface
 	if pf, ok := filter.(pooledFilter); ok {
-		filtered, err = pf.applyPooled(b.ctx, backdrop)
+		filtered, err = pf.applyPooled(ctx, backdrop)
 		if err == nil && filtered != nil {
 			defer filtered.Release()
 		}
 	} else {
-		filtered, err = filter.Apply(b.ctx, backdrop)
+		filtered, err = filter.Apply(ctx, backdrop)
 	}
 	if err != nil || filtered == nil {
 		return err

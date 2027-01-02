@@ -35,16 +35,16 @@ const (
 	PixelGray8
 	PixelGray16
 	PixelGray1
-	surfacePoolMaxItemBytes    = 16 << 20
 	surfacePoolMaxHotItemBytes = 2 << 20
-	surfacePoolSmallTiers      = 14
+	surfacePoolHotTiers        = 8
+	surfacePoolTiers           = 15
 	surfaceMaxAllocBytes       = (uint64(1) << (31 + (^uint(0)>>63)*16)) - 1
 )
 
 // surfacePoolMaxTotalBytes、surfacePoolSizes、surfacePoolTierCaps、ycbcr查找表、packed1BitLUT与globalSurfacePool保存低水位常驻热池上限、分档容量、单桶上限、色域表、1-bit展开表与全局有界缓冲池
 var (
 	surfacePoolMaxTotalBytes = surfacePoolDefaultMaxBytes()
-	surfacePoolSizes         = [surfacePoolSmallTiers]int{
+	surfacePoolSizes         = [surfacePoolTiers]int{
 		16 << 10,
 		32 << 10,
 		64 << 10,
@@ -57,14 +57,13 @@ var (
 		4 << 20,
 		6 << 20,
 		8 << 20,
+		10 << 20,
 		12 << 20,
 		16 << 20,
 	}
-	surfacePoolTierCaps = [surfacePoolSmallTiers]int{
+	surfacePoolTierCaps = [surfacePoolHotTiers]int{
 		4, 4, 4, 4,
 		4, 4, 3, 3,
-		0, 0, 0, 0,
-		0, 0,
 	}
 	ycbcrCrToR        [256]int32
 	ycbcrCbToG        [256]int32
@@ -111,10 +110,10 @@ type surfacePoolBucket struct {
 	entries []*pooledBuf
 }
 
-// surfaceBufPool 对2MiB及以下常规条带维持低水位常驻强引用热池(总上限<=8MiB)，超出常驻热槽或大于2MiB的常规缓冲(<=16MiB)全部溢流至sync.Pool随GC自动回收
+// surfaceBufPool 对2MiB及以下常规条带维持低水位常驻强引用热池(总上限<=8MiB)与溢流复用，2MiB..16MiB大表面仅经overflow sync.Pool批次内复用并由GC自动回收，大于16MiB按精确字节分配直交GC
 type surfaceBufPool struct {
-	buckets    [surfacePoolSmallTiers]surfacePoolBucket
-	overflow   [surfacePoolSmallTiers]sync.Pool
+	buckets    [surfacePoolHotTiers]surfacePoolBucket
+	overflow   [surfacePoolTiers]sync.Pool
 	totalBytes atomic.Int64
 }
 
@@ -1569,7 +1568,7 @@ func (s *Surface) valid() bool {
 	return int64(len(s.Data)) >= need
 }
 
-// get 从低水位常驻热池、向上相近档或溢流sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
+// get 从低水位常驻热池、向上相近热档或overflow sync.Pool零装箱借出满足所需字节数的底层缓冲切片、句柄与单调奇数代际
 // 入参: size 所需字节数
 // 返回: []byte 像素切片, *pooledBuf 池归还句柄, uint64 借出代际
 func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
@@ -1578,36 +1577,40 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 		return make([]byte, size), nil, 0
 	}
 	var pb *pooledBuf
-	if surfacePoolTierCaps[tier] > 0 {
-		b := &p.buckets[tier]
-		b.mu.Lock()
-		if n := len(b.entries); n > 0 {
-			pb = b.entries[n-1]
-			b.entries[n-1] = nil
-			b.entries = b.entries[:n-1]
-		}
-		b.mu.Unlock()
-	}
-	if pb != nil {
-		p.totalBytes.Add(-int64(cap(pb.buf)))
-	} else if v := p.overflow[tier].Get(); v != nil {
-		pb = v.(*pooledBuf)
-	} else if next := tier + 1; next < surfacePoolSmallTiers && surfacePoolSizes[next] <= allocCap*2 {
-		if surfacePoolTierCaps[next] > 0 {
-			nb := &p.buckets[next]
-			nb.mu.Lock()
-			if n := len(nb.entries); n > 0 {
-				pb = nb.entries[n-1]
-				nb.entries[n-1] = nil
-				nb.entries = nb.entries[:n-1]
+	if tier < surfacePoolHotTiers {
+		if surfacePoolTierCaps[tier] > 0 {
+			b := &p.buckets[tier]
+			b.mu.Lock()
+			if n := len(b.entries); n > 0 {
+				pb = b.entries[n-1]
+				b.entries[n-1] = nil
+				b.entries = b.entries[:n-1]
 			}
-			nb.mu.Unlock()
+			b.mu.Unlock()
 		}
 		if pb != nil {
 			p.totalBytes.Add(-int64(cap(pb.buf)))
-		} else if v := p.overflow[next].Get(); v != nil {
+		} else if v := p.overflow[tier].Get(); v != nil {
 			pb = v.(*pooledBuf)
+		} else if next := tier + 1; next < surfacePoolHotTiers && surfacePoolSizes[next] <= allocCap*2 {
+			if surfacePoolTierCaps[next] > 0 {
+				nb := &p.buckets[next]
+				nb.mu.Lock()
+				if n := len(nb.entries); n > 0 {
+					pb = nb.entries[n-1]
+					nb.entries[n-1] = nil
+					nb.entries = nb.entries[:n-1]
+				}
+				nb.mu.Unlock()
+			}
+			if pb != nil {
+				p.totalBytes.Add(-int64(cap(pb.buf)))
+			} else if v := p.overflow[next].Get(); v != nil {
+				pb = v.(*pooledBuf)
+			}
 		}
+	} else if v := p.overflow[tier].Get(); v != nil {
+		pb = v.(*pooledBuf)
 	}
 	if pb == nil {
 		pb = &pooledBuf{buf: make([]byte, allocCap), tier: int8(tier)}
@@ -1615,23 +1618,26 @@ func (p *surfaceBufPool) get(size int) ([]byte, *pooledBuf, uint64) {
 	return pb.buf[:size], pb, pb.gen.Add(1)
 }
 
-// put 凭借出代际CAS原子幂等归还分档缓冲切片，2MiB及以下受低水位常驻热池管理，大缓冲与满载溢流全部交由sync.Pool随GC自动回收
+// put 凭借出代际CAS原子幂等归还分档缓冲切片：<=2MiB优先入常驻热池并在满载时溢流sync.Pool，2MiB..16MiB仅归还overflow sync.Pool随GC自动回收
 // 入参: pb 池归还句柄, expected 借出时的奇数代际
 func (p *surfaceBufPool) put(pb *pooledBuf, expected uint64) {
 	if pb == nil || expected == 0 || expected&1 == 0 || !pb.gen.CompareAndSwap(expected, expected+1) {
 		return
 	}
 	tier := int(pb.tier)
-	if len(pb.buf) == 0 || tier < 0 || tier >= len(surfacePoolTierCaps) {
+	if len(pb.buf) == 0 || tier < 0 || tier >= surfacePoolTiers {
+		return
+	}
+	if tier >= surfacePoolHotTiers {
+		p.overflow[tier].Put(pb)
 		return
 	}
 	allocCap := int64(cap(pb.buf))
-	if allocCap > surfacePoolMaxItemBytes {
+	if allocCap > surfacePoolMaxHotItemBytes {
 		return
 	}
 	maxCount := surfacePoolTierCaps[tier]
-	if maxCount == 0 || allocCap > surfacePoolMaxHotItemBytes {
-		p.overflow[tier].Put(pb)
+	if maxCount == 0 {
 		return
 	}
 	for {

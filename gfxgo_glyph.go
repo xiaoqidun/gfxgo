@@ -15,6 +15,7 @@
 package gfxgo
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -36,8 +37,28 @@ const (
 	glyphQuotaFlushThresh  = 4096
 )
 
-// defaultGlyphCache 保存全局共享的16MiB默认字形缓存实例
-var defaultGlyphCache = NewGlyphCache(defaultGlyphCacheBytes)
+// defaultGlyphCache保存全局共享的16MiB默认字形缓存实例，glyphScratchPool按需懒复用冷字形光栅临时缓冲
+var (
+	defaultGlyphCache = NewGlyphCache(defaultGlyphCacheBytes)
+	glyphScratchPool  sync.Pool
+)
+
+// glyphRasterScratch 复用冷字形单遍光栅化临时Alpha与每行有效跨度，彻底消除每冷字形16KiB栈清零与栈扩容
+type glyphRasterScratch struct {
+	alpha    [glyphCacheMaxPixels]byte
+	rowFirst [glyphCacheMaxDim]int16
+	rowLast  [glyphCacheMaxDim]int16
+}
+
+// glyphSlab 管理64KB无指针Alpha8内存块的已用偏移、实时存活字节数与封存链表指针
+type glyphSlab struct {
+	data      []byte
+	used      int
+	liveBytes int
+	sealed    bool
+	prev      *glyphSlab
+	next      *glyphSlab
+}
 
 // GlyphOutlineFunc 按字形编号按需返回字形局部轮廓路径，无可见轮廓时返回false
 type GlyphOutlineFunc func(gid uint32) (Path, bool)
@@ -91,6 +112,7 @@ type glyphBitmap struct {
 type glyphCacheNode struct {
 	key        glyphCacheKey
 	bm         *glyphBitmap
+	slab       *glyphSlab
 	bytes      int64
 	prev       *glyphCacheNode
 	next       *glyphCacheNode
@@ -107,8 +129,8 @@ type glyphCacheShard struct {
 	maxBytes     int64
 	pendingDelta int64
 	liveBytes    atomic.Int64
-	slab         []byte
-	slabOff      int
+	curSlab      *glyphSlab
+	sealedHead   *glyphSlab
 	_            [16]byte
 }
 
@@ -243,17 +265,31 @@ func copyCompactGlyphRows(dst, scratch []byte, scratchW, minX, minY, maxY, tw in
 	}
 }
 
-// rasterizeGlyphBitmap 将已校验包围盒的字形轮廓通过16KB栈scratch单遍扫描产出紧密边界与Alpha8位图
-// 入参: c 可选字形缓存（用于从分片64KB无指针Slab切分alpha）, shard 缓存分片索引, p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差
+// acquireGlyphScratch 从懒初始化池借用冷字形光栅化临时缓冲（免16KiB前置清零）
+// 返回: *glyphRasterScratch 池化临时缓冲
+func acquireGlyphScratch() *glyphRasterScratch {
+	if v := glyphScratchPool.Get(); v != nil {
+		return v.(*glyphRasterScratch)
+	}
+	return new(glyphRasterScratch)
+}
+
+// releaseGlyphScratch 归还冷字形光栅化临时缓冲至对象池
+// 入参: sc 临时缓冲指针
+func releaseGlyphScratch(sc *glyphRasterScratch) {
+	if sc != nil {
+		glyphScratchPool.Put(sc)
+	}
+}
+
+// rasterizeGlyphBitmapWith 使用外部复用的光栅器与池化scratch单遍产出字形紧密边界与Alpha8位图
+// 入参: c 可选字形缓存, shard 缓存分片索引, ras 复用光栅器, sc 池化scratch缓冲, p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差
 // 返回: *glyphBitmap 紧凑裁剪后的只读字形位图
-func rasterizeGlyphBitmap(c *GlyphCache, shard int, p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64) *glyphBitmap {
-	var scratch [glyphCacheMaxPixels]byte
-	var rowFirst, rowLast [glyphCacheMaxDim]int16
-	ras := acquireRasterizer(pb)
+func rasterizeGlyphBitmapWith(c *GlyphCache, shard int, ras *analyticRasterizer, sc *glyphRasterScratch, p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64) *glyphBitmap {
+	ras.reset(pb)
 	ras.addPath(p, subMat, tol)
 	w := pb.Dx()
-	minX, minY, maxX, maxY := ras.sweepAlphaWithBounds(rule, scratch[:w*pb.Dy()], &rowFirst, &rowLast)
-	releaseRasterizer(ras)
+	minX, minY, maxX, maxY := ras.sweepAlphaWithBounds(rule, sc.alpha[:w*pb.Dy()], &sc.rowFirst, &sc.rowLast)
 	if minX > maxX || minY > maxY {
 		return &glyphBitmap{}
 	}
@@ -265,7 +301,7 @@ func rasterizeGlyphBitmap(c *GlyphCache, shard int, p Path, subMat Matrix, pb im
 	} else {
 		alpha = make([]byte, tw*th)
 	}
-	copyCompactGlyphRows(alpha, scratch[:], w, minX, minY, maxY, tw, &rowFirst, &rowLast)
+	copyCompactGlyphRows(alpha, sc.alpha[:], w, minX, minY, maxY, tw, &sc.rowFirst, &sc.rowLast)
 	return &glyphBitmap{
 		offsetX: pb.Min.X + minX,
 		offsetY: pb.Min.Y + minY,
@@ -275,17 +311,26 @@ func rasterizeGlyphBitmap(c *GlyphCache, shard int, p Path, subMat Matrix, pb im
 	}
 }
 
-// rasterizeAndPutGlyph 以16KB栈scratch单遍光栅化冷字形并在单次分片写锁内完成查重、Slab切分与LRU入池
-// 入参: c 字形缓存, k 字形缓存键, p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差
-// 返回: *glyphBitmap 最终生效的只读字形位图
-func rasterizeAndPutGlyph(c *GlyphCache, k glyphCacheKey, p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64) *glyphBitmap {
-	var scratch [glyphCacheMaxPixels]byte
-	var rowFirst, rowLast [glyphCacheMaxDim]int16
+// rasterizeGlyphBitmap 将已校验包围盒的字形轮廓通过池化scratch单遍扫描产出紧密边界与Alpha8位图
+// 入参: c 可选字形缓存, shard 缓存分片索引, p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差
+// 返回: *glyphBitmap 紧凑裁剪后的只读字形位图
+func rasterizeGlyphBitmap(c *GlyphCache, shard int, p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64) *glyphBitmap {
 	ras := acquireRasterizer(pb)
+	sc := acquireGlyphScratch()
+	bm := rasterizeGlyphBitmapWith(c, shard, ras, sc, p, subMat, pb, rule, tol)
+	releaseGlyphScratch(sc)
+	releaseRasterizer(ras)
+	return bm
+}
+
+// rasterizeAndPutGlyphWith 使用外部复用的光栅器与池化scratch单遍光栅化冷字形并在单次分片写锁内完成查重、Slab切分与LRU入池
+// 入参: c 字形缓存, ras 复用光栅器, sc 池化scratch缓冲, k 字形缓存键, p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差
+// 返回: *glyphBitmap 最终生效的只读字形位图
+func rasterizeAndPutGlyphWith(c *GlyphCache, ras *analyticRasterizer, sc *glyphRasterScratch, k glyphCacheKey, p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64) *glyphBitmap {
+	ras.reset(pb)
 	ras.addPath(p, subMat, tol)
 	w := pb.Dx()
-	minX, minY, maxX, maxY := ras.sweepAlphaWithBounds(rule, scratch[:w*pb.Dy()], &rowFirst, &rowLast)
-	releaseRasterizer(ras)
+	minX, minY, maxX, maxY := ras.sweepAlphaWithBounds(rule, sc.alpha[:w*pb.Dy()], &sc.rowFirst, &sc.rowLast)
 	if minX > maxX || minY > maxY {
 		if c != nil {
 			return c.put(k, &glyphBitmap{})
@@ -298,10 +343,22 @@ func rasterizeAndPutGlyph(c *GlyphCache, k glyphCacheKey, p Path, subMat Matrix,
 	offY := pb.Min.Y + minY
 	if c == nil {
 		alpha := make([]byte, tw*th)
-		copyCompactGlyphRows(alpha, scratch[:], w, minX, minY, maxY, tw, &rowFirst, &rowLast)
+		copyCompactGlyphRows(alpha, sc.alpha[:], w, minX, minY, maxY, tw, &sc.rowFirst, &sc.rowLast)
 		return &glyphBitmap{offsetX: offX, offsetY: offY, width: tw, height: th, alpha: alpha}
 	}
-	return c.putFromScratch(k, offX, offY, tw, th, scratch[:], w, minX, minY, maxY, &rowFirst, &rowLast)
+	return c.putFromScratch(k, offX, offY, tw, th, sc.alpha[:], w, minX, minY, maxY, &sc.rowFirst, &sc.rowLast)
+}
+
+// rasterizeAndPutGlyph 以池化scratch单遍光栅化冷字形并在单次分片写锁内完成查重、Slab切分与LRU入池
+// 入参: c 字形缓存, k 字形缓存键, p 字形轮廓路径, subMat 子像素变换矩阵, pb 光栅包围盒, rule 填充规则, tol 平直容差
+// 返回: *glyphBitmap 最终生效的只读字形位图
+func rasterizeAndPutGlyph(c *GlyphCache, k glyphCacheKey, p Path, subMat Matrix, pb image.Rectangle, rule FillRule, tol float64) *glyphBitmap {
+	ras := acquireRasterizer(pb)
+	sc := acquireGlyphScratch()
+	bm := rasterizeAndPutGlyphWith(c, ras, sc, k, p, subMat, pb, rule, tol)
+	releaseGlyphScratch(sc)
+	releaseRasterizer(ras)
+	return bm
 }
 
 // blitGlyphAlpha8RGBA8 将缓存的字形Alpha8位图单遍高效合成至RGBA8 sRGB目标表面
@@ -334,26 +391,100 @@ func blitGlyphAlpha8RGBA8(dst *Surface, origin image.Point, tileRect, clipRect i
 		return
 	}
 	tw := tileRect.Dx()
+	spanW := draw.Max.X - draw.Min.X
+	if clipMask != nil && blend == BlendNormal {
+		solid := px.A == 255
+		mOffX := draw.Min.X - tileRect.Min.X
+		dOffX := draw.Min.X - origin.X
+		sOffX := draw.Min.X - x0
+		for y := draw.Min.Y; y < draw.Max.Y; y++ {
+			dRow := dst.Data[(y-origin.Y)*dst.Stride:]
+			aRow := alpha[(y-y0)*bmW+sOffX : (y-y0)*bmW+sOffX+spanW]
+			mRow := (y - tileRect.Min.Y) * tw
+			mask := clipMask[mRow+mOffX : mRow+mOffX+spanW]
+			i := 0
+			for i < spanW {
+				for i+8 <= spanW && binary.LittleEndian.Uint64(mask[i:]) == 0 {
+					i += 8
+				}
+				for i < spanW && mask[i] == 0 {
+					i++
+				}
+				if i >= spanW {
+					break
+				}
+				mc := mask[i]
+				if mc == 255 {
+					runStart := i
+					i++
+					for i+8 <= spanW && binary.LittleEndian.Uint64(mask[i:]) == ^uint64(0) {
+						i += 8
+					}
+					for i < spanW && mask[i] == 255 {
+						i++
+					}
+					runLen := i - runStart
+					dstOff := (dOffX + runStart) * 4
+					if solid {
+						simdBlitGlyphRectSolid(dRow[dstOff:], dst.Stride, aRow[runStart:], bmW, px.R, px.G, px.B, runLen, 1, dst.Opaque)
+					} else {
+						simdBlitGlyphRectAlpha(dRow[dstOff:], dst.Stride, aRow[runStart:], bmW, px.R, px.G, px.B, px.A, runLen, 1)
+					}
+					continue
+				}
+				a := aRow[i]
+				if a != 0 {
+					if a = uint8(div255(uint32(a) * uint32(mc))); a != 0 {
+						blendPixelRGBA8(dRow[(dOffX+i)*4:], px.R, px.G, px.B, px.A, a, BlendNormal)
+					}
+				}
+				i++
+			}
+		}
+		return
+	}
+	if clipMask != nil {
+		mOffX := draw.Min.X - tileRect.Min.X
+		dOffX := draw.Min.X - origin.X
+		sOffX := draw.Min.X - x0
+		for y := draw.Min.Y; y < draw.Max.Y; y++ {
+			dRow := dst.Data[(y-origin.Y)*dst.Stride:]
+			aRow := alpha[(y-y0)*bmW+sOffX : (y-y0)*bmW+sOffX+spanW]
+			mRow := (y - tileRect.Min.Y) * tw
+			mask := clipMask[mRow+mOffX : mRow+mOffX+spanW]
+			i := 0
+			for i < spanW {
+				for i+8 <= spanW && binary.LittleEndian.Uint64(mask[i:]) == 0 {
+					i += 8
+				}
+				for i < spanW && mask[i] == 0 {
+					i++
+				}
+				if i >= spanW {
+					break
+				}
+				a := aRow[i]
+				if a != 0 {
+					mc := mask[i]
+					if mc < 255 {
+						a = uint8(div255(uint32(a) * uint32(mc)))
+					}
+					if a != 0 {
+						blendPixelRGBA8(dRow[(dOffX+i)*4:], px.R, px.G, px.B, px.A, a, blend)
+					}
+				}
+				i++
+			}
+		}
+		return
+	}
 	for y := draw.Min.Y; y < draw.Max.Y; y++ {
 		dRow := dst.Data[(y-origin.Y)*dst.Stride:]
 		aRow := alpha[(y-y0)*bmW:]
-		mRow := (y - tileRect.Min.Y) * tw
 		for x := draw.Min.X; x < draw.Max.X; x++ {
 			a := aRow[x-x0]
 			if a == 0 {
 				continue
-			}
-			if clipMask != nil {
-				mc := clipMask[mRow+(x-tileRect.Min.X)]
-				if mc == 0 {
-					continue
-				}
-				if mc < 255 {
-					a = uint8(div255(uint32(a) * uint32(mc)))
-					if a == 0 {
-						continue
-					}
-				}
 			}
 			blendPixelRGBA8(dRow[(x-origin.X)*4:], px.R, px.G, px.B, px.A, a, blend)
 		}
@@ -539,33 +670,101 @@ func (c *GlyphCache) Clear() {
 		s.items = nil
 		s.head = nil
 		s.tail = nil
-		s.slab = nil
-		s.slabOff = 0
+		s.curSlab = nil
+		s.sealedHead = nil
 		s.mu.Unlock()
 	}
 }
 
-// allocAlphaLocked 在调用方已持有分片写锁时从分片无指针Slab切分已清零Alpha8切片
-// 入参: n 所需字节数
-// 返回: []byte 长度为n且容量锁定为n的清零字节切片
-func (s *glyphCacheShard) allocAlphaLocked(n int) []byte {
+// pushSealedSlabLocked 将已封存且尚有存活字节的Slab挂入分片封存链表头部
+// 入参: sl 待封存Slab指针
+func (s *glyphCacheShard) pushSealedSlabLocked(sl *glyphSlab) {
+	sl.sealed = true
+	sl.prev = nil
+	sl.next = s.sealedHead
+	if s.sealedHead != nil {
+		s.sealedHead.prev = sl
+	}
+	s.sealedHead = sl
+}
+
+// unlinkSealedSlabLocked 从分片封存链表中摘除指定Slab
+// 入参: sl 待摘除Slab指针
+func (s *glyphCacheShard) unlinkSealedSlabLocked(sl *glyphSlab) {
+	if sl.prev != nil {
+		sl.prev.next = sl.next
+	} else if s.sealedHead == sl {
+		s.sealedHead = sl.next
+	}
+	if sl.next != nil {
+		sl.next.prev = sl.prev
+	}
+	sl.prev = nil
+	sl.next = nil
+	sl.sealed = false
+}
+
+// allocAlphaLocked 在调用方已持有分片写锁时从分片无指针Slab切分已清零Alpha8切片并可选计入Slab存活字节
+// 入参: n 所需字节数, trackLive 是否计入Slab存活字节数
+// 返回: []byte 长度为n且容量锁定为n的清零字节切片, *glyphSlab 所属Slab指针
+func (s *glyphCacheShard) allocAlphaLocked(n int, trackLive bool) ([]byte, *glyphSlab) {
 	if n <= 0 {
-		return nil
+		return nil, nil
 	}
 	if n > glyphSlabMaxAlloc {
-		return make([]byte, n)
+		return make([]byte, n), nil
 	}
-	if s.slabOff+n > len(s.slab) {
+	if s.curSlab == nil || s.curSlab.used+n > len(s.curSlab.data) {
+		if old := s.curSlab; old != nil {
+			if old.liveBytes <= 0 {
+				old.data = nil
+			} else {
+				s.pushSealedSlabLocked(old)
+			}
+		}
 		slabCap := min(glyphSlabSize, max(int(s.maxBytes), 4096))
 		if slabCap < n {
 			slabCap = n
 		}
-		s.slab = make([]byte, slabCap)
-		s.slabOff = 0
+		s.curSlab = &glyphSlab{data: make([]byte, slabCap)}
 	}
-	off := s.slabOff
-	s.slabOff = off + n
-	return s.slab[off : off+n : off+n]
+	sl := s.curSlab
+	off := sl.used
+	sl.used = off + n
+	if trackLive {
+		sl.liveBytes += n
+	}
+	return sl.data[off : off+n : off+n], sl
+}
+
+// compactSlabLocked 将存活率低于25%的封存Slab中残留存活位图搬迁至新Slab并构造新只读glyphBitmap替换节点，彻底释放旧64KB幽灵内存
+// 入参: sl 待压缩回收的封存Slab指针
+func (s *glyphCacheShard) compactSlabLocked(sl *glyphSlab) {
+	if sl == nil || !sl.sealed {
+		return
+	}
+	s.unlinkSealedSlabLocked(sl)
+	if sl.liveBytes > 0 {
+		for node := s.head; node != nil; node = node.next {
+			if node.slab != sl {
+				continue
+			}
+			old := node.bm
+			n := len(old.alpha)
+			dst, newSlab := s.allocAlphaLocked(n, true)
+			copy(dst, old.alpha)
+			node.bm = &glyphBitmap{
+				offsetX: old.offsetX,
+				offsetY: old.offsetY,
+				width:   old.width,
+				height:  old.height,
+				alpha:   dst,
+			}
+			node.slab = newSlab
+		}
+	}
+	sl.liveBytes = 0
+	sl.data = nil
 }
 
 // allocAlpha 从指定分片的64KB无指针Slab切分已清零的字形Alpha8切片以降低小对象堆碎片与GC扫描开销
@@ -580,7 +779,7 @@ func (c *GlyphCache) allocAlpha(shard, n int) []byte {
 	}
 	s := &c.shards[shard&(glyphCacheShards-1)]
 	s.mu.Lock()
-	out := s.allocAlphaLocked(n)
+	out, _ := s.allocAlphaLocked(n, false)
 	s.mu.Unlock()
 	return out
 }
@@ -636,9 +835,11 @@ func (c *GlyphCache) get(k glyphCacheKey) (*glyphBitmap, bool) {
 	return bm, true
 }
 
-// evictLocked 在持有分片写锁时按Second-Chance Clock LRU淘汰冷条目直至容下entryBytes
+// evictLocked 在持有分片写锁时按Second-Chance Clock LRU淘汰冷条目直至容下entryBytes，并压缩存活率低于25%的封存Slab释放幽灵内存
 // 入参: entryBytes 待写入条目字节数
 func (s *glyphCacheShard) evictLocked(entryBytes int64) {
+	var toCompactBuf [4]*glyphSlab
+	toCompact := toCompactBuf[:0]
 	for s.curBytes+entryBytes > s.maxBytes && s.tail != nil {
 		steps := len(s.items)
 		for steps > 0 && s.tail.referenced.Load() {
@@ -653,6 +854,23 @@ func (s *glyphCacheShard) evictLocked(entryBytes int64) {
 		delete(s.items, ev.key)
 		s.curBytes -= ev.bytes
 		s.pendingDelta -= ev.bytes
+		if sl := ev.slab; sl != nil {
+			ev.slab = nil
+			sl.liveBytes -= len(ev.bm.alpha)
+			if sl.sealed {
+				if sl.liveBytes <= 0 {
+					s.unlinkSealedSlabLocked(sl)
+					sl.data = nil
+				} else if sl.liveBytes*4 < len(sl.data) {
+					toCompact = append(toCompact, sl)
+				}
+			}
+		}
+	}
+	for _, sl := range toCompact {
+		if sl.sealed && sl.liveBytes*4 < len(sl.data) {
+			s.compactSlabLocked(sl)
+		}
 	}
 }
 
@@ -689,18 +907,21 @@ func (c *GlyphCache) putFromScratch(k glyphCacheKey, offX, offY, tw, th int, scr
 		copyCompactGlyphRows(alpha, scratch, scratchW, minX, minY, maxY, tw, rowFirst, rowLast)
 		return &glyphBitmap{offsetX: offX, offsetY: offY, width: tw, height: th, alpha: alpha}
 	}
-	alpha := s.allocAlphaLocked(n)
+	s.evictLocked(entryBytes)
+	alpha, sl := s.allocAlphaLocked(n, true)
 	copyCompactGlyphRows(alpha, scratch, scratchW, minX, minY, maxY, tw, rowFirst, rowLast)
 	bm := &glyphBitmap{offsetX: offX, offsetY: offY, width: tw, height: th, alpha: alpha}
-	s.evictLocked(entryBytes)
 	if s.items == nil {
 		s.items = make(map[glyphCacheKey]*glyphCacheNode, 64)
 	}
-	node := &glyphCacheNode{key: k, bm: bm, bytes: entryBytes}
+	node := &glyphCacheNode{key: k, bm: bm, slab: sl, bytes: entryBytes}
 	s.items[k] = node
 	s.pushFront(node)
 	s.curBytes += entryBytes
 	s.pendingDelta += entryBytes
+	if sh := s.sealedHead; sh != nil && sh.liveBytes*4 < len(sh.data) {
+		s.compactSlabLocked(sh)
+	}
 	s.flushQuotaLocked(c)
 	s.mu.Unlock()
 	return bm

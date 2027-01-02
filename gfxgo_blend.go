@@ -184,6 +184,28 @@ func blendSolidSpanRGBA8(dst []byte, sr, sg, sb, sa, cov uint8, count int) {
 	simdBlendSolidSpan(dst, uint8(cr), uint8(cg), uint8(cb), uint8(ca), count)
 }
 
+// blendSolidSpanRGBA8Mode 对连续RGBA8像素段执行纯色Multiply/Screen/Darken/Lighten免反预乘除法SIMD批处理合成
+// 入参: dst 目标行字节切片, sr/sg/sb/sa 预乘纯色通道, cov 覆盖率[0..255], count 像素数, mode 混合模式
+func blendSolidSpanRGBA8Mode(dst []byte, sr, sg, sb, sa, cov uint8, count int, mode BlendMode) {
+	if count <= 0 || sa == 0 || cov == 0 {
+		return
+	}
+	var cr, cg, cb, ca uint8
+	if cov == 255 {
+		cr, cg, cb, ca = sr, sg, sb, sa
+	} else {
+		c := uint32(cov)
+		cr = uint8(div255(uint32(sr) * c))
+		cg = uint8(div255(uint32(sg) * c))
+		cb = uint8(div255(uint32(sb) * c))
+		ca = uint8(div255(uint32(sa) * c))
+	}
+	if ca == 0 {
+		return
+	}
+	simdBlendSolidSpanMode(dst, cr, cg, cb, ca, count, mode)
+}
+
 // blendHardLightChanU8 以零除法纯整数计算单通道预乘HardLight混合结果
 // 入参: sc 源预乘通道, sa 源Alpha, dc 目标预乘通道, da 目标Alpha, invS 255-sa, invD 255-da
 // 返回: uint8 合成后预乘通道值

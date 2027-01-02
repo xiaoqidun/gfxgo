@@ -15,6 +15,7 @@
 package gfxgo
 
 import (
+	"context"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -44,8 +45,9 @@ var (
 			return new(compiledFlatPath)
 		},
 	}
-	ciuraGaps        = [...]int{44842, 19930, 8858, 3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1}
-	aaFullCovPerXLUT [1025]float64
+	ciuraGaps          = [...]int{44842, 19930, 8858, 3937, 1750, 701, 301, 132, 57, 23, 10, 4, 1}
+	aaFullCovPerX32LUT [1025]uint64
+	aaFullStepCov32LUT [1025]uint64
 )
 
 // aaCell 保存单个像素在当前扫描行内的累计垂直覆盖高度与二倍面积
@@ -102,8 +104,6 @@ type compiledFlatPath struct {
 	hasLeft     []bool
 	spanBuf     []flatEdgeRowSpan
 	writePos    []int32
-	budget      *budget
-	memBytes    int64
 }
 
 // analyticRasterizer 实现基于256级解析面积覆盖、128x128位图活跃跨度稠密数组与24.8定点DDA的单遍零分配光栅化器
@@ -120,17 +120,30 @@ type analyticRasterizer struct {
 	rowMask    [tileSize][2]uint64
 	rowMinX    []int32
 	rowMaxX    []int32
-	edgeCells  int
 	minY       int
 	maxY       int
 	spanBatch  [64]aaSpan
 }
 
-// init 预建满行覆盖率256除以整数亚像素跨度的精确倒数查找表，与float64(aaScale)/adx逐bit恒等
+// init 预建满行覆盖率256的32.32定点亚像素斜率与整像素步进查找表
 func init() {
-	for k := 1; k < len(aaFullCovPerXLUT); k++ {
-		aaFullCovPerXLUT[k] = float64(aaScale) / float64(k)
+	for k := uint64(1); k < uint64(len(aaFullCovPerX32LUT)); k++ {
+		aaFullCovPerX32LUT[k] = (uint64(aaScale) << 32) / k
+		aaFullStepCov32LUT[k] = (uint64(aaScale) << (32 + aaShift)) / k
 	}
+}
+
+// aaScaleCov32 以零溢出纯整型计算32.32定点覆盖值floor((dist*absCov<<32)/adx)
+// 入参: dist 水平推进亚像素距离(dist<adx), absCov 行覆盖绝对值[1..256], adx 线段水平总亚像素跨度(>=1)
+// 返回: uint64 32.32定点覆盖值
+func aaScaleCov32(dist, absCov, adx uint64) uint64 {
+	if dist < (1 << 24) {
+		return ((dist * absCov) << 32) / adx
+	}
+	hi, lo := bits.Mul64(dist, absCov)
+	q, rem := bits.Div64(hi, lo, adx)
+	frac, _ := bits.Div64(rem, 0, adx)
+	return (q << 32) | (frac >> 32)
 }
 
 // acquireRasterizer 从复用池借出并初始化裁剪区域的解析光栅器
@@ -190,11 +203,6 @@ func releaseFlatPath(fp *compiledFlatPath) {
 	if fp == nil {
 		return
 	}
-	if fp.budget != nil && fp.memBytes > 0 {
-		fp.budget.releaseMemory(fp.memBytes)
-	}
-	fp.budget = nil
-	fp.memBytes = 0
 	if cap(fp.edges) > 16384 {
 		fp.edges = nil
 	} else {
@@ -243,19 +251,19 @@ func releaseFlatPath(fp *compiledFlatPath) {
 // 入参: path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
 // 返回: *compiledFlatPath 帧级分桶边表（无可见边时返回nil，使用完毕须调用releaseFlatPath归还）
 func compileFlatPath(path Path, m Matrix, region image.Rectangle, tol float64) *compiledFlatPath {
-	fp, _ := compileFlatPathBudget(nil, path, m, region, tol)
+	fp, _ := compileFlatPathContext(nil, path, m, region, tol)
 	return fp
 }
 
-// compileFlatPathBudget 在可选预算与取消上下文约束下将路径展平为帧级分桶边表
-// 入参: b 可选预算跟踪器, path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
-// 返回: *compiledFlatPath 帧级分桶边表, error 取消或预算错误
-func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangle, tol float64) (*compiledFlatPath, error) {
+// compileFlatPathContext 在取消上下文约束下将路径展平为帧级分桶边表
+// 入参: ctx 可选取消Context, path 源路径, m 变换矩阵, region 渲染视口, tol 设备像素容差
+// 返回: *compiledFlatPath 帧级分桶边表, error 取消或溢出错误
+func compileFlatPathContext(ctx context.Context, path Path, m Matrix, region image.Rectangle, tol float64) (*compiledFlatPath, error) {
 	if path.Empty() || region.Empty() || !m.Finite() {
 		return nil, nil
 	}
-	if b != nil {
-		if err := b.checkContext(); err != nil {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
@@ -266,22 +274,9 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 	minYf := float64(region.Min.Y)
 	maxYf := float64(region.Max.Y)
 	fp := flatPathPool.Get().(*compiledFlatPath)
-	var trackedMem int64
 	fail := func(err error) (*compiledFlatPath, error) {
-		fp.budget = b
-		fp.memBytes = trackedMem
 		releaseFlatPath(fp)
 		return nil, err
-	}
-	addMem := func(n int64) error {
-		if b == nil || n <= 0 {
-			return nil
-		}
-		if err := b.addMemory(n); err != nil {
-			return err
-		}
-		trackedMem += n
-		return nil
 	}
 	needEdges := min(len(path.data.verbs)+8, 65536)
 	if cap(fp.edges) < needEdges {
@@ -289,11 +284,6 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 	}
 	edges := fp.edges[:0]
 	var buildErr error
-	var reportedEdges int64
-	var reportedEdgeMem int64
-	const flatEdgeBytes = 32
-	const flatEdgeRangeBytes = 8
-	const flatSpanBytes = 16
 	pushEdge := func(p0, p1 Point) {
 		if buildErr != nil {
 			return
@@ -305,27 +295,14 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 			return
 		}
 		if len(edges) >= math.MaxInt32 {
-			buildErr = ErrLimit
+			buildErr = ErrInvalid
 			return
 		}
 		edges = append(edges, flatEdge{x0: p0.X, y0: p0.Y, x1: p1.X, y1: p1.Y})
-		if b != nil && len(edges)&255 == 0 {
-			if err := b.checkContext(); err != nil {
+		if ctx != nil && len(edges)&255 == 0 {
+			if err := ctx.Err(); err != nil {
 				buildErr = err
-				return
 			}
-			cur := int64(len(edges))
-			if err := b.addEdges(cur - reportedEdges); err != nil {
-				buildErr = err
-				return
-			}
-			reportedEdges = cur
-			needMem := cur * flatEdgeBytes
-			if err := addMem(needMem - reportedEdgeMem); err != nil {
-				buildErr = err
-				return
-			}
-			reportedEdgeMem = needMem
 		}
 	}
 	pushQuad := func(p0, p1, p2 Point) {
@@ -337,6 +314,16 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		n := quadFlatSteps(ax*ax+ay*ay, tol)
 		if n <= 1 {
 			pushEdge(p0, p2)
+			return
+		}
+		if n > bezierFwdDiffMaxSteps {
+			prev := p0
+			subdivideQuadExact(p0, p1, p2, tol*tol*16, 0, func(next Point) {
+				if buildErr == nil {
+					pushEdge(prev, next)
+					prev = next
+				}
+			})
 			return
 		}
 		dt := 1.0 / float64(n)
@@ -383,6 +370,17 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 		if n <= 1 {
 			pushEdge(p0, p3)
+			return
+		}
+		if n > bezierFwdDiffMaxSteps {
+			prev := p0
+			thresh := tol * (4.0 / 3.0)
+			subdivideCubicExact(p0, p1, p2, p3, thresh*thresh, 0, func(next Point) {
+				if buildErr == nil {
+					pushEdge(prev, next)
+					prev = next
+				}
+			})
 			return
 		}
 		dt := 1.0 / float64(n)
@@ -441,8 +439,8 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 			if buildErr != nil {
 				break
 			}
-			if b != nil && vi&63 == 0 {
-				if err := b.checkContext(); err != nil {
+			if ctx != nil && vi&63 == 0 {
+				if err := ctx.Err(); err != nil {
 					buildErr = err
 					break
 				}
@@ -511,8 +509,8 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 			if buildErr != nil {
 				break
 			}
-			if b != nil && vi&63 == 0 {
-				if err := b.checkContext(); err != nil {
+			if ctx != nil && vi&63 == 0 {
+				if err := ctx.Err(); err != nil {
 					buildErr = err
 					break
 				}
@@ -586,17 +584,8 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 	if len(edges) == 0 {
 		return fail(nil)
 	}
-	if b != nil {
-		if err := b.checkContext(); err != nil {
-			return fail(err)
-		}
-		if rem := int64(len(edges)) - reportedEdges; rem > 0 {
-			if err := b.addEdges(rem); err != nil {
-				return fail(err)
-			}
-		}
-		needMem := int64(len(edges)) * (flatEdgeBytes + flatEdgeRangeBytes)
-		if err := addMem(needMem - reportedEdgeMem); err != nil {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
 			return fail(err)
 		}
 	}
@@ -675,7 +664,7 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		maxCol = totalCols - 1
 	}
 	colCount := maxCol - minCol + 1
-	if totalCols > 2 && colCount > 2 && len(edges) >= 32 && rowCount*colCount <= flatPath2DMaxTile {
+	if totalCols >= 4 && colCount >= 4 && len(edges) >= 128 && rowCount*colCount <= flatPath2DMaxTile {
 		fp.minTileCol = minCol
 		fp.colCount = colCount
 		fp.useTileX = true
@@ -683,10 +672,6 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		lwCols := colCount + 1
 		lwTiles := rowCount * lwCols
 		lwNeed := lwTiles * tileSize
-		baseMem := int64(nTiles+1)*4 + int64(lwNeed)*4 + int64(lwTiles)
-		if err := addMem(baseMem); err != nil {
-			return fail(err)
-		}
 		if cap(fp.rowOff) < nTiles+1 {
 			fp.rowOff = make([]int32, nTiles+1)
 		} else {
@@ -712,10 +697,9 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 			spans = make([]flatEdgeRowSpan, 0, len(edges))
 		}
 		var totalRefs int64
-		var reportedSpanMem int64
 		for idx, e := range edges {
-			if b != nil && idx&255 == 0 {
-				if err := b.checkContext(); err != nil {
+			if ctx != nil && idx&255 == 0 {
+				if err := ctx.Err(); err != nil {
 					fp.spanBuf = spans
 					return fail(err)
 				}
@@ -769,7 +753,7 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 					addRefs := int64(rc1 - rc0 + 1)
 					if totalRefs > math.MaxInt32-addRefs {
 						fp.spanBuf = spans
-						return fail(ErrLimit)
+						return fail(ErrInvalid)
 					}
 					spans = append(spans, flatEdgeRowSpan{
 						edgeIdx: int32(idx),
@@ -777,14 +761,6 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 						c0:      int32(rc0),
 						c1:      int32(rc1),
 					})
-					if b != nil && len(spans)&1023 == 0 {
-						curSpanMem := int64(len(spans)) * flatSpanBytes
-						if err := addMem(curSpanMem - reportedSpanMem); err != nil {
-							fp.spanBuf = spans
-							return fail(err)
-						}
-						reportedSpanMem = curSpanMem
-					}
 					for rc := rc0; rc <= rc1; rc++ {
 						rowOff[rowBase+rc+1]++
 					}
@@ -825,24 +801,13 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 			}
 		}
 		fp.spanBuf = spans
-		if b != nil {
-			if err := b.checkContext(); err != nil {
-				return fail(err)
-			}
-			curSpanMem := int64(len(spans)) * flatSpanBytes
-			if err := addMem(curSpanMem - reportedSpanMem); err != nil {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
 				return fail(err)
 			}
 		}
 		if totalRefs < 0 || totalRefs > math.MaxInt32 || uint64(totalRefs) > surfaceMaxAllocBytes/4 {
-			return fail(ErrLimit)
-		}
-		edgeIdxMem := totalRefs * 4
-		if nTiles > 256 {
-			edgeIdxMem += int64(nTiles) * 4
-		}
-		if err := addMem(edgeIdxMem); err != nil {
-			return fail(err)
+			return fail(ErrInvalid)
 		}
 		for relRow := range rowCount {
 			lwRowBase := relRow * lwCols
@@ -897,14 +862,9 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 				writePos[bucket]++
 			}
 		}
-		fp.budget = b
-		fp.memBytes = trackedMem
 		return fp, nil
 	}
 	fp.useTileX = false
-	if err := addMem(int64(rowCount+1) * 4); err != nil {
-		return fail(err)
-	}
 	if cap(fp.rowOff) < rowCount+1 {
 		fp.rowOff = make([]int32, rowCount+1)
 	} else {
@@ -914,8 +874,8 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 	rowOff := fp.rowOff
 	var totalRefs int64
 	for i := range edges {
-		if b != nil && i&255 == 0 {
-			if err := b.checkContext(); err != nil {
+		if ctx != nil && i&255 == 0 {
+			if err := ctx.Err(); err != nil {
 				return fail(err)
 			}
 		}
@@ -923,7 +883,7 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		r0, r1 := int(er[0]), int(er[1])
 		addRefs := int64(r1 - r0 + 1)
 		if totalRefs > math.MaxInt32-addRefs {
-			return fail(ErrLimit)
+			return fail(ErrInvalid)
 		}
 		for row := r0; row <= r1; row++ {
 			rowOff[row-minRow+1]++
@@ -931,10 +891,7 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 		totalRefs += addRefs
 	}
 	if totalRefs < 0 || totalRefs > math.MaxInt32 || uint64(totalRefs) > surfaceMaxAllocBytes/4 {
-		return fail(ErrLimit)
-	}
-	if err := addMem(totalRefs * 4); err != nil {
-		return fail(err)
+		return fail(ErrInvalid)
 	}
 	for i := 1; i <= rowCount; i++ {
 		rowOff[i] += rowOff[i-1]
@@ -965,8 +922,6 @@ func compileFlatPathBudget(b *budget, path Path, m Matrix, region image.Rectangl
 			writePos[bucket]++
 		}
 	}
-	fp.budget = b
-	fp.memBytes = trackedMem
 	return fp, nil
 }
 
@@ -1083,31 +1038,49 @@ func blendSolidClippedSpanRGBA8(rowData []byte, px color.RGBA, blend BlendMode, 
 		}
 		return
 	}
-	if clipMask != nil {
-		maskRow := clipMask[mRow : mRow+tw]
-		lx := x0 - tileRect.Min.X
-		lxEnd := x1 - tileRect.Min.X
-		dOff := tileRect.Min.X - origin.X
-		for lx < lxEnd {
-			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
-				lx += 8
-			}
-			for lx < lxEnd && maskRow[lx] == 0 {
-				lx++
-			}
-			if lx >= lxEnd {
-				break
-			}
-			c := uint8(div255(uint32(cov) * uint32(maskRow[lx])))
-			if c != 0 {
-				blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, blend)
-			}
-			lx++
+	fastSolidMode := blend == BlendMultiply || blend == BlendScreen || blend == BlendDarken || blend == BlendLighten
+	if clipMask == nil {
+		if fastSolidMode {
+			blendSolidSpanRGBA8Mode(rowData[(x0-origin.X)*4:], px.R, px.G, px.B, px.A, cov, x1-x0, blend)
+			return
+		}
+		for x := x0; x < x1; x++ {
+			blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, cov, blend)
 		}
 		return
 	}
-	for x := x0; x < x1; x++ {
-		blendPixelRGBA8(rowData[(x-origin.X)*4:], px.R, px.G, px.B, px.A, cov, blend)
+	maskRow := clipMask[mRow : mRow+tw]
+	lx := x0 - tileRect.Min.X
+	lxEnd := x1 - tileRect.Min.X
+	dOff := tileRect.Min.X - origin.X
+	for lx < lxEnd {
+		for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == 0 {
+			lx += 8
+		}
+		for lx < lxEnd && maskRow[lx] == 0 {
+			lx++
+		}
+		if lx >= lxEnd {
+			break
+		}
+		mc := maskRow[lx]
+		if fastSolidMode && mc == 255 {
+			runStart := lx
+			lx++
+			for lx+8 <= lxEnd && binary.LittleEndian.Uint64(maskRow[lx:]) == ^uint64(0) {
+				lx += 8
+			}
+			for lx < lxEnd && maskRow[lx] == 255 {
+				lx++
+			}
+			blendSolidSpanRGBA8Mode(rowData[(runStart+dOff)*4:], px.R, px.G, px.B, px.A, cov, lx-runStart, blend)
+			continue
+		}
+		c := uint8(div255(uint32(cov) * uint32(mc)))
+		if c != 0 {
+			blendPixelRGBA8(rowData[(lx+dOff)*4:], px.R, px.G, px.B, px.A, c, blend)
+		}
+		lx++
 	}
 }
 
@@ -1238,15 +1211,6 @@ func (r *analyticRasterizer) clearDenseActive() {
 	}
 }
 
-// cellCount 返回当前帧光栅化累计写入的单元格数，供预算限额记账
-// 返回: int 单元格总数
-func (r *analyticRasterizer) cellCount() int {
-	if r.dense {
-		return r.edgeCells
-	}
-	return len(r.cells)
-}
-
 // reset 重置光栅器至新的像素裁剪区域并仅清空上次脏活跃跨度
 // 入参: clip 目标裁剪矩形
 func (r *analyticRasterizer) reset(clip image.Rectangle) {
@@ -1263,7 +1227,6 @@ func (r *analyticRasterizer) reset(clip image.Rectangle) {
 		r.activeRows = r.activeRows[:0]
 		r.cells = r.cells[:0]
 	}
-	r.edgeCells = 0
 	r.clip = clip
 	w, h := clip.Dx(), clip.Dy()
 	if w < 0 {
@@ -1472,6 +1435,14 @@ func (r *analyticRasterizer) addQuad(p0, p1, p2 Point, tol float64) {
 		r.addLine(p0, p2)
 		return
 	}
+	if n > bezierFwdDiffMaxSteps {
+		prev := p0
+		subdivideQuadExact(p0, p1, p2, tol*tol*16, 0, func(next Point) {
+			r.addLine(prev, next)
+			prev = next
+		})
+		return
+	}
 	dt := 1.0 / float64(n)
 	dt2 := dt * dt
 	bx := 2 * (p1.X - p0.X)
@@ -1513,6 +1484,15 @@ func (r *analyticRasterizer) addCubic(p0, p1, p2, p3 Point, tol float64) {
 	n := cubicFlatSteps(max(d1x*d1x+d1y*d1y, d2x*d2x+d2y*d2y), tol)
 	if n <= 1 {
 		r.addLine(p0, p3)
+		return
+	}
+	if n > bezierFwdDiffMaxSteps {
+		prev := p0
+		thresh := tol * (4.0 / 3.0)
+		subdivideCubicExact(p0, p1, p2, p3, thresh*thresh, 0, func(next Point) {
+			r.addLine(prev, next)
+			prev = next
+		})
 		return
 	}
 	dt := 1.0 / float64(n)
@@ -1787,7 +1767,6 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 					idx += r.denseW
 				}
 			}
-			r.edgeCells += ey1 - ey0 - 1
 		} else {
 			for row := ey0 + 1; row < ey1; row++ {
 				r.addCellSparse(row, ex, fullCov, fullArea)
@@ -1821,7 +1800,7 @@ func (r *analyticRasterizer) addLine(p0, p1 Point) {
 	r.addScanlineSeg(ey1, curX, fx1, lastCov)
 }
 
-// addScanlineSeg 使用精确倒数查表或单次倒数斜率DDA递推与按denseBit/dense/sparse分离无分支去BCE分解单行覆盖单元格
+// addScanlineSeg 使用纯整型32.32定点DDA递推与按denseBit/dense/sparse分离无分支去BCE分解单行覆盖单元格（零浮点ULP偏差）
 // 入参: row 相对行索引, fx0 起始亚像素X, fx1 终止亚像素X, cover 带方向高度覆盖
 func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32) {
 	if cover == 0 {
@@ -1860,37 +1839,38 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 	} else {
 		ex1 = int32(ex1_64)
 	}
-	absCov := cover
+	absCov := uint64(cover)
 	dir := int32(1)
-	if absCov < 0 {
-		absCov = -absCov
+	if cover < 0 {
+		absCov = uint64(-cover)
 		dir = -1
 	}
-	adx := float64(fx1) - float64(fx0)
-	if adx < 0 {
-		adx = -adx
-	}
-	var covPerX float64
-	if absCov == aaScale && adx >= 1 && adx <= 1024 {
-		covPerX = aaFullCovPerXLUT[int(adx)]
+	var adx uint64
+	if fx1 > fx0 {
+		adx = uint64(fx1 - fx0)
 	} else {
-		covPerX = float64(absCov) / adx
+		adx = uint64(fx0 - fx1)
 	}
-	stepCov := covPerX * aaScale
+	var stepCov32 uint64
+	useLUT := absCov == aaScale && adx <= 1024
+	if useLUT {
+		stepCov32 = aaFullStepCov32LUT[adx]
+	} else {
+		stepCov32 = (absCov << (32 + aaShift)) / adx
+	}
 	curX := fx0
 	curCov := int32(0)
 	if r.denseBit {
 		cellRow := r.denseCells[row*r.denseW : row*r.denseW+int(w)]
 		maskRow := &r.rowMask[row]
 		if fx0 < fx1 {
-			var covF float64
+			var cov32 uint64
 			if fx0 < 0 {
-				leftAbs := int32(covPerX*(-float64(fx0)) + 0.5)
-				leftCov := leftAbs * dir
+				cov32 = aaScaleCov32(uint64(-fx0), absCov, adx)
+				leftCov := int32((cov32+(1<<31))>>32) * dir
 				if leftCov != 0 {
 					cellRow[0].cover += leftCov
 					maskRow[0] |= 1
-					r.edgeCells++
 				}
 				curX = 0
 				curCov = leftCov
@@ -1900,13 +1880,17 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 						cellRow[0].cover += segCov
 						cellRow[0].area += segCov * int32(fx1)
 						maskRow[0] |= 1
-						r.edgeCells++
 					}
 					return
 				}
-				covF = covPerX*(-float64(fx0)) + stepCov
+				cov32 += stepCov32
 			} else {
-				covF = covPerX * float64((int64(ex0+1)<<aaShift)-fx0)
+				d0 := uint64((int64(ex0+1) << aaShift) - fx0)
+				if useLUT {
+					cov32 = d0 * aaFullCovPerX32LUT[adx]
+				} else {
+					cov32 = ((d0 * absCov) << 32) / adx
+				}
 			}
 			endEx := ex1
 			if endEx >= w {
@@ -1920,10 +1904,10 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 					segCov = cover - curCov
 				} else {
 					nextX = int64(x+1) << aaShift
-					tc := int32(covF+0.5) * dir
+					tc := int32((cov32+(1<<31))>>32) * dir
 					segCov = tc - curCov
 					curCov = tc
-					covF += stepCov
+					cov32 += stepCov32
 				}
 				if segCov != 0 {
 					base := int64(x) << aaShift
@@ -1932,17 +1916,16 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 					cellRow[x].cover += segCov
 					cellRow[x].area += segCov * (rx0 + rx1)
 					maskRow[uint(x)>>6] |= uint64(1) << (uint(x) & 63)
-					r.edgeCells++
 				}
 				curX = nextX
 			}
 			return
 		}
-		var covF float64
+		var cov32 uint64
 		if fx0 >= maxFX {
-			covF = covPerX * (float64(fx0) - float64(maxFX))
+			cov32 = aaScaleCov32(uint64(fx0-maxFX), absCov, adx)
 			curX = maxFX
-			curCov = int32(covF+0.5) * dir
+			curCov = int32((cov32+(1<<31))>>32) * dir
 			ex0 = w - 1
 			if ex1 == ex0 {
 				if segCov := cover - curCov; segCov != 0 {
@@ -1950,13 +1933,17 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 					cellRow[ex0].cover += segCov
 					cellRow[ex0].area += segCov * (aaScale + int32(fx1-base))
 					maskRow[uint(ex0)>>6] |= uint64(1) << (uint(ex0) & 63)
-					r.edgeCells++
 				}
 				return
 			}
-			covF += stepCov
+			cov32 += stepCov32
 		} else {
-			covF = covPerX * float64(fx0-(int64(ex0)<<aaShift))
+			d0 := uint64(fx0 - (int64(ex0) << aaShift))
+			if useLUT {
+				cov32 = d0 * aaFullCovPerX32LUT[adx]
+			} else {
+				cov32 = ((d0 * absCov) << 32) / adx
+			}
 		}
 		endEx := ex1
 		if endEx < 0 {
@@ -1970,10 +1957,10 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 				segCov = cover - curCov
 			} else {
 				nextX = int64(x) << aaShift
-				tc := int32(covF+0.5) * dir
+				tc := int32((cov32+(1<<31))>>32) * dir
 				segCov = tc - curCov
 				curCov = tc
-				covF += stepCov
+				cov32 += stepCov32
 			}
 			if segCov != 0 {
 				base := int64(x) << aaShift
@@ -1982,7 +1969,6 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 				cellRow[x].cover += segCov
 				cellRow[x].area += segCov * (rx0 + rx1)
 				maskRow[uint(x)>>6] |= uint64(1) << (uint(x) & 63)
-				r.edgeCells++
 			}
 			curX = nextX
 		}
@@ -1990,15 +1976,15 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 			if remCov := cover - curCov; remCov != 0 {
 				cellRow[0].cover += remCov
 				maskRow[0] |= 1
-				r.edgeCells++
 			}
 		}
 		return
 	}
 	if fx0 < fx1 {
-		var covF float64
+		var cov32 uint64
 		if fx0 < 0 {
-			leftCov := int32(covPerX*(-float64(fx0))+0.5) * dir
+			cov32 = aaScaleCov32(uint64(-fx0), absCov, adx)
+			leftCov := int32((cov32+(1<<31))>>32) * dir
 			if leftCov != 0 {
 				r.addCell(row, 0, leftCov, 0)
 			}
@@ -2011,9 +1997,14 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 				}
 				return
 			}
-			covF = covPerX*(-float64(fx0)) + stepCov
+			cov32 += stepCov32
 		} else {
-			covF = covPerX * float64((int64(ex0+1)<<aaShift)-fx0)
+			d0 := uint64((int64(ex0+1) << aaShift) - fx0)
+			if useLUT {
+				cov32 = d0 * aaFullCovPerX32LUT[adx]
+			} else {
+				cov32 = ((d0 * absCov) << 32) / adx
+			}
 		}
 		endEx := ex1
 		if endEx >= w {
@@ -2027,10 +2018,10 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 				segCov = cover - curCov
 			} else {
 				nextX = int64(x+1) << aaShift
-				tc := int32(covF+0.5) * dir
+				tc := int32((cov32+(1<<31))>>32) * dir
 				segCov = tc - curCov
 				curCov = tc
-				covF += stepCov
+				cov32 += stepCov32
 			}
 			if segCov != 0 {
 				base := int64(x) << aaShift
@@ -2042,11 +2033,11 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 		}
 		return
 	}
-	var covF float64
+	var cov32 uint64
 	if fx0 >= maxFX {
-		covF = covPerX * (float64(fx0) - float64(maxFX))
+		cov32 = aaScaleCov32(uint64(fx0-maxFX), absCov, adx)
 		curX = maxFX
-		curCov = int32(covF+0.5) * dir
+		curCov = int32((cov32+(1<<31))>>32) * dir
 		ex0 = w - 1
 		if ex1 == ex0 {
 			if segCov := cover - curCov; segCov != 0 {
@@ -2055,9 +2046,14 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 			}
 			return
 		}
-		covF += stepCov
+		cov32 += stepCov32
 	} else {
-		covF = covPerX * float64(fx0-(int64(ex0)<<aaShift))
+		d0 := uint64(fx0 - (int64(ex0) << aaShift))
+		if useLUT {
+			cov32 = d0 * aaFullCovPerX32LUT[adx]
+		} else {
+			cov32 = ((d0 * absCov) << 32) / adx
+		}
 	}
 	endEx := ex1
 	if endEx < 0 {
@@ -2071,10 +2067,10 @@ func (r *analyticRasterizer) addScanlineSeg(row int, fx0, fx1 int64, cover int32
 			segCov = cover - curCov
 		} else {
 			nextX = int64(x) << aaShift
-			tc := int32(covF+0.5) * dir
+			tc := int32((cov32+(1<<31))>>32) * dir
 			segCov = tc - curCov
 			curCov = tc
-			covF += stepCov
+			cov32 += stepCov32
 		}
 		if segCov != 0 {
 			base := int64(x) << aaShift
@@ -2098,7 +2094,6 @@ func (r *analyticRasterizer) addCellDenseBit(row int, x, cover, area int32) {
 	r.denseCells[idx].cover += cover
 	r.denseCells[idx].area += area
 	r.rowMask[row][uint(x)>>6] |= uint64(1) << (uint(x) & 63)
-	r.edgeCells++
 }
 
 // addCellDense 向稠密数组区间模式累加单个像素面积与覆盖记录
@@ -2113,7 +2108,6 @@ func (r *analyticRasterizer) addCellDense(row int, x, cover, area int32) {
 	if x > r.rowMaxX[row] {
 		r.rowMaxX[row] = x
 	}
-	r.edgeCells++
 }
 
 // addCellSparse 向稀疏链表模式累加单个像素面积与覆盖记录
@@ -2144,6 +2138,204 @@ func (r *analyticRasterizer) addCell(row int, x, cover, area int32) {
 		return
 	}
 	r.addCellSparse(row, x, cover, area)
+}
+
+// sweepSpans 零闭包扫描活跃行活跃区间并将覆盖率跨度追加输出至调用方复用切片，彻底消除闭包捕获堆逃逸
+// 入参: rule 填充规则, dst 复用目标跨度切片
+// 返回: []aaSpan 追加后的跨度切片
+func (r *analyticRasterizer) sweepSpans(rule FillRule, dst []aaSpan) []aaSpan {
+	if r.minY >= r.maxY {
+		return dst
+	}
+	w := r.clip.Dx()
+	minX := r.clip.Min.X
+	minY := r.clip.Min.Y
+	if r.dense {
+		if r.denseBit {
+			for row := r.minY; row < r.maxY; row++ {
+				m0 := r.rowMask[row][0]
+				m1 := r.rowMask[row][1]
+				if m0|m1 == 0 {
+					continue
+				}
+				base := row * w
+				cellRow := r.denseCells[base : base+w]
+				y := int32(minY + row)
+				cover := int32(0)
+				for m0 != 0 {
+					x := bits.TrailingZeros64(m0)
+					m0 &= m0 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m0 != 0 {
+						spanEnd = bits.TrailingZeros64(m0)
+					} else if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if a == spanA {
+								dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + spanEnd), cov: a})
+								continue
+							}
+							dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + x + 1), cov: a})
+						}
+						if spanA > 0 {
+							dst = append(dst, aaSpan{y: y, x0: int32(minX + spanStart), x1: int32(minX + spanEnd), cov: spanA})
+						}
+					} else if a > 0 {
+						dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + x + 1), cov: a})
+					}
+				}
+				for m1 != 0 {
+					x := 64 + bits.TrailingZeros64(m1)
+					m1 &= m1 - 1
+					c := cellRow[x]
+					area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+					a := calcCoverage(area, rule)
+					cover += c.cover
+					spanEnd := w
+					if m1 != 0 {
+						spanEnd = 64 + bits.TrailingZeros64(m1)
+					}
+					spanStart := x + 1
+					if spanStart < spanEnd {
+						spanA := calcCoverage(cover<<(aaShift+1), rule)
+						if a > 0 {
+							if a == spanA {
+								dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + spanEnd), cov: a})
+								continue
+							}
+							dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + x + 1), cov: a})
+						}
+						if spanA > 0 {
+							dst = append(dst, aaSpan{y: y, x0: int32(minX + spanStart), x1: int32(minX + spanEnd), cov: spanA})
+						}
+					} else if a > 0 {
+						dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + x + 1), cov: a})
+					}
+				}
+			}
+			return dst
+		}
+		for row := r.minY; row < r.maxY; row++ {
+			lo := int(r.rowMinX[row])
+			hi := int(r.rowMaxX[row])
+			if lo > hi {
+				continue
+			}
+			limit := hi + 1
+			base := row * w
+			cellRow := r.denseCells[base : base+limit]
+			y := int32(minY + row)
+			cover := int32(0)
+			x := lo
+			for x < limit {
+				c := cellRow[x]
+				if c == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					x0 := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if spanA > 0 {
+						dst = append(dst, aaSpan{y: y, x0: int32(minX + x0), x1: int32(minX + x), cov: spanA})
+					}
+					continue
+				}
+				area := (cover << (aaShift + 1)) + (c.cover << (aaShift + 1)) - c.area
+				a := calcCoverage(area, rule)
+				cover += c.cover
+				x0 := x
+				x++
+				if x < limit && cellRow[x] == (denseCell{}) {
+					spanA := calcCoverage(cover<<(aaShift+1), rule)
+					spanStart := x
+					x++
+					for x < limit && cellRow[x] == (denseCell{}) {
+						x++
+					}
+					if a > 0 {
+						if a == spanA {
+							dst = append(dst, aaSpan{y: y, x0: int32(minX + x0), x1: int32(minX + x), cov: a})
+							continue
+						}
+						dst = append(dst, aaSpan{y: y, x0: int32(minX + x0), x1: int32(minX + x0 + 1), cov: a})
+					}
+					if spanA > 0 {
+						dst = append(dst, aaSpan{y: y, x0: int32(minX + spanStart), x1: int32(minX + x), cov: spanA})
+					}
+				} else if a > 0 {
+					dst = append(dst, aaSpan{y: y, x0: int32(minX + x0), x1: int32(minX + x0 + 1), cov: a})
+				}
+			}
+			if limit < w {
+				if tailA := calcCoverage(cover<<(aaShift+1), rule); tailA > 0 {
+					dst = append(dst, aaSpan{y: y, x0: int32(minX + limit), x1: int32(minX + w), cov: tailA})
+				}
+			}
+		}
+		return dst
+	}
+	for row := r.minY; row < r.maxY; row++ {
+		head := r.rowHead[row]
+		if head == -1 {
+			continue
+		}
+		rc := r.rowCells[:0]
+		for idx := head; idx != -1; idx = r.cells[idx].next {
+			rc = append(rc, r.cells[idx])
+		}
+		r.rowCells = rc
+		sortAACells(rc)
+		y := int32(minY + row)
+		cover := int32(0)
+		i := 0
+		n := len(rc)
+		for i < n {
+			x := int(rc[i].x)
+			cellCov := rc[i].cover
+			cellArea := rc[i].area
+			i++
+			for i < n && int(rc[i].x) == x {
+				cellCov += rc[i].cover
+				cellArea += rc[i].area
+				i++
+			}
+			area := (cover << (aaShift + 1)) + (cellCov << (aaShift + 1)) - cellArea
+			a := calcCoverage(area, rule)
+			cover += cellCov
+			spanEnd := w
+			if i < n {
+				if nx := int(rc[i].x); nx < spanEnd {
+					spanEnd = nx
+				}
+			}
+			spanStart := x + 1
+			if spanStart < spanEnd {
+				spanA := calcCoverage(cover<<(aaShift+1), rule)
+				if a > 0 && x >= 0 && x < w {
+					if a == spanA {
+						dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + spanEnd), cov: a})
+						continue
+					}
+					dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + x + 1), cov: a})
+				}
+				if spanA > 0 {
+					dst = append(dst, aaSpan{y: y, x0: int32(minX + spanStart), x1: int32(minX + spanEnd), cov: spanA})
+				}
+			} else if a > 0 && x >= 0 && x < w {
+				dst = append(dst, aaSpan{y: y, x0: int32(minX + x), x1: int32(minX + x + 1), cov: a})
+			}
+		}
+	}
+	return dst
 }
 
 // sweepBatch 仅扫描活跃行活跃区间并以64项内嵌批缓冲零逃逸批量回调输出覆盖率跨度

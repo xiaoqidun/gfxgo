@@ -105,7 +105,6 @@ type evaluator struct {
 	ruleStamp  []uint32
 	rulePos    []int32
 	matchStamp uint32
-	depth      int
 	steps      int
 	imageCache map[string]*gfxgo.Surface
 }
@@ -506,7 +505,7 @@ func parseColorInterpValue(raw string) (gfxgo.GradientInterpolation, bool) {
 
 // BuildScene 根据已解析的Document树按解码选项构建不可变gfxgo.Scene
 // 入参: ctx 取消上下文, opts 解码与扩展回调选项
-// 返回: *gfxgo.Scene 场景对象, error 求值、限额或取消错误
+// 返回: *gfxgo.Scene 场景对象, error 求值或取消错误
 func (d *Document) BuildScene(ctx context.Context, opts DecodeOptions) (*gfxgo.Scene, error) {
 	if d == nil || d.root == nil {
 		return nil, gfxgo.ErrInvalid
@@ -755,39 +754,31 @@ func (e *evaluator) resolveStyle(node *svgNode, parent computedStyle, chain []*s
 	return st
 }
 
-// evalNode 求值单个SVG元素，按可选Limits实施深度与展开步数约束并分派图元求值
+// evalNode 求值单个SVG元素，响应Context取消并分派图元求值
 // 入参: rec 场景录制器, node 当前节点, parent 父样式, vpW 当前视口宽, vpH 当前视口高
-// 返回: error 求值、限额或取消错误
+// 返回: error 求值或取消错误
 func (e *evaluator) evalNode(rec *gfxgo.Recorder, node *svgNode, parent computedStyle, vpW, vpH float64) error {
 	e.steps++
-	if e.opts.Limits.MaxEdges > 0 && int64(e.steps) > e.opts.Limits.MaxEdges {
-		return gfxgo.ErrLimit
-	}
 	if e.steps&127 == 0 {
 		if err := e.ctx.Err(); err != nil {
 			return err
 		}
-	}
-	if e.opts.Limits.MaxLayers > 0 && e.depth >= e.opts.Limits.MaxLayers {
-		return gfxgo.ErrLimit
 	}
 	switch node.tag {
 	case "#text", "defs", "symbol", "style", "title", "desc", "metadata", "script",
 		"lineargradient", "radialgradient", "pattern", "clippath", "mask", "filter":
 		return nil
 	}
-	e.depth++
 	prevChainLen := len(e.chain)
 	e.chain = append(e.chain, node)
 	err := e.evalNodeInChain(rec, node, parent, vpW, vpH)
 	e.chain = e.chain[:prevChainLen]
-	e.depth--
 	return err
 }
 
 // evalNodeInChain 在已入栈的祖先链上下文中求值单个SVG元素及其子树
 // 入参: rec 场景录制器, node 当前节点, parent 父样式, vpW 当前视口宽, vpH 当前视口高
-// 返回: error 求值、限额或取消错误
+// 返回: error 求值或取消错误
 func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent computedStyle, vpW, vpH float64) error {
 	st := e.resolveStyle(node, parent, e.chain)
 	if st.display == "none" || st.opacity <= 0 {
@@ -855,7 +846,7 @@ func (e *evaluator) evalNodeInChain(rec *gfxgo.Recorder, node *svgNode, parent c
 
 // buildNodeLayerSpec 按计算样式与元素局部包围盒构造图层规格（含透明度、混合模式、裁剪、软蒙版与滤镜）
 // 入参: st 元素计算样式, elemBBox 元素局部包围盒, vpW 视口宽, vpH 视口高
-// 返回: gfxgo.LayerSpec 图层规格, bool 是否需要离屏或裁剪图层, bool 是否命中空裁剪应隐藏整元素, error 解析或限额错误
+// 返回: gfxgo.LayerSpec 图层规格, bool 是否需要离屏或裁剪图层, bool 是否命中空裁剪应隐藏整元素, error 解析或取消错误
 func (e *evaluator) buildNodeLayerSpec(st computedStyle, elemBBox gfxgo.Rect, vpW, vpH float64) (gfxgo.LayerSpec, bool, bool, error) {
 	var layerSpec gfxgo.LayerSpec
 	needLayer := false
@@ -990,16 +981,15 @@ func (e *evaluator) evalNestedSVG(rec *gfxgo.Recorder, node *svgNode, st compute
 	return err
 }
 
-// evalUse 求值<use>复用元素，支持<symbol>/<svg>视口适配、可选限额约束并自动打断循环引用
+// evalUse 求值<use>复用元素，支持<symbol>/<svg>视口适配并自动打断循环引用
 // 入参: rec 场景录制器, node use节点, st 当前样式, vpW 视口宽, vpH 视口高
-// 返回: error 求值、限额或取消错误
+// 返回: error 求值或取消错误
 func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle, vpW, vpH float64) error {
 	e.steps++
-	if e.opts.Limits.MaxEdges > 0 && int64(e.steps) > e.opts.Limits.MaxEdges {
-		return gfxgo.ErrLimit
-	}
-	if e.opts.Limits.MaxLayers > 0 && e.depth >= e.opts.Limits.MaxLayers {
-		return gfxgo.ErrLimit
+	if e.steps&127 == 0 {
+		if err := e.ctx.Err(); err != nil {
+			return err
+		}
 	}
 	ref := strings.TrimPrefix(strings.TrimSpace(node.attr("href")), "#")
 	if ref == "" || e.activeIDs[ref] {
@@ -1011,10 +1001,6 @@ func (e *evaluator) evalUse(rec *gfxgo.Recorder, node *svgNode, st computedStyle
 	}
 	e.activeIDs[ref] = true
 	defer delete(e.activeIDs, ref)
-	e.depth++
-	defer func() {
-		e.depth--
-	}()
 	x, _ := parseLength(node.attr("x"), vpW, st.fontSize, e.dpi)
 	y, _ := parseLength(node.attr("y"), vpH, st.fontSize, e.dpi)
 	rec.Save()
@@ -1148,9 +1134,9 @@ func (e *evaluator) evalImage(rec *gfxgo.Recorder, node *svgNode, st computedSty
 	return nil
 }
 
-// fatalImageErr 提取需向调用方透传的上下文取消或资源限额错误，忽略一般格式损坏错误
+// fatalImageErr 提取需向调用方透传的上下文取消错误，忽略一般格式损坏错误
 // 入参: err 底层解码错误
-// 返回: error 致命错误或nil
+// 返回: error 取消错误或nil
 func (e *evaluator) fatalImageErr(err error) error {
 	if err == nil {
 		return nil
@@ -1158,38 +1144,34 @@ func (e *evaluator) fatalImageErr(err error) error {
 	if cerr := e.ctx.Err(); cerr != nil {
 		return cerr
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, gfxgo.ErrLimit) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	return nil
 }
 
-// checkImageDims 在整图分配前校验尺寸乘法不溢出并按可选DecodeOptions.Limits校验像素与内存上限
+// checkImageDims 在整图分配前校验尺寸乘法不溢出int64
 // 入参: w 图像宽度, h 图像高度, bytesPerPixel 单像素字节数
-// 返回: error 超限时返回gfxgo.ErrLimit
+// 返回: error 乘法溢出时返回gfxgo.ErrInvalid
 func (e *evaluator) checkImageDims(w, h int, bytesPerPixel int64) error {
 	if w <= 0 || h <= 0 {
 		return nil
 	}
-	if int64(w) > math.MaxInt64/int64(h) {
-		return gfxgo.ErrLimit
-	}
-	pixels := int64(w) * int64(h)
-	if e.opts.Limits.MaxPixels > 0 && pixels > e.opts.Limits.MaxPixels {
-		return gfxgo.ErrLimit
-	}
 	if bytesPerPixel <= 0 {
 		bytesPerPixel = 4
 	}
-	if e.opts.Limits.MaxMemoryBytes > 0 && pixels > e.opts.Limits.MaxMemoryBytes/bytesPerPixel {
-		return gfxgo.ErrLimit
+	if int64(w) > math.MaxInt64/int64(h) {
+		return gfxgo.ErrInvalid
+	}
+	if int64(w)*int64(h) > math.MaxInt64/bytesPerPixel {
+		return gfxgo.ErrInvalid
 	}
 	return nil
 }
 
-// loadImageSurface 优先按href缓存并解码内联data URI图像，整图分配前校验像素与内存上限并传播取消与限额错误
+// loadImageSurface 优先按href缓存并解码内联data URI图像，整图分配前校验尺寸乘法不溢出并传播取消或解码错误
 // 入参: href 图像引用地址
-// 返回: *gfxgo.Surface 图像表面, error 限额、取消或回调错误
+// 返回: *gfxgo.Surface 图像表面, error 尺寸非法、取消或回调错误
 func (e *evaluator) loadImageSurface(href string) (*gfxgo.Surface, error) {
 	if err := e.ctx.Err(); err != nil {
 		return nil, err
@@ -1817,9 +1799,6 @@ func (e *evaluator) resolveRadialGradient(node *svgNode, opacity float32, curCol
 // 入参: node pattern节点, opacity 透明度, curColor 当前color, bbox 元素包围盒, vpW 视口宽, vpH 视口高
 // 返回: gfxgo.Paint 底纹着色器, bool 是否有效, error 求值错误
 func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxgo.Color, bbox gfxgo.Rect, vpW, vpH float64) (gfxgo.Paint, bool, error) {
-	if e.opts.Limits.MaxLayers > 0 && e.depth >= e.opts.Limits.MaxLayers {
-		return gfxgo.Paint{}, false, gfxgo.ErrLimit
-	}
 	if node.id != "" && e.activeIDs[node.id] {
 		return gfxgo.Paint{}, false, nil
 	}
@@ -1827,10 +1806,6 @@ func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxg
 		e.activeIDs[node.id] = true
 		defer delete(e.activeIDs, node.id)
 	}
-	e.depth++
-	defer func() {
-		e.depth--
-	}()
 	var chain []*svgNode
 	visited := make(map[*svgNode]bool)
 	for cur := node; cur != nil && !visited[cur]; {
@@ -1936,14 +1911,13 @@ func (e *evaluator) resolvePattern(node *svgNode, opacity float32, curColor gfxg
 
 // resolveClipPath 解析<clipPath>定义及其嵌套裁剪，区分引用无效与有效但空裁剪并采用分治归并消除O(K^2)
 // 入参: id clipPath定义ID, bbox 目标元素包围盒, vpW 视口宽, vpH 视口高
-// 返回: gfxgo.Path 裁剪路径, gfxgo.FillRule 裁剪填充规则, clipResolveStatus 解析状态, error 限额或取消错误
+// 返回: gfxgo.Path 裁剪路径, gfxgo.FillRule 裁剪填充规则, clipResolveStatus 解析状态, error 取消错误
 func (e *evaluator) resolveClipPath(id string, bbox gfxgo.Rect, vpW, vpH float64) (gfxgo.Path, gfxgo.FillRule, clipResolveStatus, error) {
 	e.steps++
-	if e.opts.Limits.MaxEdges > 0 && int64(e.steps) > e.opts.Limits.MaxEdges {
-		return gfxgo.Path{}, gfxgo.FillNonZero, clipStatusInvalid, gfxgo.ErrLimit
-	}
-	if e.opts.Limits.MaxLayers > 0 && e.depth >= e.opts.Limits.MaxLayers {
-		return gfxgo.Path{}, gfxgo.FillNonZero, clipStatusInvalid, gfxgo.ErrLimit
+	if e.steps&127 == 0 {
+		if err := e.ctx.Err(); err != nil {
+			return gfxgo.Path{}, gfxgo.FillNonZero, clipStatusInvalid, err
+		}
 	}
 	if e.activeIDs[id] {
 		return gfxgo.Path{}, gfxgo.FillNonZero, clipStatusInvalid, nil
@@ -1954,10 +1928,6 @@ func (e *evaluator) resolveClipPath(id string, bbox gfxgo.Rect, vpW, vpH float64
 	}
 	e.activeIDs[id] = true
 	defer delete(e.activeIDs, id)
-	e.depth++
-	defer func() {
-		e.depth--
-	}()
 	savedChain := e.chain
 	e.chain = buildNodeChain(nil, node)
 	cpStyle := e.resolveStyle(node, defaultStyle(gfxgo.Black), e.chain)
@@ -2078,15 +2048,12 @@ func (e *evaluator) resolveClipPath(id string, bbox gfxgo.Rect, vpW, vpH float64
 	return path, rule, clipStatusValid, nil
 }
 
-// collectClipShapes 递归收集<clipPath>内全部可见基础图元与<use>引用路径，过滤display=none与visibility隐藏并受步数与取消约束
+// collectClipShapes 递归收集<clipPath>内全部可见基础图元与<use>引用路径，过滤display=none与visibility隐藏并响应取消
 // 入参: items 输出裁剪形状切片指针, parent 容器节点, parentStyle 父样式, mat 累计矩阵, vpW 视口宽, vpH 视口高
-// 返回: error 限额或取消错误
+// 返回: error 取消错误
 func (e *evaluator) collectClipShapes(items *[]clipShapeItem, parent *svgNode, parentStyle computedStyle, mat gfxgo.Matrix, vpW, vpH float64) error {
 	for _, ch := range parent.children {
 		e.steps++
-		if e.opts.Limits.MaxEdges > 0 && int64(e.steps) > e.opts.Limits.MaxEdges {
-			return gfxgo.ErrLimit
-		}
 		if e.steps&127 == 0 {
 			if err := e.ctx.Err(); err != nil {
 				return err
@@ -2147,11 +2114,8 @@ func (e *evaluator) collectClipShapes(items *[]clipShapeItem, parent *svgNode, p
 
 // resolveSoftMask 解析<mask>定义（含maskUnits范围裁剪、maskContentUnits及alpha/luminance模式）为gfxgo.SoftMask
 // 入参: id mask定义ID, bbox 目标元素包围盒, vpW 视口宽, vpH 视口高
-// 返回: *gfxgo.SoftMask 软蒙版配置, error 求值、限额或取消错误
+// 返回: *gfxgo.SoftMask 软蒙版配置, error 求值或取消错误
 func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64) (*gfxgo.SoftMask, error) {
-	if e.opts.Limits.MaxLayers > 0 && e.depth >= e.opts.Limits.MaxLayers {
-		return nil, gfxgo.ErrLimit
-	}
 	if e.activeIDs[id] {
 		return nil, nil
 	}
@@ -2161,10 +2125,6 @@ func (e *evaluator) resolveSoftMask(id string, bbox gfxgo.Rect, vpW, vpH float64
 	}
 	e.activeIDs[id] = true
 	defer delete(e.activeIDs, id)
-	e.depth++
-	defer func() {
-		e.depth--
-	}()
 	savedChain := e.chain
 	e.chain = buildNodeChain(nil, node)
 	st := e.resolveStyle(node, defaultStyle(gfxgo.Black), e.chain)

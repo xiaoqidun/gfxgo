@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"math/bits"
 	"sync"
 )
@@ -66,6 +65,7 @@ var (
 	flateDecDistExtra    = [30]uint8{0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13}
 	flateDecCodeOrder    = [19]uint8{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
 	flateFixedLitTab     [flateDecLitTabSize]uint32
+	flateFixedLitMask    uint64
 	flateFixedDistTab    [flateDecDistTabSz]uint32
 	flateGlobalDecPool   sync.Pool
 	zlibReaderGlobalPool sync.Pool
@@ -88,6 +88,7 @@ type FlateReader struct {
 	finalBlk  bool
 	storedRem int
 	useFixed  bool
+	litMask   uint64
 	litTab    [flateDecLitTabSize]uint32
 	distTab   [flateDecDistTabSz]uint32
 	codeTab   [128]uint32
@@ -121,7 +122,7 @@ func init() {
 	for i := 280; i < 288; i++ {
 		litLens[i] = 8
 	}
-	_ = buildFlateLitTable(litLens[:], &flateFixedLitTab)
+	flateFixedLitMask, _ = buildFlateLitTable(litLens[:], &flateFixedLitTab)
 	var distLens [32]uint8
 	for i := range distLens {
 		distLens[i] = 5
@@ -216,15 +217,8 @@ func ReleaseZlibReader(zr *ZlibReader) {
 // 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节
 // 返回: []byte 追加解压结果后的切片, error 解压或格式错误
 func DecompressFlateAppend(dst, src []byte) ([]byte, error) {
-	return DecompressFlateLimit(dst, src, 0)
-}
-
-// DecompressFlateLimit 将RFC 1951 DEFLATE压缩字节切片src高速解压并追加至dst返回，支持可选最大输出字节限制
-// 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
-// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回解压或格式错误
-func DecompressFlateLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	fr := AcquireFlateReader(nil)
-	out, _, err := fr.decompressSliceLimit(dst, src, maxOut)
+	out, _, err := fr.decompressSlice(dst, src)
 	ReleaseFlateReader(fr)
 	return out, err
 }
@@ -233,13 +227,6 @@ func DecompressFlateLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 // 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节
 // 返回: []byte 追加解压结果后的切片, error 头部、校验和或格式错误
 func DecompressZlibAppend(dst, src []byte) ([]byte, error) {
-	return DecompressZlibLimit(dst, src, 0)
-}
-
-// DecompressZlibLimit 将RFC 1950 zlib压缩字节切片src高速解压、执行SIMD Adler-32校验并追加至dst返回，支持可选最大输出字节限制
-// 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
-// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回头部、校验和或格式错误
-func DecompressZlibLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	if len(src) < 6 {
 		return dst, io.ErrUnexpectedEOF
 	}
@@ -252,7 +239,7 @@ func DecompressZlibLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	}
 	start := len(dst)
 	fr := AcquireFlateReader(nil)
-	out, consumed, err := fr.decompressSliceLimit(dst, src[2:], maxOut)
+	out, consumed, err := fr.decompressSlice(dst, src[2:])
 	ReleaseFlateReader(fr)
 	if err != nil {
 		return out, err
@@ -320,41 +307,75 @@ func buildFlateCodeTable(lens []uint8, tab *[128]uint32) error {
 	return nil
 }
 
-// buildFlateLitTable 构建字面量/长度两级Huffman查找表（10-bit主表+动态子表）
+// buildFlateLitTable 按流实际最大码长收缩一级查找表构建字面量/长度Huffman表（最多10-bit主表+按需动态子表）
 // 入参: lens 各符号码长切片, tab 目标查找表
-// 返回: error 码表非法错误
-func buildFlateLitTable(lens []uint8, tab *[flateDecLitTabSize]uint32) error {
+// 返回: uint64 一级查找表掩码, error 码表非法错误
+func buildFlateLitTable(lens []uint8, tab *[flateDecLitTabSize]uint32) (uint64, error) {
 	if len(lens) <= 256 || lens[256] == 0 {
-		return errFlateCorrupt
+		return 0, errFlateCorrupt
 	}
 	var count [16]int
 	total := 0
+	maxBits := 0
 	for _, l := range lens {
 		if l > 15 {
-			return errFlateCorrupt
+			return 0, errFlateCorrupt
 		}
 		if l > 0 {
 			count[l]++
 			total++
+			if int(l) > maxBits {
+				maxBits = int(l)
+			}
 		}
 	}
 	left := 1
-	for l := 1; l <= 15; l++ {
+	for l := 1; l <= maxBits; l++ {
 		left = (left << 1) - count[l]
 		if left < 0 {
-			return errFlateCorrupt
+			return 0, errFlateCorrupt
 		}
 	}
 	if left != 0 && !(total == 1 && count[1] == 1) {
-		return errFlateCorrupt
+		return 0, errFlateCorrupt
 	}
 	var nextCode [16]uint16
 	code := uint16(0)
-	for l := 1; l <= 15; l++ {
+	for l := 1; l <= maxBits; l++ {
 		code = (code + uint16(count[l-1])) << 1
 		nextCode[l] = code
 	}
-	clear(tab[:1<<flateDecLitBits])
+	rootBits := min(maxBits, flateDecLitBits)
+	rootSize := 1 << rootBits
+	rootMask := uint64(rootSize - 1)
+	clear(tab[:rootSize])
+	if maxBits <= flateDecLitBits {
+		for sym, l := range lens {
+			if l == 0 {
+				continue
+			}
+			c := nextCode[l]
+			nextCode[l]++
+			rev := int(bits.Reverse16(c) >> (16 - l))
+			var entry uint32
+			switch {
+			case sym < 256:
+				entry = (uint32(sym) << 16) | (flateDecKindLit << flateDecKindShift) | flateDecFastLitBit | uint32(l)
+			case sym == 256:
+				entry = (flateDecKindEOB << flateDecKindShift) | uint32(l)
+			case sym <= 285:
+				li := sym - 257
+				entry = (uint32(flateDecLenBase[li]) << 16) | (flateDecKindLen << flateDecKindShift) | (uint32(flateDecLenExtra[li]) << flateDecExtraShift) | uint32(l)
+			default:
+				entry = 0
+			}
+			step := 1 << l
+			for idx := rev; idx < rootSize; idx += step {
+				tab[idx] = entry
+			}
+		}
+		return rootMask, nil
+	}
 	var subMax [1 << flateDecLitBits]uint8
 	var revCodes [288]uint16
 	for sym, l := range lens {
@@ -380,7 +401,7 @@ func buildFlateLitTable(lens []uint8, tab *[flateDecLitTabSize]uint32) error {
 		sb := uint32(ml - flateDecLitBits)
 		sz := 1 << sb
 		if subOff+sz > len(tab) {
-			return errFlateCorrupt
+			return 0, errFlateCorrupt
 		}
 		clear(tab[subOff : subOff+sz])
 		tab[pref] = (uint32(subOff) << 16) | (flateDecKindSub << flateDecKindShift) | (sb << flateDecExtraShift) | flateDecLitBits
@@ -429,7 +450,7 @@ func buildFlateLitTable(lens []uint8, tab *[flateDecLitTabSize]uint32) error {
 			}
 		}
 	}
-	return nil
+	return rootMask, nil
 }
 
 // buildFlateDistTable 构建距离两级Huffman查找表（9-bit主表+动态子表），兼容RFC 1951空树与单符号树
@@ -729,17 +750,10 @@ func (f *FlateReader) Close() error {
 // 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节
 // 返回: []byte 追加解压结果后的切片, error 解压或格式错误
 func (f *FlateReader) DecompressAppend(dst, src []byte) ([]byte, error) {
-	return f.DecompressAppendLimit(dst, src, 0)
-}
-
-// DecompressAppendLimit 使用当前独占FlateReader将RFC 1951 DEFLATE字节切片高速解压并追加至dst返回，支持可选最大输出字节限制
-// 入参: dst 目标前缀切片（可为nil）, src 原始DEFLATE压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
-// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回解压或格式错误
-func (f *FlateReader) DecompressAppendLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	if f == nil {
 		return dst, ErrInvalid
 	}
-	out, _, err := f.decompressSliceLimit(dst, src, maxOut)
+	out, _, err := f.decompressSlice(dst, src)
 	return out, err
 }
 
@@ -979,13 +993,6 @@ func (z *ZlibReader) Close() error {
 // 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节
 // 返回: []byte 追加解压结果后的切片, error 头部、校验和或格式错误
 func (z *ZlibReader) DecompressAppend(dst, src []byte) ([]byte, error) {
-	return z.DecompressAppendLimit(dst, src, 0)
-}
-
-// DecompressAppendLimit 使用当前独占ZlibReader将RFC 1950 zlib字节切片高速解压、执行SIMD Adler-32校验并追加至dst返回，支持可选最大输出字节限制
-// 入参: dst 目标前缀切片（可为nil）, src 原始zlib压缩字节, maxOut 本次解压允许追加的最大字节数(<=0表示不限制)
-// 返回: []byte 追加解压结果后的切片, error 超限返回ErrLimit，其余返回头部、校验和或格式错误
-func (z *ZlibReader) DecompressAppendLimit(dst, src []byte, maxOut int64) ([]byte, error) {
 	if z == nil {
 		return dst, ErrInvalid
 	}
@@ -1003,7 +1010,7 @@ func (z *ZlibReader) DecompressAppendLimit(dst, src []byte, maxOut int64) ([]byt
 		z.fr = NewFlateReader(nil)
 	}
 	start := len(dst)
-	out, consumed, err := z.fr.decompressSliceLimit(dst, src[2:], maxOut)
+	out, consumed, err := z.fr.decompressSlice(dst, src[2:])
 	if err != nil {
 		return out, err
 	}
@@ -1344,18 +1351,22 @@ func (f *FlateReader) readDynamicTables() error {
 			i += cnt
 		}
 	}
-	if err := buildFlateLitTable(f.lengths[:hlit], &f.litTab); err != nil {
+	litMask, err := buildFlateLitTable(f.lengths[:hlit], &f.litTab)
+	if err != nil {
 		return err
 	}
+	f.litMask = litMask
 	return buildFlateDistTable(f.lengths[hlit:total], &f.distTab)
 }
 
 // decodeHuffStream 在流式输出窗口中执行汇编或无分支64-bit高速Huffman解码与LZ77拷贝，直至窗口满、块结束或出错
 func (f *FlateReader) decodeHuffStream() {
 	litTab := &f.litTab
+	litMask := f.litMask
 	distTab := &f.distTab
 	if f.useFixed {
 		litTab = &flateFixedLitTab
+		litMask = flateFixedLitMask
 		distTab = &flateFixedDistTab
 	}
 	in := f.in[:]
@@ -1382,6 +1393,7 @@ func (f *FlateReader) decodeHuffStream() {
 				nbits:   uint64(nb),
 				litTab:  &litTab[0],
 				distTab: &distTab[0],
+				litMask: litMask,
 			}
 			if simdFlateDecodeHuffFast(&st) {
 				inPos = st.inPos
@@ -1411,7 +1423,7 @@ func (f *FlateReader) decodeHuffStream() {
 						inPos += int((63 - nb) >> 3)
 						nb |= 56
 					}
-					e := litTab[bb&flateDecLitMask]
+					e := litTab[bb&litMask]
 					if int32(e) < 0 {
 						cl := uint(e & flateDecLenMask)
 						bb >>= cl
@@ -1419,7 +1431,7 @@ func (f *FlateReader) decodeHuffStream() {
 						out[w] = byte(e >> 16)
 						w++
 						hist++
-						e = litTab[bb&flateDecLitMask]
+						e = litTab[bb&litMask]
 						if int32(e) < 0 {
 							cl = uint(e & flateDecLenMask)
 							bb >>= cl
@@ -1427,7 +1439,7 @@ func (f *FlateReader) decodeHuffStream() {
 							out[w] = byte(e >> 16)
 							w++
 							hist++
-							e = litTab[bb&flateDecLitMask]
+							e = litTab[bb&litMask]
 							if int32(e) < 0 {
 								cl = uint(e & flateDecLenMask)
 								bb >>= cl
@@ -1435,7 +1447,7 @@ func (f *FlateReader) decodeHuffStream() {
 								out[w] = byte(e >> 16)
 								w++
 								hist++
-								e = litTab[bb&flateDecLitMask]
+								e = litTab[bb&litMask]
 								if int32(e) < 0 {
 									cl = uint(e & flateDecLenMask)
 									bb >>= cl
@@ -1545,7 +1557,7 @@ func (f *FlateReader) decodeHuffStream() {
 			}
 			return
 		}
-		e := litTab[bb&flateDecLitMask]
+		e := litTab[bb&litMask]
 		kind := (e >> flateDecKindShift) & flateDecKindMask
 		if kind == flateDecKindSub {
 			if nb <= flateDecLitBits {
@@ -1669,28 +1681,13 @@ func (f *FlateReader) decodeHuffStream() {
 	}
 }
 
-// decompressSliceLimit 零中间窗口直通解压内存DEFLATE切片并追加至dst，支持可选最大追加字节上限，返回新切片与已消费源字节数
-// 入参: dst 目标前缀切片, src 原始DEFLATE压缩字节, maxOut 本次允许追加的最大字节数(<=0表示不限制)
-// 返回: []byte 解压结果切片, int 已消费的src字节数, error 超限返回ErrLimit，其余返回格式或截断错误
-func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byte, int, error) {
+// decompressSlice 零中间窗口直通解压内存DEFLATE切片并追加至dst，返回新切片与已消费源字节数
+// 入参: dst 目标前缀切片, src 原始DEFLATE压缩字节
+// 返回: []byte 解压结果切片, int 已消费的src字节数, error 格式或截断错误
+func (f *FlateReader) decompressSlice(dst, src []byte) ([]byte, int, error) {
 	base := len(dst)
-	hasLimit := maxOut > 0
-	var maxEnd int
-	if hasLimit {
-		if base <= math.MaxInt-320 && maxOut <= int64(math.MaxInt-320-base) {
-			maxEnd = base + int(maxOut)
-		} else {
-			hasLimit = false
-		}
-	}
 	if cap(dst)-base < len(src)*2 {
 		grow := max(len(src)*3, 4096)
-		if hasLimit {
-			capBound := maxEnd - base + 320
-			if capBound < grow {
-				grow = capBound
-			}
-		}
 		if grow > cap(dst)-base {
 			nb := make([]byte, base, base+grow)
 			copy(nb, dst)
@@ -1723,12 +1720,6 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 			return
 		}
 		newCap := max(cap(dst)*2, len(dst)+extra+4096)
-		if hasLimit {
-			limCap := maxEnd + 320
-			if newCap > limCap {
-				newCap = max(limCap, len(dst)+extra)
-			}
-		}
 		grown := make([]byte, len(dst), newCap)
 		copy(grown, dst)
 		dst = grown
@@ -1759,9 +1750,6 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 			if uint16(blen) != ^uint16(nlen) {
 				return dst, inPos, errFlateCorrupt
 			}
-			if hasLimit && blen > maxEnd-len(dst) {
-				return dst, inPos, ErrLimit
-			}
 			if inEnd-inPos < blen {
 				return dst, inPos, io.ErrUnexpectedEOF
 			}
@@ -1772,6 +1760,7 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 			inPos += blen
 		case 1, 2:
 			litTab := &flateFixedLitTab
+			litMask := flateFixedLitMask
 			distTab := &flateFixedDistTab
 			if hdr>>1 == 2 {
 				if nb < 14 && !refill(14) {
@@ -1864,7 +1853,9 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 						i += cnt
 					}
 				}
-				if err := buildFlateLitTable(f.lengths[:hlit], &f.litTab); err != nil {
+				var err error
+				litMask, err = buildFlateLitTable(f.lengths[:hlit], &f.litTab)
+				if err != nil {
 					return dst, inPos, err
 				}
 				if err := buildFlateDistTable(f.lengths[hlit:total], &f.distTab); err != nil {
@@ -1874,18 +1865,10 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 				distTab = &f.distTab
 			}
 			for {
-				if !hasLimit || maxEnd-len(dst) > 280 {
-					ensureOut(512)
-				}
+				ensureOut(512)
 				buf := dst[:cap(dst)]
 				w := len(dst)
 				outLim := cap(dst) - 280
-				if hasLimit {
-					limFast := maxEnd - 280
-					if limFast < outLim {
-						outLim = limFast
-					}
-				}
 				blockDone := false
 				if inEnd-inPos >= 16 && w < outLim {
 					st := flateDecodeFastState{
@@ -1901,6 +1884,7 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 						nbits:   uint64(nb),
 						litTab:  &litTab[0],
 						distTab: &distTab[0],
+						litMask: litMask,
 					}
 					if simdFlateDecodeHuffFast(&st) {
 						inPos = st.inPos
@@ -1920,28 +1904,28 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 								inPos += int((63 - nb) >> 3)
 								nb |= 56
 							}
-							e := litTab[bb&flateDecLitMask]
+							e := litTab[bb&litMask]
 							if int32(e) < 0 {
 								cl := uint(e & flateDecLenMask)
 								bb >>= cl
 								nb -= cl
 								buf[w] = byte(e >> 16)
 								w++
-								e = litTab[bb&flateDecLitMask]
+								e = litTab[bb&litMask]
 								if int32(e) < 0 {
 									cl = uint(e & flateDecLenMask)
 									bb >>= cl
 									nb -= cl
 									buf[w] = byte(e >> 16)
 									w++
-									e = litTab[bb&flateDecLitMask]
+									e = litTab[bb&litMask]
 									if int32(e) < 0 {
 										cl = uint(e & flateDecLenMask)
 										bb >>= cl
 										nb -= cl
 										buf[w] = byte(e >> 16)
 										w++
-										e = litTab[bb&flateDecLitMask]
+										e = litTab[bb&litMask]
 										if int32(e) < 0 {
 											cl = uint(e & flateDecLenMask)
 											bb >>= cl
@@ -2024,7 +2008,7 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 				if blockDone {
 					break
 				}
-				if w >= cap(dst)-280 && (!hasLimit || maxEnd-w > 280) {
+				if w >= cap(dst)-280 {
 					continue
 				}
 				if nb < 15 {
@@ -2033,7 +2017,7 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 				if nb == 0 {
 					return dst, inPos, io.ErrUnexpectedEOF
 				}
-				e := litTab[bb&flateDecLitMask]
+				e := litTab[bb&litMask]
 				kind := (e >> flateDecKindShift) & flateDecKindMask
 				if kind == flateDecKindSub {
 					if nb <= flateDecLitBits {
@@ -2056,9 +2040,6 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 				nb -= cl
 				switch kind {
 				case flateDecKindLit:
-					if hasLimit && len(dst) >= maxEnd {
-						return dst, inPos, ErrLimit
-					}
 					dst = append(dst, byte(e>>16))
 				case flateDecKindEOB:
 					blockDone = true
@@ -2106,9 +2087,6 @@ func (f *FlateReader) decompressSliceLimit(dst, src []byte, maxOut int64) ([]byt
 					nb -= dex
 					if dist > len(dst)-base {
 						return dst, inPos, errFlateCorrupt
-					}
-					if hasLimit && matchLen > maxEnd-len(dst) {
-						return dst, inPos, ErrLimit
 					}
 					ensureOut(matchLen + 16)
 					w2 := len(dst)

@@ -321,7 +321,7 @@ func NewJPEGStreamEncoder(w io.Writer, width, height int, opts JPEGEncodeOptions
 	}
 	workers := opts.Workers
 	if workers <= 0 {
-		workers = min(8, runtime.GOMAXPROCS(0))
+		workers = runtime.GOMAXPROCS(0)
 	}
 	return &JPEGStreamEncoder{
 		dst:     w,
@@ -404,7 +404,7 @@ func EncodeJPEGContext(ctx context.Context, w io.Writer, img image.Image, opts J
 	mcuRows := (height + mcuH - 1) / mcuH
 	workers := opts.Workers
 	if workers <= 0 {
-		workers = min(8, runtime.GOMAXPROCS(0))
+		workers = runtime.GOMAXPROCS(0)
 	}
 	if workers > mcuRows {
 		workers = mcuRows

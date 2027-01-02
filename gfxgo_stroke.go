@@ -840,17 +840,24 @@ func computeArcSweep(n0, n1 Point, radius float64, cw bool, tol float64) (float6
 func arcSteps(sweepAbs, radius, tol float64) int {
 	maxAngle := math.Pi / 6
 	if radius > tol && tol > 0 {
-		c := max(1-tol/radius, -1)
-		maxAngle = 2 * math.Acos(c)
-		if maxAngle < 0.05 {
-			maxAngle = 0.05
+		ratio := tol / radius
+		if ratio < 1e-12 {
+			maxAngle = 2 * math.Sqrt(2*ratio)
+		} else {
+			maxAngle = 2 * math.Acos(max(1-ratio, -1))
 		}
 	}
-	steps := max(int(math.Ceil(sweepAbs/maxAngle)), 1)
-	if steps > 64 {
-		steps = 64
+	if !(maxAngle > 0) {
+		return 1
 	}
-	return steps
+	f := math.Ceil(sweepAbs / maxAngle)
+	if !math.IsInf(f, 0) && !math.IsNaN(f) && f >= 1 && f < float64(math.MaxInt32) {
+		return int(f)
+	}
+	if f >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	return 1
 }
 
 // intersectLines 求两条参数直线的交点，平行时返回false

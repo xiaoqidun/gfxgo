@@ -70,14 +70,17 @@ type Path struct {
 	data *pathData
 }
 
-// PathBuilder 提供低分配可变路径构造器，Build生成不可变Path
+// PathBuilder 提供低分配可变路径构造器，Build生成不可变Path并增量维护纯直线路径包围盒
 type PathBuilder struct {
-	verbs   []Verb
-	points  []Point
-	weights []float64
-	cur     Point
-	start   Point
-	hasCur  bool
+	verbs     []Verb
+	points    []Point
+	weights   []float64
+	cur       Point
+	start     Point
+	bounds    Rect
+	hasCur    bool
+	hasBounds bool
+	hasCurves bool
 }
 
 // svgPathParser 实现符合SVG语法的零分配数字与标志词法扫描器
@@ -536,7 +539,7 @@ func trimSegAdaptiveArcLen(seg *trimSeg, a, b, whole, tol float64, depth int) fl
 	left := trimSegGL5(seg, a, mid)
 	right := trimSegGL5(seg, mid, b)
 	combined := left + right
-	if depth >= 12 || math.Abs(combined-whole) <= tol {
+	if mid == a || mid == b || depth >= 48 || math.Abs(combined-whole) <= tol {
 		return combined
 	}
 	return trimSegAdaptiveArcLen(seg, a, mid, left, tol*0.5, depth+1) + trimSegAdaptiveArcLen(seg, mid, b, right, tol*0.5, depth+1)
@@ -1341,7 +1344,10 @@ func (b *PathBuilder) Reset() {
 	b.weights = b.weights[:0]
 	b.cur = Point{}
 	b.start = Point{}
+	b.bounds = Rect{}
 	b.hasCur = false
+	b.hasBounds = false
+	b.hasCurves = false
 }
 
 // MoveTo 开启新的子路径
@@ -1353,6 +1359,13 @@ func (b *PathBuilder) MoveTo(p Point) {
 	b.verbs = append(b.verbs, VerbMove)
 	b.points = append(b.points, p)
 	b.cur, b.start, b.hasCur = p, p, true
+	if !b.hasCurves {
+		if !b.hasBounds {
+			b.bounds, b.hasBounds = Rect{Min: p, Max: p}, true
+		} else {
+			b.bounds = b.bounds.UnionPoint(p)
+		}
+	}
 }
 
 // LineTo 绘制直线到目标点
@@ -1368,6 +1381,13 @@ func (b *PathBuilder) LineTo(p Point) {
 	b.verbs = append(b.verbs, VerbLine)
 	b.points = append(b.points, p)
 	b.cur = p
+	if !b.hasCurves {
+		if !b.hasBounds {
+			b.bounds, b.hasBounds = Rect{Min: p, Max: p}, true
+		} else {
+			b.bounds = b.bounds.UnionPoint(p)
+		}
+	}
 }
 
 // QuadTo 绘制二次贝塞尔曲线
@@ -1382,6 +1402,7 @@ func (b *PathBuilder) QuadTo(ctrl, end Point) {
 	b.verbs = append(b.verbs, VerbQuad)
 	b.points = append(b.points, ctrl, end)
 	b.cur = end
+	b.hasCurves = true
 }
 
 // CubicTo 绘制三次贝塞尔曲线
@@ -1396,6 +1417,7 @@ func (b *PathBuilder) CubicTo(c1, c2, end Point) {
 	b.verbs = append(b.verbs, VerbCubic)
 	b.points = append(b.points, c1, c2, end)
 	b.cur = end
+	b.hasCurves = true
 }
 
 // ConicTo 绘制有理二次弧（Conic）
@@ -1415,6 +1437,7 @@ func (b *PathBuilder) ConicTo(ctrl, end Point, weight float64) {
 	b.points = append(b.points, ctrl, end)
 	b.weights = append(b.weights, weight)
 	b.cur = end
+	b.hasCurves = true
 }
 
 // ArcTo 按端点参数添加精确椭圆弧段
@@ -1449,11 +1472,16 @@ func (b *PathBuilder) AddRect(r Rect) {
 	if r.Empty() {
 		return
 	}
-	b.MoveTo(r.Min)
-	b.LineTo(Point{X: r.Max.X, Y: r.Min.Y})
-	b.LineTo(r.Max)
-	b.LineTo(Point{X: r.Min.X, Y: r.Max.Y})
-	b.Close()
+	b.verbs = append(b.verbs, VerbMove, VerbLine, VerbLine, VerbLine, VerbClose)
+	b.points = append(b.points, r.Min, Point{X: r.Max.X, Y: r.Min.Y}, r.Max, Point{X: r.Min.X, Y: r.Max.Y})
+	b.cur, b.start, b.hasCur = r.Min, r.Min, true
+	if !b.hasCurves {
+		if !b.hasBounds {
+			b.bounds, b.hasBounds = r, true
+		} else {
+			b.bounds = b.bounds.UnionPoint(r.Min).UnionPoint(r.Max)
+		}
+	}
 }
 
 // AddRoundRect 追加带圆角半径的闭合矩形子路径
@@ -1554,7 +1582,11 @@ func (b *PathBuilder) Build() Path {
 		d.id = allocResourceID()
 		d.verbs = sp.verbs[:nv:nv]
 		d.points = sp.points[:np:np]
-		d.bounds = computePathBounds(d)
+		if !b.hasCurves {
+			d.bounds = b.bounds
+		} else {
+			d.bounds = computePathBounds(d)
+		}
 		return Path{data: d}
 	}
 	verbs := make([]Verb, nv)
@@ -1572,7 +1604,11 @@ func (b *PathBuilder) Build() Path {
 		points:  points,
 		weights: weights,
 	}
-	d.bounds = computePathBounds(d)
+	if !b.hasCurves {
+		d.bounds = b.bounds
+	} else {
+		d.bounds = computePathBounds(d)
+	}
 	return Path{data: d}
 }
 
@@ -1611,7 +1647,11 @@ func (b *PathBuilder) takePath() Path {
 		points:  b.points,
 		weights: b.weights,
 	}
-	d.bounds = computePathBounds(d)
+	if !b.hasCurves {
+		d.bounds = b.bounds
+	} else {
+		d.bounds = computePathBounds(d)
+	}
 	*b = PathBuilder{}
 	return Path{data: d}
 }

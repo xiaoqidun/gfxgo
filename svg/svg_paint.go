@@ -224,15 +224,18 @@ func lerpSRGBColor(a, b gfxgo.Color, t float64) gfxgo.Color {
 // 返回: []gfxgo.ColorStop 展开后的色标序列
 func sampleGradientStops(sample func(float64) gfxgo.Color) []gfxgo.ColorStop {
 	const initSegs = 16
-	const maxDepth = 4
+	const maxDepth = 12
 	const splitTol = 1.5 / 255.0
 	const mergeTol = 0.5 / 255.0
 	raw := make([]gfxgo.ColorStop, 0, 33)
 	var subdivide func(t0 float64, c0 gfxgo.Color, t1 float64, c1 gfxgo.Color, depth int)
 	subdivide = func(t0 float64, c0 gfxgo.Color, t1 float64, c1 gfxgo.Color, depth int) {
 		tm := (t0 + t1) * 0.5
+		if tm == t0 || tm == t1 {
+			return
+		}
 		cm := sample(tm)
-		if depth < maxDepth && len(raw) < 128 && maxColorDiff(cm, lerpSRGBColor(c0, c1, 0.5)) > splitTol {
+		if depth < maxDepth && maxColorDiff(cm, lerpSRGBColor(c0, c1, 0.5)) > splitTol {
 			subdivide(t0, c0, tm, cm, depth+1)
 			raw = append(raw, gfxgo.ColorStop{Offset: tm, Color: cm})
 			subdivide(tm, cm, t1, c1, depth+1)
@@ -758,7 +761,6 @@ func (e *encoder) defineRasterSoftMaskInRect(mask *gfxgo.SoftMask, totalMat gfxg
 	}
 	if err := gfxgo.Render(e.ctx, rec.Finish(), surf, gfxgo.RenderOptions{
 		Transform: xf,
-		Limits:    e.opts.FallbackLimits,
 	}); err != nil {
 		return "", false, err
 	}

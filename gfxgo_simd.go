@@ -103,10 +103,6 @@ type flateBucket4ScanState struct {
 	maxLazy     uint32
 	niceLen     uint32
 	insertLimit uint32
-	skipThresh  uint32
-	skipShift   uint32
-	maxSkipStep uint32
-	_           uint32
 }
 
 // flateChainScanState 封装Level 6..9主链LZ77汇编扫描热循环的窗口、哈希链、输出缓冲与调优参数
@@ -159,6 +155,7 @@ type flateDecodeFastState struct {
 	litTab  *uint32
 	distTab *uint32
 	status  int
+	litMask uint64
 }
 
 // boxBlurHAlpha4Args 封装4行并行Alpha8水平盒式模糊SIMD内核的行指针、累加器与步进参数
@@ -405,6 +402,30 @@ func simdPNGFilterSubUpSADGeneric(dst, cur, ref []byte, limit uint32) uint32 {
 	var sad uint32
 	for i := range n {
 		d := cur[i] - ref[i]
+		dst[i] = d
+		v := int32(int8(d))
+		m := v >> 31
+		sad += uint32((v ^ m) - m)
+		if sad >= limit {
+			return sad
+		}
+	}
+	return sad
+}
+
+// simdPNGFilterAvgFirstSADGeneric 计算PNG首行Average滤波(up=0)并累计带提前剪枝的SAD
+// 入参: dst 输出差分切片, cur 当前切片, left 左参考切片, limit 剪枝阈值
+// 返回: uint32 累计SAD(达到或超过limit时提前返回)
+func simdPNGFilterAvgFirstSADGeneric(dst, cur, left []byte, limit uint32) uint32 {
+	n := len(cur)
+	if n == 0 {
+		return 0
+	}
+	_ = dst[n-1]
+	_ = left[n-1]
+	var sad uint32
+	for i := range n {
+		d := cur[i] - (left[i] >> 1)
 		dst[i] = d
 		v := int32(int8(d))
 		m := v >> 31
@@ -1209,6 +1230,100 @@ func simdBlendNRGBABg16x16Generic(dst, src []byte, stride int, bgRGB uint32, has
 		for o := 0; o < 64; o += 4 {
 			r, g, b := blendNRGBAPixelWithBg(sRow[o], sRow[o+1], sRow[o+2], sRow[o+3], bg)
 			dRow[o], dRow[o+1], dRow[o+2], dRow[o+3] = r, g, b, 255
+		}
+	}
+}
+
+// simdBlendSolidSpanModeGeneric 以纯Go免反预乘除法8-bit整数对连续RGBA8像素执行Multiply/Screen/Darken/Lighten纯色混合
+// 入参: dst 目标行起始切片, sr/sg/sb/sa 已按覆盖率缩放的预乘源纯色通道, count 像素数, mode 混合模式
+func simdBlendSolidSpanModeGeneric(dst []byte, sr, sg, sb, sa uint8, count int, mode BlendMode) {
+	if count <= 0 || sa == 0 {
+		return
+	}
+	n := count * 4
+	_ = dst[n-1]
+	cr, cg, cb, ca := uint32(sr), uint32(sg), uint32(sb), uint32(sa)
+	if cr > ca || cg > ca || cb > ca {
+		for i := 0; i < n; i += 4 {
+			blendPixelRGBA8(dst[i:], sr, sg, sb, sa, 255, mode)
+		}
+		return
+	}
+	srcPx := cr | cg<<8 | cb<<16 | ca<<24
+	switch mode {
+	case BlendMultiply:
+		invS := 255 - ca
+		for i := 0; i < n; i += 4 {
+			da := uint32(dst[i+3])
+			if da == 0 {
+				binary.LittleEndian.PutUint32(dst[i:], srcPx)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if dr > da || dg > da || db > da {
+				blendPixelRGBA8(dst[i:], sr, sg, sb, sa, 255, mode)
+				continue
+			}
+			invD := 255 - da
+			dst[i] = uint8(div255(cr*invD + dr*invS + cr*dr))
+			dst[i+1] = uint8(div255(cg*invD + dg*invS + cg*dg))
+			dst[i+2] = uint8(div255(cb*invD + db*invS + cb*db))
+			dst[i+3] = uint8(ca + da - div255(ca*da))
+		}
+	case BlendScreen:
+		for i := 0; i < n; i += 4 {
+			da := uint32(dst[i+3])
+			if da == 0 {
+				binary.LittleEndian.PutUint32(dst[i:], srcPx)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if dr > da || dg > da || db > da {
+				blendPixelRGBA8(dst[i:], sr, sg, sb, sa, 255, mode)
+				continue
+			}
+			dst[i] = uint8(cr + dr - div255(cr*dr))
+			dst[i+1] = uint8(cg + dg - div255(cg*dg))
+			dst[i+2] = uint8(cb + db - div255(cb*db))
+			dst[i+3] = uint8(ca + da - div255(ca*da))
+		}
+	case BlendDarken:
+		for i := 0; i < n; i += 4 {
+			da := uint32(dst[i+3])
+			if da == 0 {
+				binary.LittleEndian.PutUint32(dst[i:], srcPx)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if dr > da || dg > da || db > da {
+				blendPixelRGBA8(dst[i:], sr, sg, sb, sa, 255, mode)
+				continue
+			}
+			dst[i] = uint8(cr + dr - div255(max(cr*da, dr*ca)))
+			dst[i+1] = uint8(cg + dg - div255(max(cg*da, dg*ca)))
+			dst[i+2] = uint8(cb + db - div255(max(cb*da, db*ca)))
+			dst[i+3] = uint8(ca + da - div255(ca*da))
+		}
+	case BlendLighten:
+		for i := 0; i < n; i += 4 {
+			da := uint32(dst[i+3])
+			if da == 0 {
+				binary.LittleEndian.PutUint32(dst[i:], srcPx)
+				continue
+			}
+			dr, dg, db := uint32(dst[i]), uint32(dst[i+1]), uint32(dst[i+2])
+			if dr > da || dg > da || db > da {
+				blendPixelRGBA8(dst[i:], sr, sg, sb, sa, 255, mode)
+				continue
+			}
+			dst[i] = uint8(cr + dr - div255(min(cr*da, dr*ca)))
+			dst[i+1] = uint8(cg + dg - div255(min(cg*da, dg*ca)))
+			dst[i+2] = uint8(cb + db - div255(min(cb*da, db*ca)))
+			dst[i+3] = uint8(ca + da - div255(ca*da))
+		}
+	default:
+		for i := 0; i < n; i += 4 {
+			blendPixelRGBA8(dst[i:], sr, sg, sb, sa, 255, mode)
 		}
 	}
 }

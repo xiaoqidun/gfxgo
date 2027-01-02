@@ -81,6 +81,11 @@ func pngRowNoneSADAVX2(cur *byte, n int, limit uint32) uint32
 //go:noescape
 func pngFilterSubUpSADAVX2(dst, cur, ref *byte, n int, limit uint32) uint32
 
+// pngFilterAvgFirstSADAVX2 使用AVX2内核按64字节步进计算首行Average滤波并累计带剪枝SAD
+//
+//go:noescape
+func pngFilterAvgFirstSADAVX2(dst, cur, left *byte, n int, limit uint32) uint32
+
 // pngFilterAvgSADAVX2 使用AVX2内核按64字节步进计算Average滤波并累计带剪枝SAD
 //
 //go:noescape
@@ -210,6 +215,11 @@ func blendPremulBg16x16AVX2(dst, src *byte, stride int, bgRGB uint32, white uint
 //
 //go:noescape
 func blendNRGBABg16x16AVX2(dst, src *byte, stride int, bgRGB uint32, hasBg uint32)
+
+// blendSolidSpanModeAVX2 使用AVX2 8像素内核对纯色预乘RGBA8跨度执行Multiply/Screen/Darken/Lighten无除法合成，遇超亮目标像素提前返回已处理像素数
+//
+//go:noescape
+func blendSolidSpanModeAVX2(dst *byte, srcRGBA uint32, count int, mode uint32) int
 
 // blendRowModeAVX2 使用AVX2内核对预乘RGBA8像素行执行支持opByte的12种高频混合模式合成，遇超亮像素提前返回已处理像素数
 //
@@ -587,6 +597,27 @@ func simdPNGFilterSubUpSAD(dst, cur, ref []byte, limit uint32) uint32 {
 		return sad
 	}
 	return sad + simdPNGFilterSubUpSADGeneric(dst[vecN:], cur[vecN:], ref[vecN:], limit-sad)
+}
+
+// simdPNGFilterAvgFirstSAD 优先通过AVX2内核计算首行Average滤波与带提前剪枝的SAD
+// 入参: dst 输出差分切片, cur 当前切片, left 左参考切片, limit 剪枝阈值
+// 返回: uint32 累计SAD
+func simdPNGFilterAvgFirstSAD(dst, cur, left []byte, limit uint32) uint32 {
+	n := len(cur)
+	if n == 0 {
+		return 0
+	}
+	if !simdHasAVX2 || n < 32 {
+		return simdPNGFilterAvgFirstSADGeneric(dst, cur, left, limit)
+	}
+	_ = dst[n-1]
+	_ = left[n-1]
+	vecN := n &^ 31
+	sad := pngFilterAvgFirstSADAVX2(&dst[0], &cur[0], &left[0], vecN, limit)
+	if sad >= limit || vecN == n {
+		return sad
+	}
+	return sad + simdPNGFilterAvgFirstSADGeneric(dst[vecN:], cur[vecN:], left[vecN:], limit-sad)
 }
 
 // simdPNGFilterAvgSAD 优先通过AVX2内核计算Average滤波与带提前剪枝的SAD
@@ -1047,6 +1078,47 @@ func simdBlendNRGBABg16x16(dst, src []byte, stride int, bgRGB uint32, hasBg bool
 		bgFlag = 1
 	}
 	blendNRGBABg16x16AVX2(&dst[0], &src[0], stride, bgRGB, bgFlag)
+}
+
+// simdBlendSolidSpanMode 优先通过AVX2 8像素无除法内核执行纯色Multiply/Screen/Darken/Lighten混合，遇超亮像素自动分段回退精确标量
+// 入参: dst 目标行起始切片, sr/sg/sb/sa 预乘纯色通道, count 像素数, mode 混合模式
+func simdBlendSolidSpanMode(dst []byte, sr, sg, sb, sa uint8, count int, mode BlendMode) {
+	if count <= 0 || sa == 0 {
+		return
+	}
+	var m uint32
+	switch mode {
+	case BlendMultiply:
+		m = 0
+	case BlendScreen:
+		m = 1
+	case BlendDarken:
+		m = 2
+	case BlendLighten:
+		m = 3
+	default:
+		simdBlendSolidSpanModeGeneric(dst, sr, sg, sb, sa, count, mode)
+		return
+	}
+	if !simdHasAVX2 || count < 8 || sr > sa || sg > sa || sb > sa {
+		simdBlendSolidSpanModeGeneric(dst, sr, sg, sb, sa, count, mode)
+		return
+	}
+	_ = dst[count*4-1]
+	srcRGBA := uint32(sr) | uint32(sg)<<8 | uint32(sb)<<16 | uint32(sa)<<24
+	i := 0
+	for i+8 <= count {
+		remVec := (count - i) &^ 7
+		done := blendSolidSpanModeAVX2(&dst[i*4], srcRGBA, remVec, m)
+		i += done
+		if done < remVec {
+			simdBlendSolidSpanModeGeneric(dst[i*4:], sr, sg, sb, sa, 8, mode)
+			i += 8
+		}
+	}
+	if i < count {
+		simdBlendSolidSpanModeGeneric(dst[i*4:], sr, sg, sb, sa, count-i, mode)
+	}
 }
 
 // simdBlendRowMode 优先通过AVX2内核对RGBA8预乘行执行支持opByte的12种高频混合模式合成，遇超亮像素自动分段回退精确标量

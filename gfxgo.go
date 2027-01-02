@@ -35,7 +35,6 @@ const (
 // 公共错误定义与全局资源标识计数器
 var (
 	ErrInvalid     = errors.New("invalid argument")
-	ErrLimit       = errors.New("resource limit exceeded")
 	ErrUnsupported = errors.New("unsupported operation")
 	nextResourceID atomic.Uint64
 )

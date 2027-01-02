@@ -103,23 +103,39 @@ func AcquireFlateWriter(w io.Writer, level int) *FlateWriter {
 	return newPNGFlateWriter(w, level)
 }
 
-// ReleaseFlateWriter 解绑输出流并归还FlateWriter至有界常驻热槽或溢流复用池
+// ReleaseFlateWriter 解绑输出流、释放一次性超大峰值切片交GC并归还FlateWriter至有界常驻热槽或溢流复用池
 // 入参: fw 压缩器实例
 func ReleaseFlateWriter(fw *FlateWriter) {
 	if fw == nil {
 		return
 	}
-	if cap(fw.seqs) > 32768 {
-		fw.seqs = make([]pngFlateLZSeq, 0, pngFlateInitSeqCap)
+	if cap(fw.seqs) > pngFlateMaxSeqs*4 {
+		fw.seqs = nil
 	} else {
 		fw.seqs = fw.seqs[:0]
 	}
-	if cap(fw.lits) > 98304 {
-		fw.lits = make([]byte, 0, pngFlateInitLitCap)
+	if cap(fw.lits) > 256<<10 {
+		fw.lits = nil
 	} else {
 		fw.lits = fw.lits[:0]
 	}
-	fw.reset(io.Discard)
+	if fw.level < 6 && fw.prev != nil {
+		fw.prev = nil
+	}
+	fw.bw.reset(io.Discard)
+	fw.clearHashes()
+	fw.pos = 0
+	fw.filled = 0
+	fw.blockStart = 0
+	fw.pendingLit = 0
+	fw.minCand = 0
+	fw.rowStride = 0
+	fw.lastDist = 0
+	fw.winBase = 0
+	fw.miss = 0
+	fw.canStore = true
+	fw.usedStored = false
+	fw.closed = false
 	flateGlobalWriterPool.put(fw)
 }
 

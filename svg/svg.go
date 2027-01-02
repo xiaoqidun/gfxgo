@@ -66,17 +66,16 @@ type PathMergeOptions struct {
 
 // EncodeOptions 配置SVG 2矢量导出尺寸、单位、变换、背景、精度、光栅回退、路径合并、元数据与资源外置钩子
 type EncodeOptions struct {
-	Width          float64
-	Height         float64
-	Unit           string
-	Transform      gfxgo.Matrix
-	Background     *gfxgo.Color
-	Precision      int
-	FallbackDPI    float64
-	FallbackLimits gfxgo.Limits
-	PathMerge      PathMergeOptions
-	Metadata       string
-	ImageHref      func(surface *gfxgo.Surface) (string, error)
+	Width       float64
+	Height      float64
+	Unit        string
+	Transform   gfxgo.Matrix
+	Background  *gfxgo.Color
+	Precision   int
+	FallbackDPI float64
+	PathMerge   PathMergeOptions
+	Metadata    string
+	ImageHref   func(surface *gfxgo.Surface) (string, error)
 }
 
 // TextSpan 描述SVG文本元素解析后的位置、排版样式与原始文本内容
@@ -105,12 +104,11 @@ type ForeignObject struct {
 	RawXML []byte
 }
 
-// DecodeOptions 配置SVG解析与场景构建的物理分辨率、默认视口、资源限额、继承色与可选扩展回调
+// DecodeOptions 配置SVG解析与场景构建的物理分辨率、默认视口、继承色与可选扩展回调
 type DecodeOptions struct {
 	DPI                  float64
 	DefaultWidth         float64
 	DefaultHeight        float64
-	Limits               gfxgo.Limits
 	CurrentColor         *gfxgo.Color
 	ResolveImage         func(ctx context.Context, href string) (*gfxgo.Surface, error)
 	ResolveText          func(ctx context.Context, span TextSpan) (gfxgo.Path, error)
@@ -2164,21 +2162,7 @@ func (e *encoder) encodeSurfacePNGDataURI(s *gfxgo.Surface) (string, error) {
 	}
 }
 
-// fallbackMaxPixels 遵循gfxgo.Limits零值不限制契约推导单次局部光栅回退的最大像素上限（仅做平台溢出防护）
-// 返回: int64 最大像素面积上限
-func (e *encoder) fallbackMaxPixels() int64 {
-	maxPx := fallbackPlatformMaxPixels
-	if e.opts.FallbackLimits.MaxPixels > 0 {
-		maxPx = min(maxPx, e.opts.FallbackLimits.MaxPixels)
-	}
-	if e.opts.FallbackLimits.MaxMemoryBytes > 0 {
-		memPx := max(e.opts.FallbackLimits.MaxMemoryBytes/8, 1)
-		maxPx = min(maxPx, memPx)
-	}
-	return max(maxPx, 1)
-}
-
-// computeFallbackRasterDims 按回退DPI真实缩放比与可选安全预算计算局部光栅化像素尺寸与缩放倍率
+// computeFallbackRasterDims 按回退DPI真实缩放比与平台寻址溢出保护计算局部光栅化像素尺寸与缩放倍率
 // 入参: bounds 设备空间包围盒
 // 返回: int 像素宽, int 像素高, float64 缩放倍率
 func (e *encoder) computeFallbackRasterDims(bounds gfxgo.Rect) (int, int, float64) {
@@ -2190,7 +2174,7 @@ func (e *encoder) computeFallbackRasterDims(bounds gfxgo.Rect) (int, int, float6
 	if !(scale > 0) || math.IsInf(scale, 0) {
 		return 0, 0, 0
 	}
-	maxPx := e.fallbackMaxPixels()
+	maxPx := max(fallbackPlatformMaxPixels, 1)
 	fw := w * scale
 	fh := h * scale
 	if fw > math.MaxInt32 {
@@ -2289,7 +2273,7 @@ func (e *encoder) rasterizeStrokeFallback(path gfxgo.Path, style gfxgo.StrokeSty
 	return e.rasterizeSceneFallback(rec.Finish(), clipped, false, nil)
 }
 
-// rasterizeSceneFallback 在指定设备区域内按安全预算光栅化局部或整场场景并输出为内联或外置image元素
+// rasterizeSceneFallback 在指定设备区域内光栅化局部或整场场景并输出为内联或外置image元素
 // 入参: scene 源场景, bounds 设备坐标区域, applyRootMat 是否叠乘编码器根变换矩阵, bg 可选背景色
 // 返回: error 导出或取消错误
 func (e *encoder) rasterizeSceneFallback(scene *gfxgo.Scene, bounds gfxgo.Rect, applyRootMat bool, bg *gfxgo.Color) error {
@@ -2327,7 +2311,6 @@ func (e *encoder) rasterizeSceneFallback(scene *gfxgo.Scene, bounds gfxgo.Rect, 
 	if err := gfxgo.Render(e.ctx, scene, surf, gfxgo.RenderOptions{
 		Transform:  xf,
 		Background: bg,
-		Limits:     e.opts.FallbackLimits,
 	}); err != nil {
 		return err
 	}

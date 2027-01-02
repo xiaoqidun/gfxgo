@@ -89,6 +89,13 @@ func simdPNGFilterSubUpSAD(dst, cur, ref []byte, limit uint32) uint32 {
 	return simdPNGFilterSubUpSADGeneric(dst, cur, ref, limit)
 }
 
+// simdPNGFilterAvgFirstSAD 调度纯Go回退首行Average滤波与剪枝SAD计算
+// 入参: dst 输出差分切片, cur 当前切片, left 左参考切片, limit 剪枝阈值
+// 返回: uint32 累计SAD
+func simdPNGFilterAvgFirstSAD(dst, cur, left []byte, limit uint32) uint32 {
+	return simdPNGFilterAvgFirstSADGeneric(dst, cur, left, limit)
+}
+
 // simdPNGFilterAvgSAD 调度纯Go回退Average滤波与剪枝SAD计算
 // 入参: dst 输出差分切片, cur 当前切片, left 左参考切片, up 上参考切片, limit 剪枝阈值
 // 返回: uint32 累计SAD
@@ -249,6 +256,12 @@ func simdBlendPremulBg16x16(dst, src []byte, stride int, bgRGB uint32, white boo
 // 入参: dst 目标1024字节缓冲, src 宏块左上角起点切片, stride 源行跨度, bgRGB 打包背景色, hasBg 是否启用背景色
 func simdBlendNRGBABg16x16(dst, src []byte, stride int, bgRGB uint32, hasBg bool) {
 	simdBlendNRGBABg16x16Generic(dst, src, stride, bgRGB, hasBg)
+}
+
+// simdBlendSolidSpanMode 调度纯Go回退纯色Multiply/Screen/Darken/Lighten无除法行混合
+// 入参: dst 目标行起始切片, sr/sg/sb/sa 预乘纯色通道, count 像素数, mode 混合模式
+func simdBlendSolidSpanMode(dst []byte, sr, sg, sb, sa uint8, count int, mode BlendMode) {
+	simdBlendSolidSpanModeGeneric(dst, sr, sg, sb, sa, count, mode)
 }
 
 // simdBlendRowMode 调度纯Go回退支持opByte的12种高频混合模式行合成

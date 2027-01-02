@@ -76,7 +76,7 @@ func isXMLNamespace(space string) bool {
 
 // parseSVGDocument 流式解析SVG XML文档为只读Document对象并索引全部id定义与样式规则
 // 入参: ctx 取消上下文, r SVG输入流, opts 解析选项
-// 返回: *Document 已解析文档, error 解析、限额或取消错误
+// 返回: *Document 已解析文档, error 解析或取消错误
 func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Document, error) {
 	if r == nil {
 		return nil, gfxgo.ErrInvalid
@@ -127,9 +127,6 @@ func parseSVGDocument(ctx context.Context, r io.Reader, opts DecodeOptions) (*Do
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if opts.Limits.MaxLayers > 0 && len(stack) >= opts.Limits.MaxLayers {
-				return nil, gfxgo.ErrLimit
-			}
 			tag := strings.ToLower(t.Name.Local)
 			node := &svgNode{tag: tag}
 			if len(t.Attr) > 0 {

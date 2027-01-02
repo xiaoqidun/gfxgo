@@ -16,6 +16,7 @@ package gfxgo
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"slices"
 )
@@ -186,17 +187,15 @@ type meshBVHNode struct {
 
 // meshBVH 保存只读网格加速结构，支持多瓦片并发无锁查询且严格保序覆盖
 type meshBVH struct {
-	tris     []meshTriAccel
-	nodes    []meshBVHNode
-	bg       *Color
-	budget   *budget
-	memBytes int64
+	tris  []meshTriAccel
+	nodes []meshBVHNode
+	bg    *Color
 }
 
-// meshBuildState 跟踪网格细分与BVH构建期间的预算记账与取消错误
+// meshBuildState 跟踪网格细分与BVH构建期间的取消状态
 type meshBuildState struct {
-	b            *budget
-	reportedTris int64
+	ctx          context.Context
+	reportedTris int
 	err          error
 }
 
@@ -560,19 +559,19 @@ func evalGradientColor(g *GradientSpec, t float64) Color {
 // 入参: m 网格渐变参数, tol 曲面细分几何平直度容差
 // 返回: *meshBVH 只读网格加速结构
 func buildMeshBVH(m *MeshSpec, tol float64) *meshBVH {
-	bvh, _ := buildMeshBVHBudget(nil, m, tol)
+	bvh, _ := buildMeshBVHContext(nil, m, tol)
 	return bvh
 }
 
-// buildMeshBVHBudget 在可选预算与取消上下文约束下将网格展开并构建保序BVH加速结构
-// 入参: b 可选预算跟踪器, m 网格渐变参数, tol 曲面细分几何平直度容差
-// 返回: *meshBVH 只读网格加速结构, error 取消或预算错误
-func buildMeshBVHBudget(b *budget, m *MeshSpec, tol float64) (*meshBVH, error) {
+// buildMeshBVHContext 在取消上下文约束下将网格展开并构建保序BVH加速结构
+// 入参: ctx 可选取消Context, m 网格渐变参数, tol 曲面细分几何平直度容差
+// 返回: *meshBVH 只读网格加速结构, error 取消错误
+func buildMeshBVHContext(ctx context.Context, m *MeshSpec, tol float64) (*meshBVH, error) {
 	if m == nil {
 		return nil, nil
 	}
-	if b != nil {
-		if err := b.checkContext(); err != nil {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
@@ -582,50 +581,15 @@ func buildMeshBVHBudget(b *budget, m *MeshSpec, tol float64) (*meshBVH, error) {
 	if tol <= 0 {
 		tol = 0.25
 	}
-	const meshTriAccelBytes = 216
-	const meshBVHNodeBytes = 40
 	initCap := min(len(m.Triangles)+min(len(m.Patches), 4096)*16, 65536)
 	bvh := &meshBVH{
-		tris:   make([]meshTriAccel, 0, initCap),
-		bg:     m.Background,
-		budget: b,
+		tris: make([]meshTriAccel, 0, initCap),
+		bg:   m.Background,
 	}
-	st := &meshBuildState{b: b}
-	flushBudget := func(force bool) bool {
-		if st.err != nil {
-			return false
-		}
-		if st.b == nil {
-			return true
-		}
-		cur := int64(len(bvh.tris))
-		delta := cur - st.reportedTris
-		if !force && delta < 64 {
-			return true
-		}
-		if err := st.b.checkContext(); err != nil {
-			st.err = err
-			return false
-		}
-		if delta > 0 {
-			if err := st.b.addEdges(delta * 3); err != nil {
-				st.err = err
-				return false
-			}
-			mem := delta * meshTriAccelBytes
-			if err := st.b.addMemory(mem); err != nil {
-				st.err = err
-				return false
-			}
-			bvh.memBytes += mem
-			st.reportedTris = cur
-		}
-		return true
-	}
+	st := &meshBuildState{ctx: ctx}
 	for i, tri := range m.Triangles {
-		if b != nil && i&63 == 0 {
-			if err := b.checkContext(); err != nil {
-				bvh.release()
+		if ctx != nil && i&63 == 0 {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
@@ -635,23 +599,17 @@ func buildMeshBVHBudget(b *budget, m *MeshSpec, tol float64) (*meshBVH, error) {
 			cb := m.SampleTriangle(i, 1, 0)
 			cc := m.SampleTriangle(i, 0, 1)
 			triangulateSampledTriangle(bvh, st, i, tri.A.Pos, tri.B.Pos, tri.C.Pos, ca, cb, cc, m.SampleTriangle, 0, 0, 1, 0, 0, 1, 0, &emitted)
-			if !flushBudget(false) {
-				bvh.release()
+			if st.err != nil {
 				return nil, st.err
 			}
 			continue
 		}
 		bvh.appendTriangle(tri.A, tri.B, tri.C)
-		if !flushBudget(false) {
-			bvh.release()
-			return nil, st.err
-		}
 	}
 	flatLimit := tol * 8
 	for i, patch := range m.Patches {
-		if b != nil && i&15 == 0 {
-			if err := b.checkContext(); err != nil {
-				bvh.release()
+		if ctx != nil && i&15 == 0 {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
@@ -664,30 +622,21 @@ func buildMeshBVHBudget(b *budget, m *MeshSpec, tol float64) (*meshBVH, error) {
 			}
 		}
 		triangulateMeshPatch(bvh, st, i, patch.Points, cols, m.SamplePatch, 0, 1, 0, 1, flatLimit, 0, &emitted)
-		if !flushBudget(false) {
-			bvh.release()
+		if st.err != nil {
 			return nil, st.err
 		}
 	}
-	if !flushBudget(true) {
-		bvh.release()
-		return nil, st.err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	if len(bvh.tris) > 8 {
 		nodeCap := len(bvh.tris)/4 + 2
-		if b != nil {
-			nodeMem := int64(nodeCap) * meshBVHNodeBytes
-			if err := b.addMemory(nodeMem); err != nil {
-				bvh.release()
-				return nil, err
-			}
-			bvh.memBytes += nodeMem
-		}
 		bvh.nodes = make([]meshBVHNode, 0, nodeCap)
 		bvh.buildNode(0, len(bvh.tris))
 	}
-	if err := bvh.markUnoccluded(b); err != nil {
-		bvh.release()
+	if err := bvh.markUnoccluded(ctx); err != nil {
 		return nil, err
 	}
 	return bvh, nil
@@ -763,14 +712,14 @@ func newMeshSpanCursor(bvh *meshBVH, dx, dy float64) meshSpanCursor {
 }
 
 // triangulateSampledTriangle 对带参数采样回调的三角形递归透传已求值顶点与中点颜色并按预乘颜色误差自适应细分
-// 入参: dst 网格加速构造器, st 预算状态, triIdx 源三角形索引, pa/pb/pc 三顶点位置, ca/cb/cc 已求值顶点颜色, sampleFn 参数采样回调, ua/va/ub/vb/uc/vc 三顶点参数坐标, depth 递归深度, emitted 已输出计数
+// 入参: dst 网格加速构造器, st 构网取消状态, triIdx 源三角形索引, pa/pb/pc 三顶点位置, ca/cb/cc 已求值顶点颜色, sampleFn 参数采样回调, ua/va/ub/vb/uc/vc 三顶点参数坐标, depth 递归深度, emitted 已输出计数
 func triangulateSampledTriangle(dst *meshBVH, st *meshBuildState, triIdx int, pa, pb, pc Point, ca, cb, cc Color, sampleFn func(int, float64, float64) Color, ua, va, ub, vb, uc, vc float64, depth int, emitted *int) {
 	if st != nil && st.err != nil {
 		return
 	}
 	if depth < 4 && *emitted < 16384 {
-		if st != nil && st.b != nil && (*emitted)&63 == 0 {
-			if err := st.b.checkContext(); err != nil {
+		if st != nil && st.ctx != nil && (*emitted)&63 == 0 {
+			if err := st.ctx.Err(); err != nil {
 				st.err = err
 				return
 			}
@@ -812,13 +761,13 @@ func triangulateSampledTriangle(dst *meshBVH, st *meshBuildState, triIdx int, pa
 }
 
 // triangulateMeshPatch 按二阶导数平直度与可选函数预乘颜色误差自适应细分双三次曲面片并递归透传已求值角点与中点颜色
-// 入参: dst 网格加速构造器, st 预算状态, patchIdx 曲面片索引, pts 4x4控制点网格, cols 四角颜色（sampleFn非nil时为当前子片已求值四角颜色）, sampleFn 可选参数颜色回调, u0 起始u, u1 结束u, v0 起始v, v1 结束v, flatLimit 平直度阈值, depth 递归深度, emitted 已输出计数
+// 入参: dst 网格加速构造器, st 构网取消状态, patchIdx 曲面片索引, pts 4x4控制点网格, cols 四角颜色（sampleFn非nil时为当前子片已求值四角颜色）, sampleFn 可选参数颜色回调, u0 起始u, u1 结束u, v0 起始v, v1 结束v, flatLimit 平直度阈值, depth 递归深度, emitted 已输出计数
 func triangulateMeshPatch(dst *meshBVH, st *meshBuildState, patchIdx int, pts [4][4]Point, cols [2][2]Color, sampleFn func(int, float64, float64) Color, u0, u1, v0, v1, flatLimit float64, depth int, emitted *int) {
 	if st != nil && st.err != nil {
 		return
 	}
-	if st != nil && st.b != nil && (*emitted)&63 == 0 {
-		if err := st.b.checkContext(); err != nil {
+	if st != nil && st.ctx != nil && (*emitted)&63 == 0 {
+		if err := st.ctx.Err(); err != nil {
 			st.err = err
 			return
 		}
@@ -1054,49 +1003,24 @@ func packPremulColorRGBA8(pm Color) uint32 {
 	return r | g<<8 | b<<16 | a<<24
 }
 
-// release 归还网格BVH记账的临时预算内存
-func (m *meshBVH) release() {
-	if m == nil {
-		return
-	}
-	if m.budget != nil && m.memBytes > 0 {
-		m.budget.releaseMemory(m.memBytes)
-	}
-	m.budget = nil
-	m.memBytes = 0
-}
-
-// appendTriangleChecked 追加三角形并按批量节奏检查预算与取消状态
-// 入参: st 预算状态, a 顶点A, b 顶点B, c 顶点C
+// appendTriangleChecked 追加三角形并按批量节奏检查取消状态
+// 入参: st 构建状态, a 顶点A, b 顶点B, c 顶点C
 func (m *meshBVH) appendTriangleChecked(st *meshBuildState, a, b, c MeshVertex) {
 	if st != nil && st.err != nil {
 		return
 	}
 	m.appendTriangle(a, b, c)
-	if st == nil || st.b == nil {
+	if st == nil || st.ctx == nil {
 		return
 	}
-	cur := int64(len(m.tris))
-	delta := cur - st.reportedTris
-	if delta < 64 {
+	cur := len(m.tris)
+	if cur-st.reportedTris < 64 {
 		return
 	}
-	if err := st.b.checkContext(); err != nil {
-		st.err = err
-		return
-	}
-	if err := st.b.addEdges(delta * 3); err != nil {
-		st.err = err
-		return
-	}
-	const meshTriAccelBytes = 216
-	mem := delta * meshTriAccelBytes
-	if err := st.b.addMemory(mem); err != nil {
-		st.err = err
-		return
-	}
-	m.memBytes += mem
 	st.reportedTris = cur
+	if err := st.ctx.Err(); err != nil {
+		st.err = err
+	}
 }
 
 // appendTriangle 预计算单个三角形的重心系数、预乘差分颜色与外扩包围盒并追加到加速列表
@@ -1143,9 +1067,9 @@ func (m *meshBVH) appendTriangle(a, b, c MeshVertex) {
 }
 
 // markUnoccluded 借助meshBVH剪枝标记全部严格不被更晚三角形内部重叠的三角形，供扫描线沿X增量步进免查BVH
-// 入参: b 可选预算跟踪器用于响应取消
+// 入参: ctx 可选取消Context
 // 返回: error 取消错误
-func (b *meshBVH) markUnoccluded(bd *budget) error {
+func (b *meshBVH) markUnoccluded(ctx context.Context) error {
 	n := len(b.tris)
 	if n == 0 {
 		return nil
@@ -1155,8 +1079,8 @@ func (b *meshBVH) markUnoccluded(bd *budget) error {
 		return nil
 	}
 	for i := range n - 1 {
-		if bd != nil && i&63 == 0 {
-			if err := bd.checkContext(); err != nil {
+		if ctx != nil && i&63 == 0 {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}

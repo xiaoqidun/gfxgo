@@ -1179,6 +1179,14 @@ func (hs *pngFlateHuffScratch) writeOptimalBlock(bw *pngFlateBitWriter, seqs []p
 
 // ensureTables 按当前压缩级别按需分配3B哈希表与回溯链表，避免低压缩级别浪费L2缓存与堆内存
 func (w *FlateWriter) ensureTables() {
+	if w.level > 0 {
+		if cap(w.seqs) == 0 {
+			w.seqs = make([]pngFlateLZSeq, 0, pngFlateInitSeqCap)
+		}
+		if cap(w.lits) == 0 {
+			w.lits = make([]byte, 0, pngFlateInitLitCap)
+		}
+	}
 	if w.level >= 4 && w.head3 == nil {
 		w.head3 = new([pngFlateHash3Size]uint16)
 	}
@@ -1493,14 +1501,14 @@ func (w *FlateWriter) maybeSlideWindow() {
 func (w *FlateWriter) ensureBlockCap(segLen int) {
 	needSeqs := len(w.seqs) + (segLen+pngFlateRowAhead)/3 + 16
 	if cap(w.seqs) < needSeqs {
-		nc := max(needSeqs, cap(w.seqs)*2)
+		nc := max(needSeqs, min(cap(w.seqs)*2, pngFlateMaxSeqs*2))
 		ns := make([]pngFlateLZSeq, len(w.seqs), nc)
 		copy(ns, w.seqs)
 		w.seqs = ns
 	}
 	needLits := len(w.lits) + segLen + pngFlateRowAhead + 16
 	if cap(w.lits) < needLits {
-		nc := max(needLits, cap(w.lits)*2)
+		nc := max(needLits, min(cap(w.lits)*2, 256<<10))
 		nl := make([]byte, len(w.lits), nc)
 		copy(nl, w.lits)
 		w.lits = nl
@@ -2029,7 +2037,7 @@ func (w *FlateWriter) compressFastSeg(start, limitEnd, bufEnd int) {
 				found = true
 				break
 			}
-			if rowStride > 0 && miss < 32 {
+			if rowStride > 0 {
 				if c := s - rowStride; c >= minCand {
 					diff := cv ^ binary.LittleEndian.Uint64(win[c:])
 					if uint32(diff) == 0 && (rowStride <= 256 || uint8(diff>>32) == 0) {
@@ -2183,12 +2191,8 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 	maxLazy := 16
 	niceLen := 64
 	insertLimit := 24
-	skipThresh := uint32(256)
-	skipShift := uint(7)
-	maxSkipStep := 2
 	if w.level == 4 {
 		ways, lazyWays, maxLazy, niceLen, insertLimit = 2, 1, 6, 28, 12
-		skipThresh, skipShift, maxSkipStep = 128, 6, 2
 	}
 	seqsBuf := w.seqs[:cap(w.seqs)]
 	litsBuf := w.lits[:cap(w.lits)]
@@ -2219,9 +2223,6 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 		maxLazy:     uint32(maxLazy),
 		niceLen:     uint32(niceLen),
 		insertLimit: uint32(insertLimit),
-		skipThresh:  skipThresh,
-		skipShift:   uint32(skipShift),
-		maxSkipStep: uint32(maxSkipStep),
 	}
 	if start <= limit && simdFlateBucket4Scan(&st) {
 		nSeq := st.nSeq
@@ -2319,7 +2320,7 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 		bestLen := 3
 		bestDist := 0
 		skipHash := false
-		if rowStride > 0 && miss < 32 {
+		if rowStride > 0 {
 			if cand := pos - rowStride; cand >= minCand {
 				if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
 					var ml int
@@ -2630,17 +2631,6 @@ func (w *FlateWriter) compressBucket4Seg(start, limitEnd, bufEnd int) {
 			nextEmit = pos
 			continue
 		}
-		if miss >= skipThresh {
-			step := min(maxSkipStep, 1+int((miss-skipThresh)>>skipShift))
-			if rem := limitEnd - pos; step > rem {
-				step = rem
-			}
-			pos += step
-			if miss < 512 {
-				miss += uint32(step)
-			}
-			continue
-		}
 		pos++
 		if miss < 512 {
 			miss++
@@ -2812,7 +2802,7 @@ func (w *FlateWriter) compressChainSeg(start, limitEnd, bufEnd int) {
 		bestLen := 3
 		bestDist := 0
 		skipHash := false
-		if rowStride > 0 && miss < 32 {
+		if rowStride > 0 {
 			if cand := pos - rowStride; cand >= minCand {
 				if diff := cv ^ binary.LittleEndian.Uint64(win[cand:]); uint32(diff) == 0 {
 					var ml int

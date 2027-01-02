@@ -110,8 +110,6 @@ type compiledImagePlan struct {
 	offY     int
 	src      *Surface
 	ownedSrc bool
-	budget   *budget
-	memBytes int64
 	xPlan    axisPlan
 	yPlan    axisPlan
 }
@@ -181,7 +179,7 @@ func scaleSurfaceInternal(ctx context.Context, src *Surface, dstW, dstH int, fil
 	scaleV := float64(src.Height) / float64(dstH)
 	useSrc := src
 	if filter == FilterAuto && src.Format == PixelRGBA8Premul && int64(src.Width)*int64(src.Height) >= 65536 && (scaleU >= 2.0 || scaleV >= 2.0) {
-		useSrc, scaleU, scaleV, _ = buildMipmapRGBA8(nil, src, scaleU, scaleV)
+		useSrc, scaleU, scaleV = buildMipmapRGBA8(nil, src, scaleU, scaleV)
 		if useSrc != src {
 			defer useSrc.Release()
 		}
@@ -904,15 +902,14 @@ func mipmapRowOddYRGBA8(dst, r0, r1, r2 []byte, dstW int, w0, w1, w2, den uint32
 }
 
 // buildMipmapRGBA8 对高倍缩小(scale>=2)的任意奇偶尺寸RGBA8表面构建零相位偏移精确面积池化mipmap
-// 入参: b 可选预算跟踪器, src 源RGBA8表面, scaleU 源X轴缩小倍率, scaleV 源Y轴缩小倍率
-// 返回: *Surface 降采后表面（无需降采时返回src，否则为池化表面需调用方按需Release）, float64 新X倍率, float64 新Y倍率, int64 记账内存字节数
-func buildMipmapRGBA8(b *budget, src *Surface, scaleU, scaleV float64) (*Surface, float64, float64, int64) {
+// 入参: ctx 可选取消Context, src 源RGBA8表面, scaleU 源X轴缩小倍率, scaleV 源Y轴缩小倍率
+// 返回: *Surface 降采后表面（无需降采时返回src，否则为池化表面需调用方按需Release）, float64 新X倍率, float64 新Y倍率
+func buildMipmapRGBA8(ctx context.Context, src *Surface, scaleU, scaleV float64) (*Surface, float64, float64) {
 	cur := src
 	su, sv := scaleU, scaleV
-	var curMem int64
 	var tmpBuf []byte
 	for (su >= 2.0 && cur.Width >= 4) || (sv >= 2.0 && cur.Height >= 4) {
-		if b != nil && b.checkContext() != nil {
+		if ctx != nil && ctx.Err() != nil {
 			break
 		}
 		doX := su >= 2.0 && cur.Width >= 4
@@ -924,20 +921,11 @@ func buildMipmapRGBA8(b *budget, src *Surface, scaleU, scaleV float64) (*Surface
 		if doY {
 			nh >>= 1
 		}
-		nextMem, ok := checkedSurfaceMemBytes(nw, nh, PixelRGBA8Premul)
-		if !ok {
+		if _, ok := checkedSurfaceMemBytes(nw, nh, PixelRGBA8Premul); !ok {
 			break
-		}
-		if b != nil {
-			if err := b.addMemory(nextMem); err != nil {
-				break
-			}
 		}
 		next, err := acquireSurfaceRaw(nw, nh, PixelRGBA8Premul, cur.Space)
 		if err != nil {
-			if b != nil {
-				b.releaseMemory(nextMem)
-			}
 			break
 		}
 		oddX := doX && cur.Width&1 != 0
@@ -1013,23 +1001,16 @@ func buildMipmapRGBA8(b *budget, src *Surface, scaleU, scaleV float64) (*Surface
 		}
 		if cur != src {
 			cur.Release()
-			if b != nil && curMem > 0 {
-				b.releaseMemory(curMem)
-			}
 		}
 		cur = next
-		curMem = nextMem
 	}
-	if cur == src || b == nil {
-		curMem = 0
-	}
-	return cur, su, sv, curMem
+	return cur, su, sv
 }
 
 // compileAxisAlignedImagePlan 在帧级预编译轴对齐图像的全图采样计划、按轴独立选核、可选2x mipmap与1:1对齐标记
-// 入参: b 可选预算跟踪器, img 图像冷数据, hasInv 逆矩阵是否有效, pxBounds 像素包围盒, region 帧渲染视口矩形
+// 入参: ctx 可选取消Context, img 图像冷数据, hasInv 逆矩阵是否有效, pxBounds 像素包围盒, region 帧渲染视口矩形
 // 返回: *compiledImagePlan 预编译计划（非轴对齐或完全裁剪在外时返回nil）
-func compileAxisAlignedImagePlan(b *budget, img *compiledImageData, hasInv bool, pxBounds, region image.Rectangle) *compiledImagePlan {
+func compileAxisAlignedImagePlan(ctx context.Context, img *compiledImageData, hasInv bool, pxBounds, region image.Rectangle) *compiledImagePlan {
 	if !hasInv || img == nil || img.surface == nil || !img.invMatrix.IsAffine() {
 		return nil
 	}
@@ -1060,9 +1041,8 @@ func compileAxisAlignedImagePlan(b *budget, img *compiledImageData, hasInv bool,
 	}
 	filter := img.filter
 	useSrc := src
-	var mipMem int64
 	if filter == FilterAuto && src.Format == PixelRGBA8Premul && int64(src.Width)*int64(src.Height) >= 65536 && int64(clipped.Dx())*int64(clipped.Dy()) >= 1024 && (scaleU >= 2.0 || scaleV >= 2.0) {
-		useSrc, scaleU, scaleV, mipMem = buildMipmapRGBA8(b, src, scaleU, scaleV)
+		useSrc, scaleU, scaleV = buildMipmapRGBA8(ctx, src, scaleU, scaleV)
 		sxToPix = float64(useSrc.Width) / dstW
 		syToPix = float64(useSrc.Height) / dstH
 	}
@@ -1083,8 +1063,6 @@ func compileAxisAlignedImagePlan(b *budget, img *compiledImageData, hasInv bool,
 	plan.offY = 0
 	plan.src = useSrc
 	plan.ownedSrc = useSrc != src
-	plan.budget = b
-	plan.memBytes = mipMem
 	if axis0 {
 		plan.boxX, plan.boxY = boxU, boxV
 		buildAxisPlanInto(&plan.xPlan, clipped.Min.X, clipped.Max.X, img.dstRect.Min.X, dstW, useSrc.Width, inv[0], inv[2], baseFilter, boxU, scaleU)
@@ -2239,6 +2217,19 @@ func writeVertFixedDirectRow(dRow []byte, tapRows [][][4]uint16, tapW []uint32, 
 	}
 }
 
+// clampI32Byte 将有符号32位整数钳位为无符号8位像素通道
+// 入参: v 原始通道值
+// 返回: uint8 钳位后通道值
+func clampI32Byte(v int32) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
 // writeVertFixedGeneralRow 对带裁剪掩码、透明度或任意混合模式的非负核RGBA8行执行64-bit SWAR裁剪分段与16位定点垂直卷积合成
 // 入参: dRow 目标行切片, dstXs 目标X数组, originX 目标原点X, tileMinX 瓦片最小X, contiguousX 目标X是否连续, clipMaskRow 当前行裁剪掩码, tapRows 垂直采样行数组, tapW 14位定点权重, nTaps 采样行数, opaque 源是否不透明, op16 16位定点透明度(65536表示1.0), blend 混合模式
 func writeVertFixedGeneralRow(dRow []byte, dstXs []int, originX, tileMinX int, contiguousX bool, clipMaskRow []byte, tapRows [][][4]uint16, tapW []uint32, nTaps int, opaque bool, op16 uint32, blend BlendMode) {
@@ -2247,113 +2238,37 @@ func writeVertFixedGeneralRow(dRow []byte, dstXs []int, originX, tileMinX int, c
 	if outW == 0 {
 		return
 	}
-	if contiguousX && clipMaskRow != nil {
+	opByte := uint32(255)
+	if op16 < 65536 {
+		opByte = (op16*255 + 32768) >> 16
+	}
+	if contiguousX && nTaps <= 64 {
 		x0 := dstXs[0]
-		mBase := x0 - tileMinX
-		mask := clipMaskRow[mBase : mBase+outW]
 		dBase := x0 - originX
-		if normalBlend && op16 >= 65536 && nTaps <= 64 {
-			var subRows [64][][4]uint16
-			xi := 0
-			for xi < outW {
-				for xi+8 <= outW && binary.LittleEndian.Uint64(mask[xi:]) == 0 {
-					xi += 8
+		var subRows [64][][4]uint16
+		var tmp [tileSize * 4]byte
+		if clipMaskRow == nil {
+			for off := 0; off < outW; off += tileSize {
+				chunk := min(tileSize, outW-off)
+				for k := range nTaps {
+					subRows[k] = tapRows[k][off : off+chunk]
 				}
-				for xi < outW && mask[xi] == 0 {
-					xi++
-				}
-				if xi >= outW {
-					break
-				}
-				cov := mask[xi]
-				if cov == 255 {
-					end := xi + 1
-					for end+8 <= outW && binary.LittleEndian.Uint64(mask[end:]) == ^uint64(0) {
-						end += 8
-					}
-					for end < outW && mask[end] == 255 {
-						end++
-					}
-					runLen := end - xi
-					if runLen >= 4 {
-						for k := range nTaps {
-							subRows[k] = tapRows[k][xi:end]
-						}
-						off := (dBase + xi) * 4
-						if opaque {
-							writeVertFixedOpaqueRow(dRow[off:off+runLen*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, runLen)
-						} else {
-							writeVertFixedAlphaRow(dRow[off:off+runLen*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, runLen)
-						}
-						xi = end
-						continue
-					}
-					for ; xi < end; xi++ {
-						var r, g, b, a uint32
-						if opaque {
-							for k := range nTaps {
-								q := tapRows[k][xi]
-								w := tapW[k]
-								r += uint32(q[0]) * w
-								g += uint32(q[1]) * w
-								b += uint32(q[2]) * w
-							}
-							r8 := (r + fixedVertHalf) >> fixedVertShift
-							g8 := (g + fixedVertHalf) >> fixedVertShift
-							b8 := (b + fixedVertHalf) >> fixedVertShift
-							binary.LittleEndian.PutUint32(dRow[(dBase+xi)*4:], r8|g8<<8|b8<<16|0xFF000000)
-							continue
-						}
-						for k := range nTaps {
-							q := tapRows[k][xi]
-							w := tapW[k]
-							r += uint32(q[0]) * w
-							g += uint32(q[1]) * w
-							b += uint32(q[2]) * w
-							a += uint32(q[3]) * w
-						}
-						a8 := (a + fixedVertHalf) >> fixedVertShift
-						if a8 == 0 {
-							continue
-						}
-						r8 := (r + fixedVertHalf) >> fixedVertShift
-						g8 := (g + fixedVertHalf) >> fixedVertShift
-						b8 := (b + fixedVertHalf) >> fixedVertShift
-						blendPremulPixel32SWAR(dRow[(dBase+xi)*4:], r8|g8<<8|b8<<16|a8<<24)
-					}
-					continue
-				}
-				var r, g, b, a uint32
 				if opaque {
-					for k := range nTaps {
-						q := tapRows[k][xi]
-						w := tapW[k]
-						r += uint32(q[0]) * w
-						g += uint32(q[1]) * w
-						b += uint32(q[2]) * w
-					}
-					a = 255 << fixedVertShift
+					writeVertFixedOpaqueRow(tmp[:chunk*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, chunk)
 				} else {
-					for k := range nTaps {
-						q := tapRows[k][xi]
-						w := tapW[k]
-						r += uint32(q[0]) * w
-						g += uint32(q[1]) * w
-						b += uint32(q[2]) * w
-						a += uint32(q[3]) * w
-					}
+					writeVertFixedDirectRow(tmp[:chunk*4], subRows[:nTaps], tapW, nTaps, chunk)
 				}
-				a8 := uint8((a + fixedVertHalf) >> fixedVertShift)
-				if a8 != 0 {
-					r8 := uint8((r + fixedVertHalf) >> fixedVertShift)
-					g8 := uint8((g + fixedVertHalf) >> fixedVertShift)
-					b8 := uint8((b + fixedVertHalf) >> fixedVertShift)
-					blendPixelRGBA8(dRow[(dBase+xi)*4:], r8, g8, b8, a8, cov, BlendNormal)
+				do := (dBase + off) * 4
+				if normalBlend {
+					simdBlendPremulRow(dRow[do:], tmp[:chunk*4], chunk, opByte)
+				} else {
+					blendRowRGBA8Mode(dRow[do:], tmp[:chunk*4], chunk, opByte, blend)
 				}
-				xi++
 			}
 			return
 		}
+		mBase := x0 - tileMinX
+		mask := clipMaskRow[mBase : mBase+outW]
 		xi := 0
 		for xi < outW {
 			for xi+8 <= outW && binary.LittleEndian.Uint64(mask[xi:]) == 0 {
@@ -2366,6 +2281,51 @@ func writeVertFixedGeneralRow(dRow []byte, dstXs []int, originX, tileMinX int, c
 				break
 			}
 			cov := mask[xi]
+			if cov == 255 {
+				end := xi + 1
+				for end+8 <= outW && binary.LittleEndian.Uint64(mask[end:]) == ^uint64(0) {
+					end += 8
+				}
+				for end < outW && mask[end] == 255 {
+					end++
+				}
+				runLen := end - xi
+				if runLen >= 4 {
+					if normalBlend && op16 >= 65536 {
+						for k := range nTaps {
+							subRows[k] = tapRows[k][xi:end]
+						}
+						off := (dBase + xi) * 4
+						if opaque {
+							writeVertFixedOpaqueRow(dRow[off:off+runLen*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, runLen)
+						} else {
+							writeVertFixedAlphaRow(dRow[off:off+runLen*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, runLen)
+						}
+						xi = end
+						continue
+					}
+					for done := 0; done < runLen; done += tileSize {
+						chunk := min(tileSize, runLen-done)
+						s0 := xi + done
+						for k := range nTaps {
+							subRows[k] = tapRows[k][s0 : s0+chunk]
+						}
+						if opaque {
+							writeVertFixedOpaqueRow(tmp[:chunk*4], nil, 0, true, subRows[:nTaps], tapW, nTaps, chunk)
+						} else {
+							writeVertFixedDirectRow(tmp[:chunk*4], subRows[:nTaps], tapW, nTaps, chunk)
+						}
+						off := (dBase + s0) * 4
+						if normalBlend {
+							simdBlendPremulRow(dRow[off:], tmp[:chunk*4], chunk, opByte)
+						} else {
+							blendRowRGBA8Mode(dRow[off:], tmp[:chunk*4], chunk, opByte, blend)
+						}
+					}
+					xi = end
+					continue
+				}
+			}
 			var r, g, b, a uint32
 			if opaque {
 				for k := range nTaps {
@@ -2868,18 +2828,103 @@ func drawAxisAlignedImage(img *compiledImageData, blend BlendMode, target *Surfa
 				simdWriteVertCubicI16Row(target.Data[dy*target.Stride+dx0:dy*target.Stride+dx0+outW*4], tRows, tW, outW, true)
 				continue
 			}
-			if clipMask == nil && contiguousX && blend == BlendNormal {
+			if clipMask == nil && contiguousX {
 				dRow := target.Data[dy*target.Stride+dx0:]
 				for off := 0; off < outW; off += tileSize {
 					chunk := min(tileSize, outW-off)
 					subRows := [4][][4]int16{tRows[0][off : off+chunk], tRows[1][off : off+chunk], tRows[2][off : off+chunk], tRows[3][off : off+chunk]}
 					simdWriteVertCubicI16Row(tmp[:chunk*4], subRows, tW, chunk, src.Opaque)
-					simdBlendPremulRow(dRow[off*4:], tmp[:chunk*4], chunk, opByte)
+					if blend == BlendNormal {
+						simdBlendPremulRow(dRow[off*4:], tmp[:chunk*4], chunk, opByte)
+					} else {
+						blendRowRGBA8Mode(dRow[off*4:], tmp[:chunk*4], chunk, opByte, blend)
+					}
 				}
 				continue
 			}
 			dRow := target.Data[dy*target.Stride:]
 			mRow := (y - tileRect.Min.Y) * tw
+			if clipMask != nil && contiguousX {
+				x0 := xPlan.dst[0]
+				mBase := x0 - tileRect.Min.X
+				mask := clipMask[mRow+mBase : mRow+mBase+outW]
+				dBase := x0 - origin.X
+				r0, r1, r2, r3 := tRows[0], tRows[1], tRows[2], tRows[3]
+				w0, w1, w2, w3 := tW[0], tW[1], tW[2], tW[3]
+				xi := 0
+				for xi < outW {
+					for xi+8 <= outW && binary.LittleEndian.Uint64(mask[xi:]) == 0 {
+						xi += 8
+					}
+					for xi < outW && mask[xi] == 0 {
+						xi++
+					}
+					if xi >= outW {
+						break
+					}
+					cov := mask[xi]
+					if cov == 255 {
+						end := xi + 1
+						for end+8 <= outW && binary.LittleEndian.Uint64(mask[end:]) == ^uint64(0) {
+							end += 8
+						}
+						for end < outW && mask[end] == 255 {
+							end++
+						}
+						runLen := end - xi
+						if runLen >= 4 {
+							for done := 0; done < runLen; done += tileSize {
+								chunk := min(tileSize, runLen-done)
+								s0 := xi + done
+								subRows := [4][][4]int16{r0[s0 : s0+chunk], r1[s0 : s0+chunk], r2[s0 : s0+chunk], r3[s0 : s0+chunk]}
+								do := (dBase + s0) * 4
+								if directNormal && src.Opaque {
+									simdWriteVertCubicI16Row(dRow[do:do+chunk*4], subRows, tW, chunk, true)
+								} else {
+									simdWriteVertCubicI16Row(tmp[:chunk*4], subRows, tW, chunk, src.Opaque)
+									if blend == BlendNormal {
+										simdBlendPremulRow(dRow[do:], tmp[:chunk*4], chunk, opByte)
+									} else {
+										blendRowRGBA8Mode(dRow[do:], tmp[:chunk*4], chunk, opByte, blend)
+									}
+								}
+							}
+							xi = end
+							continue
+						}
+					}
+					p0, p1, p2, p3 := r0[xi], r1[xi], r2[xi], r3[xi]
+					rv := (int32(p0[0])*w0 + int32(p1[0])*w1 + int32(p2[0])*w2 + int32(p3[0])*w3 + (1 << 19)) >> 20
+					gv := (int32(p0[1])*w0 + int32(p1[1])*w1 + int32(p2[1])*w2 + int32(p3[1])*w3 + (1 << 19)) >> 20
+					bv := (int32(p0[2])*w0 + int32(p1[2])*w1 + int32(p2[2])*w2 + int32(p3[2])*w3 + (1 << 19)) >> 20
+					var a8 uint8
+					if src.Opaque {
+						a8 = 255
+					} else {
+						av := (int32(p0[3])*w0 + int32(p1[3])*w1 + int32(p2[3])*w2 + int32(p3[3])*w3 + (1 << 19)) >> 20
+						a8 = clampI32Byte(av)
+					}
+					r8 := min(clampI32Byte(rv), a8)
+					g8 := min(clampI32Byte(gv), a8)
+					b8 := min(clampI32Byte(bv), a8)
+					if opacity < 1 {
+						r8 = uint8(div255(uint32(r8) * opByte))
+						g8 = uint8(div255(uint32(g8) * opByte))
+						b8 = uint8(div255(uint32(b8) * opByte))
+						a8 = uint8(div255(uint32(a8) * opByte))
+					}
+					if a8 != 0 || blend != BlendNormal {
+						do := (dBase + xi) * 4
+						if blend == BlendNormal && cov == 255 && a8 == 255 {
+							binary.LittleEndian.PutUint32(dRow[do:], uint32(r8)|uint32(g8)<<8|uint32(b8)<<16|0xFF000000)
+						} else {
+							blendPixelRGBA8(dRow[do:], r8, g8, b8, a8, cov, blend)
+						}
+					}
+					xi++
+				}
+				continue
+			}
 			for off := 0; off < outW; off += tileSize {
 				chunk := min(tileSize, outW-off)
 				subRows := [4][][4]int16{tRows[0][off : off+chunk], tRows[1][off : off+chunk], tRows[2][off : off+chunk], tRows[3][off : off+chunk]}
@@ -3745,13 +3790,8 @@ func (p *compiledImagePlan) release() {
 	if p.ownedSrc && p.src != nil {
 		p.src.Release()
 	}
-	if p.budget != nil && p.memBytes > 0 {
-		p.budget.releaseMemory(p.memBytes)
-	}
 	p.src = nil
 	p.ownedSrc = false
-	p.budget = nil
-	p.memBytes = 0
 	trimAxisPlan(&p.xPlan)
 	trimAxisPlan(&p.yPlan)
 	compiledImagePlanPool.Put(p)
